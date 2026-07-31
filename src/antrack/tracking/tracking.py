@@ -9,6 +9,7 @@ import math
 import time
 import logging
 
+from antrack.core.antenna.operational_status import is_axis_endstop_active
 from antrack.core.axis.axis_client import AxisStatus
 from antrack.tracking.tracking_diagnostics import (
     TrackingDiagnosticsSession,
@@ -198,7 +199,7 @@ class Tracker:
 
     @staticmethod
     def _endstop_active(value) -> bool:
-        return isinstance(value, (int, float)) and int(value) != 0
+        return is_axis_endstop_active(value)
 
     def _axis_is_moving(self, axis: str) -> bool:
         if axis == "azimuth":

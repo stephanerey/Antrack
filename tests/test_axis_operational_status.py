@@ -36,11 +36,12 @@ def _permission(az_index, el_index, az_status=None, el_status=None):
 
 def test_axis_operational_status_decodes_normal_alarm_and_unknown():
     assert _status("AZ").state == AxisOperationalState.OK
+    assert _status("AZ", endstop=1).state == AxisOperationalState.OK
 
-    alarm = _status("EL", endstop=4, alarm=20)
+    alarm = _status("EL", endstop=2, alarm=20)
     assert alarm.state == AxisOperationalState.ALARM
     assert alarm.active_flags == (
-        "Endstop active (raw code 4)",
+        "Endstop active (raw code 2)",
         "Motor alarm active (raw code 20)",
     )
 

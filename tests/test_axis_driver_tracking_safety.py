@@ -152,9 +152,22 @@ def test_tracker_axis_driver_tolerates_short_position_poll_delay_while_moving():
     assert "stale_stop" not in client.commands
 
 
-def test_tracker_axis_driver_endstop_stop_on_affected_axis():
+def test_tracker_axis_driver_inactive_configured_endstop_does_not_stop_axis():
     client = AxisDriverClient()
     client.antenna.endstop_az = 1
+    tracker = Tracker(client, settings={}, thread_manager=DummyThreadManager(), tracked_object=_tracked_object())
+    tracker._last_az_cmd = "CW"
+    tracker._last_az_cmd_ts = time.monotonic() - 1.0
+
+    tracker.step()
+
+    assert "stop_az" not in client.commands
+    assert "move_cw" in client.commands
+
+
+def test_tracker_axis_driver_active_endstop_stops_affected_axis():
+    client = AxisDriverClient()
+    client.antenna.endstop_az = 2
     tracker = Tracker(client, settings={}, thread_manager=DummyThreadManager(), tracked_object=_tracked_object())
     tracker._last_az_cmd = "CW"
     tracker._last_az_cmd_ts = time.monotonic() - 1.0

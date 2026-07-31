@@ -6,6 +6,7 @@ import logging
 import time
 from typing import Optional
 
+from antrack.core.antenna.operational_status import is_axis_endstop_active
 from antrack.core.antenna.types import AntennaConnectionMode
 from antrack.core.axis.axis_client import AxisStatus
 from antrack.tracking.motion_constraints import (
@@ -50,7 +51,7 @@ class PositioningController:
 
     @staticmethod
     def _endstop_active(value) -> bool:
-        return isinstance(value, (int, float)) and int(value) != 0
+        return is_axis_endstop_active(value)
 
     def _axis_is_moving(self, axis: str) -> bool:
         if axis == "azimuth":

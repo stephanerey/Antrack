@@ -22,6 +22,14 @@ class AxisOperationalState(str, Enum):
     ALARM = "ALARM"
 
 
+ENDSTOP_ACTIVE_CODE = 2
+
+
+def is_axis_endstop_active(value: object) -> bool:
+    """Decode the AxisDriver endstop register (0 absent, 1 idle, 2 active)."""
+    return isinstance(value, (int, float)) and value == ENDSTOP_ACTIVE_CODE
+
+
 @dataclass(frozen=True)
 class AxisOperationalStatus:
     axis: str
@@ -72,7 +80,7 @@ def decode_axis_operational_status(
         and now - float(updated_monotonic) <= max(0.0, float(stale_timeout_s))
     )
     flags: list[str] = []
-    if fresh and isinstance(endstop, int) and endstop != 0:
+    if fresh and is_axis_endstop_active(endstop):
         flags.append(f"Endstop active (raw code {endstop})")
     if fresh and isinstance(motor_alarm, int) and motor_alarm != 0:
         flags.append(f"Motor alarm active (raw code {motor_alarm})")

@@ -124,7 +124,7 @@ def test_antenna_telemetry_to_dict_includes_index_fields():
 def test_axis_operational_tooltip_contains_raw_details_and_timestamp():
     status = decode_axis_operational_status(
         "AZ",
-        endstop=4,
+        endstop=2,
         motor_alarm=20,
         modbus_status=1,
         updated_monotonic=10.0,
@@ -136,7 +136,7 @@ def test_axis_operational_tooltip_contains_raw_details_and_timestamp():
     tooltip = format_axis_operational_tooltip(status)
 
     assert "AZ axis status: ALARM" in tooltip
-    assert "Endstop active (raw code 4)" in tooltip
+    assert "Endstop active (raw code 2)" in tooltip
     assert "Motor alarm active (raw code 20)" in tooltip
-    assert "Raw endstop: 4" in tooltip
+    assert "Raw endstop: 2" in tooltip
     assert "Last update:" in tooltip
