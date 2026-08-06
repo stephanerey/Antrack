@@ -41,6 +41,9 @@ def test_noise_measurement_state_captures_reference_and_cycles_windows():
     assert xs == [100.0, 110.0]
     assert ys == [0.0, 3.5]
     assert state.relative_db == 3.5
+    assert state.reset_relative_reference() is True
+    assert state.reference_absolute_db == -89.0
+    assert state.relative_db == 0.0
     assert state.cycle_window() == 60.0
     assert state.cycle_window() == 600.0
     assert state.cycle_window() == 3600.0

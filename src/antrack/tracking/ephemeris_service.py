@@ -165,12 +165,15 @@ class EphemerisService:
             self._next_run_at[key] = 0.0
         if target_changed:
             self._pass_cache[key] = {'last_tt': 0.0, 'refresh_after_tt': 0.0, 'payload': self._empty_pass_info()}
+        # Always ask the manager to ensure the shared loop is alive.  The call is
+        # idempotent when it is already running and recreates it after an
+        # unexpected exit.
+        self.thread_manager.start_thread(self._thread_name, self._loop)
         if previous and previous.get("obj_type") == obj_type and previous.get("name") == name and self._workers.get(key, False):
             if self.logger:
                 self.logger.info(f"[Ephemeris] target updated key='{key}' type='{obj_type}' name='{name}'")
             self._wakeup.set()
             return
-        self.thread_manager.start_thread(self._thread_name, self._loop)
         self._wakeup.set()
         if self.logger:
             self.logger.info(f"[Ephemeris] started key='{key}' type='{obj_type}' name='{name}' interval={interval}s")
@@ -188,10 +191,6 @@ class EphemerisService:
             self._targets.clear()
             self._next_run_at.clear()
         self._wakeup.set()
-        try:
-            self.thread_manager.stop_thread(self._thread_name)
-        except Exception:
-            pass
 
     # ---------- API TLE ----------
     def tle_refresh(self, force: bool = False):
@@ -287,12 +286,14 @@ class EphemerisService:
 
     def _loop(self):
         while True:
+            worker = self.thread_manager.get_worker(self._thread_name)
+            if worker is not None and getattr(worker, "abort", False):
+                break
+
             scheduled = self._snapshot_active_targets()
             if not scheduled:
                 self._wakeup.wait(timeout=self._MAX_LOOP_WAIT_S)
                 self._wakeup.clear()
-                if not self._snapshot_active_targets():
-                    break
                 continue
 
             now_mono = time.monotonic()

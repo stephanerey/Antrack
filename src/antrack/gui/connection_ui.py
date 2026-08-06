@@ -19,6 +19,7 @@ from antrack.core.antenna.operational_status import (
     status_stale_timeout,
 )
 from antrack.core.antenna.controller_qt import AntennaControllerQt
+from antrack.core.antenna.position_offsets import load_position_offsets
 from antrack.core.axis.axis_client import AxisClientPollingAdapter
 from antrack.gui.ui_styles import (
     green_label_color,
@@ -35,6 +36,13 @@ _AXIS_DRIVER_REFERENCE_WARNING = "Antenna not referenced - pass AZ/EL index befo
 _INDEX_PASSING_BLUE = "color: white; background-color: #2F80ED;"
 _TOP_BANNER_GROUP_HEIGHT = 82
 _ANTENNA_LINK_FIELD_WIDTH = 150
+
+
+def format_position_offset_indicator(settings) -> str:
+    az_offset, el_offset = load_position_offsets(settings)
+    if abs(az_offset) <= 1e-12 and abs(el_offset) <= 1e-12:
+        return ""
+    return f"OFFSET  AZ {az_offset:+.2f}° / EL {el_offset:+.2f}°"
 
 
 def format_antenna_endpoint_summary(config, mode: str | None = None) -> str:
@@ -77,12 +85,12 @@ def compute_axis_reference_indicator(
 ) -> tuple[str, bool]:
     if str(mode) != AntennaConnectionMode.AXIS_DRIVER.value:
         return "N/A", False
+    if index_value == 0:
+        return "NOT REF", False
     if latched and (index_value == 2 or flash_active):
         return "PASSING", True
     if latched:
         return "REF", True
-    if index_value == 0:
-        return "NOT REF", False
     if index_value == 1:
         return "REF", True
     if index_value == 2:
@@ -230,6 +238,13 @@ class ConnectionUiMixin:
         self.label_antenna_endpoint_summary.setFixedWidth(_ANTENNA_LINK_FIELD_WIDTH)
         self.label_antenna_endpoint_summary.setMinimumHeight(20)
 
+        self.label_antenna_position_offset = QLabel("", group)
+        self.label_antenna_position_offset.setAlignment(Qt.AlignCenter)
+        self.label_antenna_position_offset.setStyleSheet(orange_label_color)
+        self.label_antenna_position_offset.setToolTip(
+            "Correction globale ajoutee aux positions AZ/EL affichees et utilisees pour le pointage."
+        )
+
         layout = QGridLayout()
         layout.setContentsMargins(8, 12, 8, 6)
         layout.setHorizontalSpacing(8)
@@ -238,6 +253,7 @@ class ConnectionUiMixin:
         layout.addWidget(self.label_antenna_server_status, 1, 0)
         layout.addWidget(self.label_antenna_mode, 0, 1)
         layout.addWidget(self.combo_antenna_mode, 0, 2)
+        layout.addWidget(self.label_antenna_position_offset, 0, 3, 1, 2)
         layout.addWidget(self.label_antenna_endpoint, 1, 1)
         layout.addWidget(self.label_antenna_endpoint_summary, 1, 2)
         layout.addWidget(self.label_LocalTime_40, 1, 3)
@@ -245,6 +261,15 @@ class ConnectionUiMixin:
         layout.setColumnMinimumWidth(0, 110)
         layout.setColumnMinimumWidth(2, 130)
         group.setLayout(layout)
+        self._refresh_position_offset_indicator()
+
+    def _refresh_position_offset_indicator(self):
+        label = getattr(self, "label_antenna_position_offset", None)
+        if label is None:
+            return
+        text = format_position_offset_indicator(getattr(self, "settings", {}))
+        label.setText(text)
+        label.setVisible(bool(text))
 
     def _relayout_top_banner_groups(self):
         frame = getattr(self, "frame_top_bar", None)
@@ -355,6 +380,7 @@ class ConnectionUiMixin:
 
     def _refresh_connection_panel(self):
         self._relayout_top_banner_groups()
+        self._refresh_position_offset_indicator()
         if hasattr(self, "label_antenna_endpoint_summary"):
             try:
                 config = self._current_connection_config()
@@ -608,7 +634,11 @@ class ConnectionUiMixin:
             self._connect_toggle_in_progress = False
 
     def stop_polling_threads(self):
-        """Stop Axis polling threads and ephemeris workers."""
+        """Stop the Axis polling threads.
+
+        Ephemeris calculation is independent from the antenna connection and
+        must survive disconnects and watchdog failures.
+        """
         try:
             if hasattr(self, "thread_manager") and self.thread_manager:
                 for name in ("AxisPositionPoller", "AxisStatusPoller"):
@@ -616,11 +646,6 @@ class ConnectionUiMixin:
                         self.thread_manager.stop_thread(name)
                     except Exception:
                         pass
-            if hasattr(self, "ephem"):
-                try:
-                    self.ephem.stop_all()
-                except Exception:
-                    pass
         except Exception as exc:
             self.logger.error(f"Erreur stop_polling_threads: {exc}")
 
@@ -632,6 +657,7 @@ class ConnectionUiMixin:
                 self.selected_antenna_mode(),
             )
             self._user_requested_disconnect = False
+            self._axis_communication_loss_popup_shown = False
             self._reset_reference_latches()
 
             worker = self.thread_manager.start_thread(
@@ -785,6 +811,13 @@ class ConnectionUiMixin:
             return
 
         self.axis_client = axis_client
+        self._axis_communication_loss_popup_shown = False
+        if getattr(self, "positioner", None) is not None:
+            try:
+                self.positioner.stop()
+            except Exception:
+                pass
+            self.positioner = None
         self.status_bar.showMessage(f"Connected to {self.axis_client.backend_name}")
         self._refresh_connection_panel()
 
@@ -865,6 +898,10 @@ class ConnectionUiMixin:
         if getattr(self, "_user_requested_disconnect", False):
             self.logger.info("Deconnexion demandee par l'utilisateur: aucune reconnexion automatique.")
             return
+        if getattr(self, "_axis_communication_loss_popup_shown", False):
+            self.logger.info("Perte de communication Axis deja signalee; notification ignoree.")
+            return
+        self._axis_communication_loss_popup_shown = True
 
         try:
             self.logger.error(f"AxisClient: {message}")
@@ -897,8 +934,10 @@ class ConnectionUiMixin:
             self.status_bar.showMessage("Connexion interrompue")
             QMessageBox.warning(
                 self,
-                "Connexion interrompue",
-                message or "La connexion au serveur a ete interrompue.",
+                "Communication Axis perdue",
+                "La communication avec Axis vient d'etre perdue.\n\n"
+                "Le tracking a ete arrete. Verifiez le port COM et la connexion RS485.\n\n"
+                f"Detail : {message or 'aucun retour du controleur Axis'}",
             )
         except Exception as exc:
             self.logger.error(f"Erreur on_axis_connection_failed: {exc}")

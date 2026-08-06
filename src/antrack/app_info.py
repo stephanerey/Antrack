@@ -6,7 +6,7 @@ import subprocess
 from pathlib import Path
 
 Version_Major = 2
-Version_Minor = 0
+Version_Minor = 1
 Version_patch = 0
 
 # Chaîne de version affichable

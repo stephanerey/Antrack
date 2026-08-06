@@ -113,10 +113,10 @@ def decode_axis_index_state(
 ) -> AxisIndexState:
     if not status_is_fresh:
         return AxisIndexState.UNKNOWN
-    if referenced_latched or raw_index in (1, 2):
-        return AxisIndexState.INDEXED
     if raw_index == 0:
         return AxisIndexState.NOT_INDEXED
+    if referenced_latched or raw_index in (1, 2):
+        return AxisIndexState.INDEXED
     return AxisIndexState.UNKNOWN
 
 

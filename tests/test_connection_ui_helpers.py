@@ -1,14 +1,49 @@
 from antrack.core.antenna.config import load_antenna_connection_config
 from antrack.core.antenna.types import AntennaTelemetry
 from antrack.gui.connection_ui import (
+    ConnectionUiMixin,
     axis_reference_valid,
     compute_axis_reference_indicator,
     format_antenna_endpoint_summary,
     format_axis_index_status,
     format_axis_index_tooltip,
     format_axis_operational_tooltip,
+    format_position_offset_indicator,
 )
 from antrack.core.antenna.operational_status import decode_axis_operational_status
+
+
+def test_stop_polling_threads_does_not_stop_ephemeris_service():
+    class ThreadManagerStub:
+        def __init__(self):
+            self.stopped = []
+
+        def stop_thread(self, name):
+            self.stopped.append(name)
+
+    class EphemerisStub:
+        def __init__(self):
+            self.stop_all_calls = 0
+
+        def stop_all(self):
+            self.stop_all_calls += 1
+
+    owner = type("Owner", (), {})()
+    owner.thread_manager = ThreadManagerStub()
+    owner.ephem = EphemerisStub()
+    owner.logger = type("Logger", (), {"error": lambda self, message: None})()
+
+    ConnectionUiMixin.stop_polling_threads(owner)
+
+    assert owner.thread_manager.stopped == ["AxisPositionPoller", "AxisStatusPoller"]
+    assert owner.ephem.stop_all_calls == 0
+
+
+def test_position_offset_indicator_is_only_visible_for_nonzero_offsets():
+    assert format_position_offset_indicator({"ANTENNA": {}}) == ""
+    assert format_position_offset_indicator(
+        {"ANTENNA": {"az_position_offset": 1.25, "el_position_offset": -0.5}}
+    ) == "OFFSET  AZ +1.25° / EL -0.50°"
 
 
 def test_format_axis_index_status_for_axis_driver():
@@ -47,18 +82,18 @@ def test_axis_reference_indicator_latches_after_reference_acquisition():
     assert latched is True
 
     state, latched = compute_axis_reference_indicator("axis_driver", 0, latched)
-    assert state == "REF"
-    assert latched is True
+    assert state == "NOT REF"
+    assert latched is False
 
     state, latched = compute_axis_reference_indicator("axis_driver", None, latched)
-    assert state == "REF"
-    assert latched is True
+    assert state == "UNKNOWN"
+    assert latched is False
 
 
-def test_axis_reference_indicator_keeps_blue_flash_after_trigger():
+def test_axis_reference_indicator_fresh_zero_clears_latch_even_during_flash():
     state, latched = compute_axis_reference_indicator("axis_driver", 0, True, flash_active=True)
-    assert state == "PASSING"
-    assert latched is True
+    assert state == "NOT REF"
+    assert latched is False
 
 
 def test_axis_reference_indicator_reset_clears_latch():

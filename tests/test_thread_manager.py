@@ -35,6 +35,23 @@ def test_thread_manager_records_error():
     assert diag["last_traceback"]
 
 
+def test_stale_thread_cleanup_does_not_remove_replacement_thread():
+    tm = ThreadManager()
+    old_thread = object()
+    replacement_thread = object()
+    replacement_worker = object()
+    tm.threads["CalibrationPassTrack"] = replacement_thread
+    tm.workers["CalibrationPassTrack"] = replacement_worker
+    record = tm._ensure_task("CalibrationPassTrack", description="replacement")
+    record.status = TaskStatus.RUNNING
+
+    tm._cleanup_thread("CalibrationPassTrack", old_thread)
+
+    assert tm.threads["CalibrationPassTrack"] is replacement_thread
+    assert tm.workers["CalibrationPassTrack"] is replacement_worker
+    assert tm.get_diagnostics()["CalibrationPassTrack"]["status"] == TaskStatus.RUNNING
+
+
 def test_thread_manager_can_submit_coro_without_waiting_for_result():
     tm = ThreadManager()
 

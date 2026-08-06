@@ -1,5 +1,7 @@
 import types
 
+import pytest
+
 from antrack.core.axis.axis_client import AxisClientPollingAdapter
 
 
@@ -95,6 +97,26 @@ def test_poll_position_loop_reuses_cached_backend_telemetry(monkeypatch):
     assert client.get_antenna_telemetry_calls == 0
     assert client.antenna_position_updated.calls == [((12.5, 34.5))]
     assert client.antenna_telemetry_updated.calls == [({"az": 12.5, "el": 34.5, "endstop_az": 1},)]
+
+
+def test_poll_position_loop_uses_interval_as_complete_cycle_period(monkeypatch):
+    worker = _WorkerStub()
+    client = _ClientStub()
+    adapter = AxisClientPollingAdapter(client, _ThreadManagerStub(worker))
+    monotonic_values = iter((10.0, 10.0, 10.04))
+    sleep_calls = []
+
+    monkeypatch.setattr("time.monotonic", lambda: next(monotonic_values))
+
+    def _sleep(delay):
+        sleep_calls.append(delay)
+        worker.abort = True
+
+    monkeypatch.setattr("time.sleep", _sleep)
+
+    adapter._poll_position_loop(interval=0.1)
+
+    assert sleep_calls == [pytest.approx(0.06)]
 
 
 def test_poll_status_loop_reuses_cached_backend_snapshot(monkeypatch):

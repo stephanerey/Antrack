@@ -1333,8 +1333,15 @@ EL +1  o--o--o--o--o
             if not all(isinstance(value, (int, float)) for value in (az_cur, el_cur, az_set, el_set)):
                 time.sleep(0.05)
                 continue
-            az_error = constrained_azimuth_error(float(az_cur), float(az_set), az_forbidden)
-            el_error = constrained_elevation_error(float(el_cur), float(el_set), el_forbidden)
+            mechanical_az = getattr(antenna_state, "az_uncorrected", az_cur)
+            mechanical_el = getattr(antenna_state, "el_uncorrected", el_cur)
+            target_converter = getattr(getattr(self, "axis_client", None), "to_hardware_position", None)
+            if callable(target_converter):
+                mechanical_target_az, mechanical_target_el = target_converter(az_set, el_set)
+            else:
+                mechanical_target_az, mechanical_target_el = az_set, el_set
+            az_error = constrained_azimuth_error(float(mechanical_az), float(mechanical_target_az), az_forbidden)
+            el_error = constrained_elevation_error(float(mechanical_el), float(mechanical_target_el), el_forbidden)
             if az_error is None or el_error is None:
                 stable_cycles = 0
                 time.sleep(0.05)

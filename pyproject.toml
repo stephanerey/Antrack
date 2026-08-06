@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "antrack"
-version = "2.11"
+version = "2.1.0"
 authors = [{name = "Stephane REY"}]
 description = "Antenna tracking and control application"
 readme = "README.md"
-requires-python = ">=3.12,<3.15"
+requires-python = ">=3.9,<3.10"
 dependencies = [
   "PyQt5>=5.15,<6",
   "qasync>=0.27,<1",
@@ -28,6 +28,13 @@ antrack = "antrack.main:main"
 dev = [
   "pytest>=8,<9",
 ]
+
+# Informational Windows prerequisites; these native components are not
+# installable by pip and must be installed system-wide.
+[tool.antrack.system-dependencies]
+pothossdr = "2021.07.25-vc16-x64"
+soapysdr = "0.8.1"
+sdrplay-api = "3.15"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

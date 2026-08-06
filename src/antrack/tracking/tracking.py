@@ -918,8 +918,20 @@ class Tracker:
             self._tel_state_prev = True
         self._none_tel_streak = 0
 
-        az_route_error = constrained_azimuth_error(az_cur, self.tracked_object.az_set, az_forbidden)
-        el_route_error = constrained_elevation_error(el_cur, self.tracked_object.el_set, el_forbidden)
+        antenna_state = getattr(self.axis_client_qt, "antenna", None)
+        mechanical_az = getattr(antenna_state, "az_uncorrected", az_cur)
+        mechanical_el = getattr(antenna_state, "el_uncorrected", el_cur)
+        target_converter = getattr(self.axis_client_qt, "to_hardware_position", None)
+        if callable(target_converter):
+            mechanical_target_az, mechanical_target_el = target_converter(
+                self.tracked_object.az_set,
+                self.tracked_object.el_set,
+            )
+        else:
+            mechanical_target_az = self.tracked_object.az_set
+            mechanical_target_el = self.tracked_object.el_set
+        az_route_error = constrained_azimuth_error(mechanical_az, mechanical_target_az, az_forbidden)
+        el_route_error = constrained_elevation_error(mechanical_el, mechanical_target_el, el_forbidden)
         az_blocked = az_route_error is None
         el_blocked = el_route_error is None
 

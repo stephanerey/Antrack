@@ -677,6 +677,13 @@ class AxisClientPollingAdapter:
         self.thread_manager = thread_manager
 
     def _cached_antenna_telemetry_payload(self):
+        getter = getattr(self.client, "get_antenna_telemetry", None)
+        has_position_conversion = hasattr(self.client, "az_position_offset")
+        if has_position_conversion and callable(getter):
+            try:
+                return getter()
+            except Exception:
+                pass
         backend = getattr(self.client, "backend", None)
         get_telemetry = getattr(backend, "get_telemetry", None)
         if callable(get_telemetry):
@@ -693,12 +700,16 @@ class AxisClientPollingAdapter:
                 return dict(vars(antenna))
             except Exception:
                 pass
-        getter = getattr(self.client, "get_antenna_telemetry", None)
-        if callable(getter):
-            return getter()
         return None
 
     def _cached_snapshot_payload(self):
+        snapshot = getattr(self.client, "snapshot", None)
+        has_position_conversion = hasattr(self.client, "az_position_offset")
+        if has_position_conversion and callable(snapshot):
+            try:
+                return snapshot()
+            except Exception:
+                pass
         backend = getattr(self.client, "backend", None)
         snapshot = getattr(backend, "snapshot", None)
         if callable(snapshot):
@@ -710,9 +721,6 @@ class AxisClientPollingAdapter:
                 return value
             except Exception:
                 pass
-        snapshot = getattr(self.client, "snapshot", None)
-        if callable(snapshot):
-            return snapshot()
         return None
 
     def start(self, pos_interval: float = 0.2, status_interval: float = 1.0):
@@ -749,6 +757,7 @@ class AxisClientPollingAdapter:
         last_hb = time.monotonic()
         ticks = 0
         while worker and not worker.abort:
+            cycle_started = time.monotonic()
             try:
                 poll_position = getattr(self.client, "poll_position", None) or self.client.get_position
                 az, el = poll_position()
@@ -773,7 +782,8 @@ class AxisClientPollingAdapter:
                     logger.warning("Position poll iteration failed: %s", exc)
                 except Exception:
                     pass
-            time.sleep(interval)
+            cycle_elapsed = max(0.0, time.monotonic() - cycle_started)
+            time.sleep(max(0.0, float(interval) - cycle_elapsed))
             worker = self.thread_manager.get_worker("AxisPositionPoller")
 
     def _poll_status_loop(self, interval: float = 1.0):

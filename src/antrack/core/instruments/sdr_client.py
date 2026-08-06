@@ -4,9 +4,48 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import threading
 import time
+from pathlib import Path
 from typing import Any, Optional
+
+
+_WINDOWS_DLL_DIRECTORY_HANDLES: list[Any] = []
+
+
+def _configure_windows_sdr_dll_search() -> None:
+    """Make native Pothos/SDRplay DLLs visible to Python 3.8+ on Windows."""
+    if os.name != "nt" or not hasattr(os, "add_dll_directory"):
+        return
+
+    program_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+    pothos_root = Path(os.environ.get("SOAPY_SDR_ROOT_PATH", program_files / "PothosSDR"))
+    candidates = (
+        pothos_root / "bin",
+        program_files / "SDRplay" / "API" / "x64",
+    )
+    existing_path = os.environ.get("PATH", "")
+    existing_entries = [entry for entry in existing_path.split(os.pathsep) if entry]
+    search_entries = [str(candidate) for candidate in candidates if candidate.is_dir()]
+    os.environ["PATH"] = os.pathsep.join(
+        search_entries
+        + [
+            entry
+            for entry in existing_entries
+            if all(Path(entry) != candidate for candidate in candidates)
+        ]
+    )
+    for candidate in candidates:
+        if not candidate.is_dir():
+            continue
+        try:
+            _WINDOWS_DLL_DIRECTORY_HANDLES.append(os.add_dll_directory(str(candidate)))
+        except OSError:
+            continue
+
+
+_configure_windows_sdr_dll_search()
 
 import numpy as np
 from PyQt5.QtCore import QObject, QTimer, Qt, pyqtSignal

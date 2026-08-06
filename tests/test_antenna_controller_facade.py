@@ -87,6 +87,9 @@ class FakeBackend(BaseAntennaBackend):
         self.calls.append("stop_el")
         return 1
 
+    async def set_target_position(self, azimuth: float, elevation: float) -> None:
+        self.calls.append(("set_target_position", azimuth, elevation))
+
     async def get_position(self):
         self.calls.append("get_position")
         return 12.5, 34.5
@@ -144,6 +147,39 @@ def test_controller_telemetry_payload_includes_index_fields():
     assert payload["index_el"] == 2
 
 
+def test_controller_applies_position_offsets_and_preserves_uncorrected_values():
+    backend = FakeBackend()
+    backend.telemetry.az = 359.0
+    backend.telemetry.el = 10.0
+    controller = AntennaControllerQt(
+        backend,
+        thread_manager=DummyThreadManager(),
+        position_offsets=(2.0, -1.5),
+    )
+
+    payload = controller.get_antenna_telemetry()
+
+    assert payload["az"] == 1.0
+    assert payload["el"] == 8.5
+    assert payload["az_uncorrected"] == 359.0
+    assert payload["el_uncorrected"] == 10.0
+    assert backend.telemetry.az == 359.0
+    assert backend.telemetry.el == 10.0
+
+
+def test_controller_compensates_offsets_for_absolute_target_commands():
+    backend = FakeBackend()
+    controller = AntennaControllerQt(
+        backend,
+        thread_manager=DummyThreadManager(),
+        position_offsets=(2.0, -1.5),
+    )
+
+    controller.set_target_position(1.0, 8.5)
+
+    assert backend.calls == [("set_target_position", 359.0, 10.0)]
+
+
 def test_controller_methods_map_to_backend_calls():
     backend = FakeBackend()
     controller = AntennaControllerQt(backend, thread_manager=DummyThreadManager())
@@ -173,6 +209,22 @@ def test_controller_manual_commands_are_submitted_without_blocking_api():
     assert backend.calls == [("set_az_speed", 42), "move_cw", "stop_az"]
     assert controller.antenna.az_setrate == 42.0
     assert results == [("jog_az_cw", True, ""), ("stop_az", True, "")]
+
+
+def test_controller_emergency_stop_submits_both_axis_stops():
+    backend = FakeBackend()
+    backend.state = AntennaConnectionState.CONNECTED
+    controller = AntennaControllerQt(backend, thread_manager=SubmittingThreadManager())
+
+    future = controller.emergency_stop_async()
+
+    assert future.done()
+    assert backend.calls == ["stop_az", "stop_el"]
+    assert controller.axis_status == {
+        "antenna": "STOPPED",
+        "azimuth": "STOP",
+        "elevation": "STOP",
+    }
 
 
 def test_axis_driver_controller_uses_extended_poll_timeouts():

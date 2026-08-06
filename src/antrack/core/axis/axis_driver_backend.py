@@ -71,6 +71,7 @@ class AxisDriverBackend(BaseAntennaBackend):
     _BACKGROUND_DEFER_STEP_S = 0.005
     _BACKGROUND_DEFER_MAX_S = 0.05
     _COMMAND_PRIORITY_WINDOW_S = 0.15
+    _INDEX_REFRESH_INTERVAL_S = 10.0
 
     def __init__(
         self,
@@ -92,6 +93,7 @@ class AxisDriverBackend(BaseAntennaBackend):
         self._io_lock = None
         self._last_status_payload = self._empty_status_payload()
         self._consecutive_failures = 0
+        self._communication_loss_notified = False
         self._axis_failure_counts = {"AZ": 0, "EL": 0}
         self._diag_window_started_monotonic = time.monotonic()
         self._diag_requests = 0
@@ -112,6 +114,7 @@ class AxisDriverBackend(BaseAntennaBackend):
         self._diag_latency_max_s: float | None = None
         self._position_last_update_monotonic: float | None = None
         self._status_last_update_monotonic: float | None = None
+        self._index_last_update_monotonic: float | None = None
         self._position_interval_count = 0
         self._position_interval_total_s = 0.0
         self._position_interval_last_s: float | None = None
@@ -375,6 +378,13 @@ class AxisDriverBackend(BaseAntennaBackend):
         if background and not await self._await_background_slot("safety_status"):
             raise _BackgroundPollDeferred("Background safety status deferred for active command")
         status_mode = self._status_read_mode()
+        now_monotonic = time.monotonic()
+        refresh_indexes = (
+            not background
+            or status_mode != self.STATUS_READ_MODE_MINIMAL_SINGLE_REGISTER
+            or self._index_last_update_monotonic is None
+            or now_monotonic - self._index_last_update_monotonic >= self._INDEX_REFRESH_INTERVAL_S
+        )
         if background and status_mode in {
             self.STATUS_READ_MODE_SINGLE_REGISTER,
             self.STATUS_READ_MODE_MINIMAL_SINGLE_REGISTER,
@@ -384,11 +394,13 @@ class AxisDriverBackend(BaseAntennaBackend):
                     self.config.az_slave_address,
                     background=True,
                     mode=status_mode,
+                    force_index=refresh_indexes,
                 )
                 el_status = await self._read_status_single_async(
                     self.config.el_slave_address,
                     background=True,
                     mode=status_mode,
+                    force_index=refresh_indexes,
                 )
             except _BackgroundPollDeferred:
                 self._background_status_skips += 1
@@ -403,11 +415,13 @@ class AxisDriverBackend(BaseAntennaBackend):
                         self.config.az_slave_address,
                         background=background,
                         mode=status_mode,
+                        force_index=refresh_indexes,
                     )
                     el_status = self._read_status_single_locked(
                         self.config.el_slave_address,
                         background=background,
                         mode=status_mode,
+                        force_index=refresh_indexes,
                     )
 
         az_motion = az_status["motion"]
@@ -428,8 +442,12 @@ class AxisDriverBackend(BaseAntennaBackend):
 
         self.telemetry.endstop_az = endstop_az
         self.telemetry.endstop_el = endstop_el
-        self.telemetry.index_az = index_az
-        self.telemetry.index_el = index_el
+        if index_az is not None:
+            self.telemetry.index_az = index_az
+        if index_el is not None:
+            self.telemetry.index_el = index_el
+        if index_az is not None and index_el is not None:
+            self._index_last_update_monotonic = time.monotonic()
         self.telemetry.motor_alarm_az = alarm_az
         self.telemetry.motor_alarm_el = alarm_el
         self.telemetry.modbus_status_az = MODBUS_OK
@@ -449,8 +467,8 @@ class AxisDriverBackend(BaseAntennaBackend):
             "motion_el": el_motion,
             "endstop_az": endstop_az,
             "endstop_el": endstop_el,
-            "index_az": index_az,
-            "index_el": index_el,
+            "index_az": self.telemetry.index_az,
+            "index_el": self.telemetry.index_el,
             "motor_alarm_az": alarm_az,
             "motor_alarm_el": alarm_el,
             "modbus_az": MODBUS_OK,
@@ -555,12 +573,15 @@ class AxisDriverBackend(BaseAntennaBackend):
         *,
         background: bool = False,
         mode: str | None = None,
+        force_index: bool = False,
     ) -> dict[str, int | bool | None]:
         selected_mode = str(mode or self._status_read_mode()).strip().lower()
         includes_position = selected_mode != self.STATUS_READ_MODE_MINIMAL_SINGLE_REGISTER or bool(
             getattr(self.config, "status_include_position", False)
         )
-        include_index = not (background and selected_mode == self.STATUS_READ_MODE_MINIMAL_SINGLE_REGISTER)
+        include_index = force_index or not (
+            background and selected_mode == self.STATUS_READ_MODE_MINIMAL_SINGLE_REGISTER
+        )
         payload: dict[str, int | bool | None] = {
             "motion": int(
                 self._read_register_locked(
@@ -616,12 +637,15 @@ class AxisDriverBackend(BaseAntennaBackend):
         *,
         background: bool,
         mode: str | None = None,
+        force_index: bool = False,
     ) -> dict[str, int | bool | None]:
         selected_mode = str(mode or self._status_read_mode()).strip().lower()
         includes_position = selected_mode != self.STATUS_READ_MODE_MINIMAL_SINGLE_REGISTER or bool(
             getattr(self.config, "status_include_position", False)
         )
-        include_index = not (background and selected_mode == self.STATUS_READ_MODE_MINIMAL_SINGLE_REGISTER)
+        include_index = force_index or not (
+            background and selected_mode == self.STATUS_READ_MODE_MINIMAL_SINGLE_REGISTER
+        )
         payload: dict[str, int | bool | None] = {
             "motion": int(
                 await self._read_register(
@@ -1445,6 +1469,7 @@ class AxisDriverBackend(BaseAntennaBackend):
             if self.is_connected():
                 self.state = AntennaConnectionState.CONNECTED
             self.last_error = None
+            self._communication_loss_notified = False
         if self._diag_failures == 0:
             self._diag_last_error = None
         self._maybe_log_diagnostics()
@@ -1483,6 +1508,7 @@ class AxisDriverBackend(BaseAntennaBackend):
                 setattr(self.telemetry, f"modbus_status_{affected_axis.lower()}", MODBUS_FAIL)
         self._consecutive_failures = max(self._axis_failure_counts.values(), default=0)
         if self._consecutive_failures >= self._FAILURE_THRESHOLD:
+            first_loss_notification = not self._communication_loss_notified
             self.state = AntennaConnectionState.DEGRADED
             self.logger.warning(
                 "AxisDriver Modbus degraded after %d consecutive failures during %s: %s",
@@ -1490,6 +1516,9 @@ class AxisDriverBackend(BaseAntennaBackend):
                 context,
                 exc,
             )
+            if first_loss_notification:
+                self._communication_loss_notified = True
+                self._notify_disconnect()
         elif not background:
             self.logger.warning(
                 "AxisDriver Modbus transient failure during %s (%d/%d): %s",

@@ -32,9 +32,12 @@ from antrack.tracking.tracking_diagnostics import load_tracking_diagnostics_conf
 class TrackingUiMixin:
     """Keep tracking selection and tracking-state UI logic out of main_ui.py."""
 
+    _DEFAULT_MANUAL_RATE = 150
+
     def setup_manual_antenna_controls(self):
-        """Wire the manual-control panel and initialize it in Auto mode."""
-        self._manual_control_mode = False
+        """Wire manual controls and initialize the idle state in Manual mode."""
+        self._manual_control_mode = True
+        self._manual_setpoint_mode = True
         self._manual_jog_state = {"az": None, "el": None}
 
         command_signal = getattr(getattr(self, "axis_client", None), "manual_command_finished", None)
@@ -47,12 +50,15 @@ class TrackingUiMixin:
 
         manual_btn = getattr(self, "pushButton_antenna_manual", None)
         if manual_btn is not None:
-            manual_btn.setCheckable(True)
+            manual_btn.setCheckable(False)
             try:
                 manual_btn.clicked.disconnect()
             except Exception:
                 pass
-            manual_btn.clicked.connect(self.on_manual_mode_toggled)
+            manual_btn.setText("Emergency Stop")
+            manual_btn.setStyleSheet(red_label_color)
+            manual_btn.setToolTip("Arret immediat des deux axes de l'antenne.")
+            manual_btn.clicked.connect(self.on_emergency_stop_clicked)
 
         goto_btn = getattr(self, "pushButton_antenna_manual_goto", None)
         if goto_btn is not None:
@@ -72,7 +78,7 @@ class TrackingUiMixin:
             button.pressed.connect(lambda a=axis, d=direction: self._start_manual_jog(a, d))
             button.released.connect(lambda a=axis: self._stop_manual_jog(a))
 
-        self._apply_manual_mode_ui()
+        self._set_manual_control_mode(True)
 
     def _antenna_settings(self) -> dict:
         if not isinstance(self.settings, dict):
@@ -182,38 +188,24 @@ class TrackingUiMixin:
             if widget is not None:
                 widget.setEnabled(enabled)
 
-        button = getattr(self, "pushButton_antenna_manual", None)
-        if button is not None:
-            button.blockSignals(True)
-            button.setChecked(enabled)
-            button.blockSignals(False)
-            button.setText("Manual" if enabled else "Auto")
-            button.setStyleSheet(orange_label_color if enabled else "")
+    def _set_default_manual_rates(self) -> None:
+        for attr_name in ("lineEdit_azimuth_goto_rate", "lineEdit_elevation_goto_rate"):
+            widget = getattr(self, attr_name, None)
+            if widget is not None:
+                widget.setText(str(self._DEFAULT_MANUAL_RATE))
 
     def _set_manual_control_mode(self, enabled: bool):
+        """Reflect the automatic Manual/Auto state without controlling motion."""
         enabled = bool(enabled)
         self._manual_control_mode = enabled
         self._manual_setpoint_mode = enabled
         if enabled:
-            if getattr(self, "tracker", None) and self.tracker.is_running():
-                self._stop_tracking_loop_from_ui()
-            if getattr(self, "positioner", None) and self.positioner.is_running():
-                self._stop_positioning_loop_from_ui()
-            self._stop_manual_jog("az")
-            self._stop_manual_jog("el")
-            try:
-                self.ephem.stop_object("primary")
-            except Exception:
-                pass
+            self._set_default_manual_rates()
         else:
-            if getattr(self, "positioner", None) and self.positioner.is_running():
-                self._stop_positioning_loop_from_ui()
             self._stop_manual_jog("az")
             self._stop_manual_jog("el")
         self._apply_manual_mode_ui()
-        if not enabled and not self._motion_controller_running():
-            self._ui_show_tracking_stopped()
-        elif enabled:
+        if enabled:
             try:
                 if hasattr(self, "label_antenna_status"):
                     self.label_antenna_status.setText("Manual")
@@ -222,7 +214,45 @@ class TrackingUiMixin:
                 pass
 
     def on_manual_mode_toggled(self, checked: bool):
-        self._set_manual_control_mode(bool(checked))
+        """Compatibility hook: the mode is now driven by tracking state."""
+        del checked
+        self._apply_manual_mode_ui()
+
+    def on_emergency_stop_clicked(self):
+        """Stop motion controllers and unconditionally request both axes to stop."""
+        self._auto_restart_tracking = False
+        try:
+            if getattr(self, "tracker", None) is not None:
+                self.tracker.stop()
+        except Exception as exc:
+            self.logger.error(f"Emergency stop tracker error: {exc}")
+        try:
+            if getattr(self, "positioner", None) is not None:
+                self.positioner.stop()
+        except Exception as exc:
+            self.logger.error(f"Emergency stop positioner error: {exc}")
+
+        self.stop_tracking_ui_timer()
+        self._manual_jog_state = {"az": None, "el": None}
+
+        try:
+            axis_client = getattr(self, "axis_client", None)
+            if axis_client is not None:
+                emergency_stop = getattr(axis_client, "emergency_stop_async", None)
+                if callable(emergency_stop):
+                    emergency_stop()
+                else:
+                    axis_client.stop_manual_axis_async("az")
+                    axis_client.stop_manual_axis_async("el")
+        except Exception as exc:
+            self.logger.error(f"Emergency stop antenna command error: {exc}")
+
+        self._ui_show_tracking_stopped()
+        try:
+            self.pushButton_antenna_track.setText("Track")
+            self.status_bar.showMessage("EMERGENCY STOP: antenna motion stopped", 5000)
+        except Exception:
+            pass
 
     def _manual_rate_for_axis(self, axis: str) -> float | None:
         edit_attr = "lineEdit_azimuth_goto_rate" if axis == "az" else "lineEdit_elevation_goto_rate"
@@ -350,6 +380,12 @@ class TrackingUiMixin:
             pass
 
     def _ensure_positioner(self) -> bool:
+        if self.positioner is not None and getattr(self.positioner, "axis_client_qt", None) is not self.axis_client:
+            try:
+                self.positioner.stop()
+            except Exception:
+                pass
+            self.positioner = None
         if self.positioner is None:
             try:
                 self.positioner = PositioningController(
@@ -399,16 +435,37 @@ class TrackingUiMixin:
         except Exception as exc:
             self.logger.error(f"_clear_selected_target_details error: {exc}")
 
-    def _start_fixed_positioning_motion(self, attempts_left: int = 20):
+    def _start_fixed_positioning_motion(self, attempts_left: int = 20, generation: int | None = None):
         """Start fixed-position motion toward the already-loaded AZ/EL setpoints."""
         try:
+            if generation is not None and generation != getattr(self, "_positioning_start_generation", 0):
+                return
+            if not self.has_connection():
+                self._positioning_motion_expected = False
+                self.logger.warning("[Positioning] Start abandoned: antenna disconnected")
+                self.status_bar.showMessage("Positioning non demarre: antenne deconnectee", 5000)
+                return
             if getattr(self, "tracker", None) and self.tracker.is_running():
                 if attempts_left > 0:
-                    QTimer.singleShot(100, lambda: self._start_fixed_positioning_motion(attempts_left - 1))
+                    QTimer.singleShot(
+                        100,
+                        lambda: self._start_fixed_positioning_motion(attempts_left - 1, generation),
+                    )
                 else:
                     self.logger.warning("[Positioning] Tracker still running; fixed-position restart abandoned")
+                    self._positioning_motion_expected = False
+                    self.status_bar.showMessage("Positioning non demarre: tracker toujours actif", 5000)
                 return
             if getattr(self, "positioner", None) and self.positioner.is_running():
+                if attempts_left > 0:
+                    QTimer.singleShot(
+                        100,
+                        lambda: self._start_fixed_positioning_motion(attempts_left - 1, generation),
+                    )
+                else:
+                    self._positioning_motion_expected = False
+                    self.logger.warning("[Positioning] Previous positioner still running; restart abandoned")
+                    self.status_bar.showMessage("Positioning non demarre: ancien mouvement toujours actif", 5000)
                 return
             if not self._ensure_positioner():
                 return
@@ -416,7 +473,15 @@ class TrackingUiMixin:
                 self.pushButton_antenna_track.setEnabled(True)
                 self.pushButton_antenna_track.setText("Stop")
             self.positioner.start()
+            if not self.positioner.is_running():
+                self._positioning_motion_expected = False
+                self.logger.error("[Positioning] Worker failed to start")
+                self.status_bar.showMessage("Positioning non demarre: worker indisponible", 5000)
+                return
+            self._positioning_motion_expected = True
             self.start_tracking_ui_timer()
+            label = getattr(self, "_pending_positioning_label", "Positioning")
+            self.status_bar.showMessage(f"{label} en cours", 3000)
         except Exception as exc:
             self.logger.error(f"_start_fixed_positioning_motion error: {exc}")
 
@@ -428,6 +493,10 @@ class TrackingUiMixin:
     def start_fixed_positioning(self, az_set: float, el_set: float, label: str = "Goto"):
         """Drive the antenna to a fixed AZ/EL target and stop on arrival."""
         self._manual_setpoint_mode = True
+        self._positioning_start_generation = getattr(self, "_positioning_start_generation", 0) + 1
+        generation = self._positioning_start_generation
+        self._positioning_motion_expected = False
+        self._pending_positioning_label = str(label)
 
         if getattr(self, "tracker", None) and self.tracker.is_running():
             self._stop_tracking_loop_from_ui()
@@ -452,7 +521,11 @@ class TrackingUiMixin:
             pass
 
         self._clear_selected_target_details()
-        QTimer.singleShot(100, lambda: self._start_fixed_positioning_motion(attempts_left=20))
+        self.status_bar.showMessage(f"Demarrage {label}...", 3000)
+        QTimer.singleShot(
+            100,
+            lambda: self._start_fixed_positioning_motion(attempts_left=20, generation=generation),
+        )
 
     def _apply_selected_target_header_style(self):
         """Keep the selected-target header centered and visually prominent."""
@@ -969,6 +1042,7 @@ class TrackingUiMixin:
             payload["az"] = corrected_az
             payload["el"] = corrected_el
             self.ui_update_tracked_display(payload)
+            self._update_tracking_ui()
 
             az_ok = isinstance(self.tracked_object.az_set, (int, float))
             el_ok = isinstance(self.tracked_object.el_set, (int, float))
@@ -987,8 +1061,6 @@ class TrackingUiMixin:
     def start_object_selection_tracking(self):
         """Start the periodic position computation for the selected object."""
         try:
-            if getattr(self, "_manual_control_mode", False):
-                self._set_manual_control_mode(False)
             self._manual_setpoint_mode = False
             if getattr(self, "positioner", None) and self.positioner.is_running():
                 self._stop_positioning_loop_from_ui()
@@ -1208,22 +1280,13 @@ class TrackingUiMixin:
             self.logger.error(f"Erreur stop_tracking_ui_timer: {exc}")
 
     def _ui_show_tracking_stopped(self):
-        """Display the stopped state and reset error visuals."""
+        """Display the stopped state while preserving selected-target visuals."""
+        self._set_manual_control_mode(True)
         try:
             if hasattr(self, "label_antenna_status"):
                 self.label_antenna_status.setText("Stopped")
                 self.label_antenna_status.setStyleSheet(red_label_color)
-            if hasattr(self, "label_antenna_az_error"):
-                self.label_antenna_az_error.setText("-.-- °")
-                self.label_antenna_az_error.setStyleSheet(lightgrey_label_color)
-            self.g1.set_setpoint(None)
-            self.g1.set_error(None)
-
-            if hasattr(self, "label_antenna_el_error"):
-                self.label_antenna_el_error.setText("-.-- °")
-                self.label_antenna_el_error.setStyleSheet(lightgrey_label_color)
-            self.g2.set_setpoint(None)
-            self.g2.set_error(None)
+            self._update_tracking_ui()
         except Exception:
             pass
 
@@ -1260,6 +1323,8 @@ class TrackingUiMixin:
                     self.logger.warning(f"[Tracking] prime_axis_motion before start failed: {exc}")
 
                 self.tracker.start()
+                if self.tracker.is_running():
+                    self._set_manual_control_mode(False)
 
                 try:
                     if hasattr(self, "label_antenna_az_set_deg"):
@@ -1303,12 +1368,33 @@ class TrackingUiMixin:
         Update tracking status, errors, and gauges from telemetry and setpoints.
         """
         try:
+            if getattr(self, "tracked_object", None) is None:
+                return
             if not hasattr(self, "_ui_tick"):
                 self._ui_tick = 0
             self._ui_tick += 1
 
             tracker_running = bool(getattr(self, "tracker", None) and self.tracker.is_running())
             positioner_running = bool(getattr(self, "positioner", None) and self.positioner.is_running())
+            if (
+                getattr(self, "_positioning_motion_expected", False)
+                and not positioner_running
+                and not tracker_running
+            ):
+                self._positioning_motion_expected = False
+                reason = getattr(getattr(self, "positioner", None), "last_error", None)
+                if not reason:
+                    reason = getattr(getattr(self, "positioner", None), "last_stop_reason", None)
+                label = getattr(self, "_pending_positioning_label", "Positioning")
+                if reason == "position reached":
+                    self.status_bar.showMessage(f"{label} atteint", 5000)
+                else:
+                    detail = reason or "worker arrete sans resultat"
+                    self.logger.warning("[Positioning] %s stopped: %s", label, detail)
+                    self.status_bar.showMessage(f"{label} interrompu: {detail}", 8000)
+            manual_mode = not tracker_running
+            if bool(getattr(self, "_manual_control_mode", True)) != manual_mode:
+                self._set_manual_control_mode(manual_mode)
             running = tracker_running or positioner_running
             if hasattr(self, "label_antenna_status"):
                 if tracker_running and self._tracking_target_below_horizon():
@@ -1342,7 +1428,7 @@ class TrackingUiMixin:
             az_set = getattr(self.tracked_object, "az_set", None)
             el_set = getattr(self.tracked_object, "el_set", None)
 
-            if running and isinstance(az_set, (int, float)) and isinstance(el_set, (int, float)):
+            if isinstance(az_set, (int, float)) and isinstance(el_set, (int, float)):
                 if hasattr(self, "label_antenna_az_set_deg"):
                     self.label_antenna_az_set_deg.setText(f"{az_set:.2f}°")
                 if hasattr(self, "label_antenna_el_set_deg"):
@@ -1385,6 +1471,8 @@ class TrackingUiMixin:
                     self.g2.set_error(None)
                 except Exception:
                     pass
+
+            if not running:
                 try:
                     if hasattr(self, "pushButton_antenna_track"):
                         self.pushButton_antenna_track.setText("Track")
@@ -1397,8 +1485,6 @@ class TrackingUiMixin:
 
     def on_apply_target_clicked(self):
         try:
-            if getattr(self, "_manual_control_mode", False):
-                self._set_manual_control_mode(False)
             self._manual_setpoint_mode = False
             if getattr(self, "positioner", None) and self.positioner.is_running():
                 self._stop_positioning_loop_from_ui()
@@ -1447,13 +1533,6 @@ class TrackingUiMixin:
             if not self.has_connection():
                 QMessageBox.warning(self, "Tracking", "Veuillez d'abord vous connecter au serveur Axis.")
                 return
-            if (
-                getattr(self, "_manual_control_mode", False)
-                and not (getattr(self, "positioner", None) and self.positioner.is_running())
-            ):
-                QMessageBox.information(self, "Tracking", "Repassez en mode Auto pour utiliser Track.")
-                return
-
             if self.tracker is None:
                 try:
                     self.tracker = Tracker(
@@ -1546,9 +1625,6 @@ class TrackingUiMixin:
             if not self.has_connection():
                 QMessageBox.warning(self, "Park", "Veuillez d'abord vous connecter au serveur Axis.")
                 return
-            if getattr(self, "_manual_control_mode", False):
-                self._set_manual_control_mode(False)
-
             try:
                 self.ephem.stop_object("primary")
             except Exception:
@@ -1577,14 +1653,6 @@ class TrackingUiMixin:
                 return
 
             self.start_fixed_positioning(park_az, park_el, label="Park")
-
-            try:
-                self.status_bar.showMessage(
-                    f"Park en cours: AZ={park_az:.2f}° EL={park_el:.2f}°",
-                    5000,
-                )
-            except Exception:
-                pass
 
         except Exception as exc:
             self.logger.error(f"Erreur on_park_button_clicked: {exc}")
@@ -1634,6 +1702,34 @@ class TrackingUiMixin:
 
     def _on_multi_pick(self, obj_type: str, name: str):
         try:
+            if obj_type == "Reference":
+                reference = getattr(self, "_fixed_references_by_name", {}).get(str(name).casefold())
+                if not isinstance(reference, dict):
+                    raise ValueError(f"Reference fixe introuvable: {name}")
+                if getattr(self, "positioner", None) and self.positioner.is_running():
+                    self._stop_positioning_loop_from_ui()
+                self.ephem.stop_object("primary")
+                self._manual_setpoint_mode = True
+                azimuth = float(reference["azimuth"])
+                elevation = float(reference["elevation"])
+                self.tracked_object.az_theoretical_deg = azimuth
+                self.tracked_object.el_theoretical_deg = elevation
+                self._apply_manual_setpoints(azimuth, elevation)
+                self.ui_update_tracked_display(
+                    {
+                        "name": reference["name"],
+                        "az": azimuth,
+                        "el": elevation,
+                        "el_now_deg": elevation,
+                        "visible_now": elevation > 0.0,
+                    }
+                )
+                self._update_tracking_ui()
+                self.status_bar.showMessage(
+                    f"Reference selectionnee: {reference['name']} - AZ={azimuth:.1f}° EL={elevation:.1f}°",
+                    4000,
+                )
+                return
             self._select_target_from_card(obj_type, name)
             self.on_apply_target_clicked()
         except Exception as exc:

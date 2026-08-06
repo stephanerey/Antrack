@@ -339,9 +339,6 @@ class NoiseMeasurementWidget(QWidget):
         self.absolute_value_label = QLabel("--", band)
         self.relative_value_label = QLabel("--", band)
         self.reference_value_label = QLabel("Reference: --", band)
-        self.statistics_min_label = QLabel("--", band)
-        self.statistics_mean_label = QLabel("--", band)
-        self.statistics_max_label = QLabel("--", band)
         self.absolute_value_label.setStyleSheet("font-size: 16px; font-weight: 600;")
         relative_font = QFont(self.relative_value_label.font())
         relative_font.setPointSize(max(relative_font.pointSize() + 6, 18))
@@ -353,14 +350,11 @@ class NoiseMeasurementWidget(QWidget):
         absolute_column = self._metric_column("Absolute", self.absolute_value_label, band)
         relative_column = self._metric_column("Relative", self.relative_value_label, band)
         reference_column = self._metric_column("Reference", self.reference_value_label, band)
-        statistics_min_column = self._metric_column("Min", self.statistics_min_label, band)
-        statistics_mean_column = self._metric_column("Mean", self.statistics_mean_label, band)
-        statistics_max_column = self._metric_column("Max", self.statistics_max_label, band)
 
         self.monitor_button = QPushButton(band)
         self.monitor_button.setCheckable(True)
-        self.relative_mode_button = QPushButton(band)
-        self.relative_mode_button.setCheckable(True)
+        self.reset_relative_button = QPushButton("Reset Rel.", band)
+        self.reset_relative_button.setEnabled(False)
         self.sound_button = QPushButton(band)
         self.sound_button.setCheckable(True)
         self.audio_output_combo = QComboBox(band)
@@ -384,7 +378,7 @@ class NoiseMeasurementWidget(QWidget):
         self.audio_status_label.setStyleSheet("color: #808080; font-size: 11px;")
 
         self.monitor_button.clicked.connect(self._on_monitor_toggled)
-        self.relative_mode_button.clicked.connect(self._on_relative_mode_toggled)
+        self.reset_relative_button.clicked.connect(self._on_reset_relative_clicked)
         self.sound_button.clicked.connect(self._on_sound_toggled)
         self.audio_output_combo.currentIndexChanged.connect(self._on_audio_output_changed)
         self.refresh_audio_button.clicked.connect(self._on_refresh_audio_clicked)
@@ -401,7 +395,7 @@ class NoiseMeasurementWidget(QWidget):
         monitor_controls_layout.setContentsMargins(0, 0, 0, 0)
         monitor_controls_layout.setSpacing(8)
         monitor_controls_layout.addWidget(self.monitor_button)
-        monitor_controls_layout.addWidget(self.relative_mode_button)
+        monitor_controls_layout.addWidget(self.reset_relative_button)
         monitor_controls_layout.addWidget(self.sound_button)
         monitor_controls_layout.addWidget(self.window_button)
         monitor_controls_layout.addWidget(self.clear_button)
@@ -417,10 +411,6 @@ class NoiseMeasurementWidget(QWidget):
         scale_controls_layout.addWidget(self.y_min_spin)
         scale_controls_layout.addWidget(QLabel("Y max", scale_controls_row))
         scale_controls_layout.addWidget(self.y_max_spin)
-        scale_controls_layout.addSpacing(12)
-        scale_controls_layout.addWidget(statistics_min_column)
-        scale_controls_layout.addWidget(statistics_mean_column)
-        scale_controls_layout.addWidget(statistics_max_column)
         scale_controls_layout.addStretch(1)
 
         audio_controls_row = QWidget(band)
@@ -465,7 +455,6 @@ class NoiseMeasurementWidget(QWidget):
         root_layout.addWidget(band)
         root_layout.addWidget(self.plot, 1)
 
-        self.relative_mode_button.setEnabled(False)
         self.sound_button.setEnabled(False)
         self.window_button.setEnabled(False)
         self.clear_button.setEnabled(False)
@@ -493,7 +482,6 @@ class NoiseMeasurementWidget(QWidget):
             self.monitor_button.setChecked(active)
         finally:
             self.monitor_button.blockSignals(False)
-        self.relative_mode_button.setEnabled(active)
         self.sound_button.setEnabled(active and self._can_attempt_audio())
         self.window_button.setEnabled(active)
         self.clear_button.setEnabled(active)
@@ -507,11 +495,6 @@ class NoiseMeasurementWidget(QWidget):
                 self.sound_button.setChecked(False)
             finally:
                 self.sound_button.blockSignals(False)
-            try:
-                self.relative_mode_button.blockSignals(True)
-                self.relative_mode_button.setChecked(False)
-            finally:
-                self.relative_mode_button.blockSignals(False)
             self._state.set_relative_mode(False)
             self._state.reference_absolute_db = None
             self._state.clear_history()
@@ -525,26 +508,13 @@ class NoiseMeasurementWidget(QWidget):
         self.set_monitor_active(checked)
         self.monitorToggled.emit(self._monitor_active)
 
-    def _on_relative_mode_toggled(self, checked: bool) -> None:
-        if not self._monitor_active:
+    def _on_reset_relative_clicked(self) -> None:
+        if not self._state.reset_relative_reference():
+            self._set_status("Relative reset skipped: no valid current measurement.", 4000)
             return
-        if checked and not self._state.set_relative_mode(True):
-            self._set_status("Noise reference capture skipped: no valid measurement yet.", 4000)
-            try:
-                self.relative_mode_button.blockSignals(True)
-                self.relative_mode_button.setChecked(False)
-            finally:
-                self.relative_mode_button.blockSignals(False)
-            self._update_button_text()
-            self._update_display_labels()
-            self._refresh_plot(force=True)
-            return
-        if not checked:
-            self._state.set_relative_mode(False)
-        self._update_plot_axis_label()
-        self._update_button_text()
         self._update_display_labels()
         self._refresh_plot(force=True)
+        self._apply_sound_target(self._sound_driver_value())
 
     def _on_sound_toggled(self, checked: bool) -> None:
         if not self._monitor_active:
@@ -576,7 +546,6 @@ class NoiseMeasurementWidget(QWidget):
 
     def _on_reset_statistics_clicked(self) -> None:
         self._state.reset_statistics()
-        self._update_statistics_display()
         self._refresh_plot(force=True)
 
     def _on_auto_scale_y_toggled(self, checked: bool) -> None:
@@ -735,7 +704,9 @@ class NoiseMeasurementWidget(QWidget):
 
     def _update_button_text(self) -> None:
         self.monitor_button.setText("Monitor ON" if self._monitor_active else "Monitor OFF")
-        self.relative_mode_button.setText("Relative ON" if self._state.relative_mode else "Relative OFF")
+        self.reset_relative_button.setEnabled(
+            self._monitor_active and self._state.relative_mode and self._state.current_absolute_db is not None
+        )
         if not self._monitor_active:
             self.sound_button.setText("Sound OFF")
         elif not self._can_attempt_audio():
@@ -762,14 +733,6 @@ class NoiseMeasurementWidget(QWidget):
         self.relative_value_label.setText("--" if relative_db is None else f"{relative_db:+.2f} dB")
         reference_db = self._state.reference_absolute_db
         self.reference_value_label.setText("Reference: --" if reference_db is None else f"Reference: {reference_db:.2f} dB")
-        self._update_statistics_display()
-
-    def _update_statistics_display(self) -> None:
-        statistics = self._state.statistics()
-        values = (statistics["min"], statistics["mean"], statistics["max"])
-        labels = (self.statistics_min_label, self.statistics_mean_label, self.statistics_max_label)
-        for label, value in zip(labels, values):
-            label.setText("--" if value is None else f"{float(value):.2f} dB")
 
     def _update_statistics_plot_items(self) -> None:
         statistics = self._state.statistics()
@@ -805,6 +768,10 @@ class NoiseMeasurementWidget(QWidget):
             )
             self._has_pending_measurement = False
             if applied:
+                if not self._state.has_reference:
+                    self._state.set_relative_mode(True)
+                    self._update_plot_axis_label()
+                    self._update_button_text()
                 self._state.append_history_point(timestamp_s=self._latest_timestamp_s)
         self._update_display_labels()
         self._refresh_plot()

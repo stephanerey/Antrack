@@ -161,7 +161,9 @@ class ThreadManager:
         worker.finished.connect(thread.quit)
         worker.finished.connect(worker.deleteLater)
         thread.finished.connect(thread.deleteLater)
-        thread.finished.connect(lambda: self._cleanup_thread(thread_name))
+        thread.finished.connect(
+            lambda name=thread_name, finished_thread=thread: self._cleanup_thread(name, finished_thread)
+        )
         try:
             worker.error.connect(lambda msg, name=thread_name: self._record_error(name, msg))
         except Exception:
@@ -179,8 +181,16 @@ class ThreadManager:
 
         return worker
 
-    def _cleanup_thread(self, thread_name: str) -> None:
+    def _cleanup_thread(self, thread_name: str, finished_thread: QThread | None = None) -> None:
         """Finalize task state after thread completion."""
+        current_thread = self.threads.get(thread_name)
+        if finished_thread is not None and current_thread is not None and current_thread is not finished_thread:
+            self.logger.debug(
+                "Ignoring stale cleanup for '%s': a replacement thread is active",
+                thread_name,
+            )
+            return
+
         record = self._tasks.get(thread_name)
         if record and record.status in (TaskStatus.RUNNING, TaskStatus.FAILED, TaskStatus.CANCELLED):
             record.finished_at = time.time()
@@ -194,7 +204,7 @@ class ThreadManager:
                     record.status = TaskStatus.FINISHED
             self._retain_history(thread_name)
 
-        if thread_name in self.threads:
+        if thread_name in self.threads and (finished_thread is None or current_thread is finished_thread):
             self.threads.pop(thread_name, None)
             self.workers.pop(thread_name, None)
             self.logger.debug("Thread '%s' cleaned", thread_name)

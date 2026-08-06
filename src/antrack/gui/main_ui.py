@@ -6,7 +6,7 @@ import logging
 from pathlib import Path
 
 from PyQt5.uic import loadUi
-from PyQt5.QtWidgets import QMainWindow, QMessageBox, QStatusBar
+from PyQt5.QtWidgets import QMainWindow, QMessageBox, QStatusBar, QWidget
 
 from antrack.app_info import display_version
 from antrack.gui.calibration_ui import CalibrationUiMixin
@@ -20,7 +20,7 @@ from antrack.gui.time_ui import TimeUiMixin
 from antrack.gui.tracking_ui import TrackingUiMixin
 from antrack.gui.ephemeris_qt import EphemerisQtAdapter
 from antrack.gui.widgets.angle_gauge_widget import AngleGauge
-from antrack.gui.widgets.multi_track_card import MultiTrackTabsManager
+from antrack.gui.widgets.multi_track_card import MultiTrackTabsManager, load_fixed_references
 from antrack.tracking.ephemeris_service import EphemerisService, load_planets
 from antrack.tracking.motion_constraints import parse_forbidden_ranges
 from antrack.tracking.observer import Observer
@@ -217,12 +217,18 @@ class MainUi(
         self.ephem = EphemerisQtAdapter(base_ephem)
         self.ephem.pose_updated.connect(self._on_pose_updated)
 
+        references_page = QWidget(self.tabWidget_3)
+        references_page.setObjectName("tab_references")
+        self.tabWidget_3.addTab(references_page, "References")
+
         self.multi_cards = MultiTrackTabsManager(
             ephem=self.ephem,
             on_pick=self._on_multi_pick,
             tab_widget=self.tabWidget_3,
             time_formatter=self.format_event_time_for_ui,
             time_tooltip_formatter=self.format_event_tooltip_for_ui,
+            az_forbidden_ranges=az_forbidden,
+            el_forbidden_ranges=el_forbidden,
         )
 
         for body in ["Sun", "Moon", "Mercury", "Venus", "Mars", "Jupiter", "Saturn", "Uranus", "Neptune"]:
@@ -237,6 +243,20 @@ class MainUi(
 
         for celestial in ["Sirius", "Polaris", "Betelgeuse"]:
             self.multi_cards.add_target(tab="Celestial Objects", obj_type="Star", name=celestial)
+
+        fixed_references = load_fixed_references(self.settings, max_references=9)
+        self._fixed_references_by_name = {
+            reference["name"].casefold(): reference for reference in fixed_references
+        }
+        for index, reference in enumerate(fixed_references, start=1):
+            self.multi_cards.add_reference(
+                tab="References",
+                name=reference["name"],
+                description=reference["description"],
+                azimuth=reference["azimuth"],
+                elevation=reference["elevation"],
+                key=f"reference:{index}",
+            )
 
         self.setup_instrument_ui()
         self.setup_sdr_ui()

@@ -38,6 +38,8 @@ class PositioningController:
         self._last_el_cmd_ts = 0.0
         self._last_target_command = (None, None)
         self._last_target_command_ts = 0.0
+        self.last_stop_reason: str | None = None
+        self.last_error: str | None = None
 
     def _is_axis_driver_mode(self) -> bool:
         getter = getattr(self.axis_client_qt, "current_mode", None)
@@ -81,6 +83,8 @@ class PositioningController:
     def start(self) -> None:
         if not self.thread_manager:
             return
+        self.last_stop_reason = None
+        self.last_error = None
         worker = self.thread_manager.get_worker(self._thread_name)
         thread = getattr(self.thread_manager, "threads", {}).get(self._thread_name)
         if worker and (getattr(worker, "abort", False) or not (thread and getattr(thread, "isRunning", lambda: False)())):
@@ -144,6 +148,7 @@ class PositioningController:
         interval = float(interval or min_move_duration)
         stable_cycles = 0
         log = logging.getLogger("Positioning")
+        telemetry_missing_since = None
 
         while worker and not worker.abort:
             self._refresh_runtime_tuning()
@@ -158,6 +163,7 @@ class PositioningController:
             axis_driver_mode = self._is_axis_driver_mode()
 
             if not isinstance(az_set, (int, float)) or not isinstance(el_set, (int, float)):
+                self.last_stop_reason = "setpoints unavailable"
                 time.sleep(interval)
                 worker = self.thread_manager.get_worker(self._thread_name)
                 continue
@@ -173,14 +179,23 @@ class PositioningController:
                         self._last_target_command = target
                         self._last_target_command_ts = now_ts
                     except Exception as exc:
-                        log.warning("Positioning target command failed: %s", exc)
+                        self.last_error = f"absolute target command failed: {exc}"
+                        log.exception("Positioning aborted: %s", self.last_error)
+                        break
                 time.sleep(interval)
                 worker = self.thread_manager.get_worker(self._thread_name)
                 continue
             if not isinstance(az_cur, (int, float)) or not isinstance(el_cur, (int, float)):
+                if telemetry_missing_since is None:
+                    telemetry_missing_since = time.monotonic()
+                elif time.monotonic() - telemetry_missing_since >= 5.0:
+                    self.last_stop_reason = "position telemetry unavailable for 5 seconds"
+                    log.error("Positioning aborted: %s", self.last_stop_reason)
+                    break
                 time.sleep(interval)
                 worker = self.thread_manager.get_worker(self._thread_name)
                 continue
+            telemetry_missing_since = None
 
             polling_intervals = getattr(self.axis_client_qt, "polling_intervals", (None, None))
             position_interval_s = polling_intervals[0] if isinstance(polling_intervals, tuple) else None
@@ -201,8 +216,15 @@ class PositioningController:
                 worker = self.thread_manager.get_worker(self._thread_name)
                 continue
 
-            az_route_error = constrained_azimuth_error(az_cur, az_set, az_forbidden)
-            el_route_error = constrained_elevation_error(el_cur, el_set, el_forbidden)
+            mechanical_az = getattr(antenna_state, "az_uncorrected", az_cur)
+            mechanical_el = getattr(antenna_state, "el_uncorrected", el_cur)
+            target_converter = getattr(self.axis_client_qt, "to_hardware_position", None)
+            if callable(target_converter):
+                mechanical_target_az, mechanical_target_el = target_converter(az_set, el_set)
+            else:
+                mechanical_target_az, mechanical_target_el = az_set, el_set
+            az_route_error = constrained_azimuth_error(mechanical_az, mechanical_target_az, az_forbidden)
+            el_route_error = constrained_elevation_error(mechanical_el, mechanical_target_el, el_forbidden)
             az_blocked = az_route_error is None
             el_blocked = el_route_error is None
 
@@ -231,7 +253,20 @@ class PositioningController:
 
             if az_blocked or el_blocked:
                 stable_cycles = 0
+                blocked_axes = ", ".join(
+                    axis for axis, blocked in (("AZ", az_blocked), ("EL", el_blocked)) if blocked
+                )
+                self.last_stop_reason = f"forbidden route on {blocked_axes}"
+                log.error(
+                    "Positioning aborted: %s current=(%.3f, %.3f) target=(%.3f, %.3f)",
+                    self.last_stop_reason,
+                    az_cur,
+                    el_cur,
+                    az_set,
+                    el_set,
+                )
                 self._stop_motors(force=False)
+                break
             elif not need_az and not need_el:
                 stable_cycles += 1
                 self._stop_motors(force=False)
@@ -243,6 +278,7 @@ class PositioningController:
                         az_set,
                         el_set,
                     )
+                    self.last_stop_reason = "position reached"
                     break
             else:
                 stable_cycles = 0
@@ -300,8 +336,12 @@ class PositioningController:
             if getattr(self.axis_client_qt.antenna, "az_setrate", None) != rate_az:
                 self.axis_client_qt.antenna.az_setrate = rate_az
                 self.axis_client_qt.set_az_speed(rate_az)
-        except Exception:
-            pass
+        except Exception as exc:
+            self.last_error = f"AZ speed command failed: {exc}"
+            log = logging.getLogger("Positioning")
+            log.exception(self.last_error)
+            self._stop_motors(force=True)
+            raise
 
         try:
             if abs(el_error) > el_approach_deg:
@@ -313,8 +353,12 @@ class PositioningController:
             if getattr(self.axis_client_qt.antenna, "el_setrate", None) != rate_el:
                 self.axis_client_qt.antenna.el_setrate = rate_el
                 self.axis_client_qt.set_el_speed(rate_el)
-        except Exception:
-            pass
+        except Exception as exc:
+            self.last_error = f"EL speed command failed: {exc}"
+            log = logging.getLogger("Positioning")
+            log.exception(self.last_error)
+            self._stop_motors(force=True)
+            raise
 
         try:
             if need_az:
@@ -359,8 +403,12 @@ class PositioningController:
                     self.axis_client_qt.axis_status["azimuth"] = AxisStatus.MOTION_AZ_STOP
                     self._last_az_cmd = "STOP"
                     self._last_az_cmd_ts = now_ts
-        except Exception:
-            pass
+        except Exception as exc:
+            self.last_error = f"AZ motion command failed: {exc}"
+            log = logging.getLogger("Positioning")
+            log.exception(self.last_error)
+            self._stop_motors(force=True)
+            raise
 
         try:
             if need_el:
@@ -405,8 +453,12 @@ class PositioningController:
                     self.axis_client_qt.axis_status["elevation"] = AxisStatus.MOTION_EL_STOP
                     self._last_el_cmd = "STOP"
                     self._last_el_cmd_ts = now_ts
-        except Exception:
-            pass
+        except Exception as exc:
+            self.last_error = f"EL motion command failed: {exc}"
+            log = logging.getLogger("Positioning")
+            log.exception(self.last_error)
+            self._stop_motors(force=True)
+            raise
 
     def _stop_motors(self, *, force: bool = True) -> None:
         try:

@@ -136,6 +136,14 @@ class NoiseMeasurementState:
         self.relative_mode = True
         return True
 
+    def reset_relative_reference(self) -> bool:
+        if not self.relative_mode:
+            return False
+        if self.current_absolute_db is None or not math.isfinite(float(self.current_absolute_db)):
+            return False
+        self.reference_absolute_db = float(self.current_absolute_db)
+        return True
+
     def cycle_window(self) -> float:
         self.window_index = (self.window_index + 1) % len(self.window_options_s)
         return self.current_window_s

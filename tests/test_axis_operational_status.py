@@ -55,7 +55,7 @@ def test_axis_index_state_requires_fresh_status_and_session_reference():
     assert decode_axis_index_state(0, referenced_latched=False, status_is_fresh=True) == AxisIndexState.NOT_INDEXED
     assert decode_axis_index_state(1, referenced_latched=False, status_is_fresh=True) == AxisIndexState.INDEXED
     assert decode_axis_index_state(2, referenced_latched=False, status_is_fresh=True) == AxisIndexState.INDEXED
-    assert decode_axis_index_state(0, referenced_latched=True, status_is_fresh=True) == AxisIndexState.INDEXED
+    assert decode_axis_index_state(0, referenced_latched=True, status_is_fresh=True) == AxisIndexState.NOT_INDEXED
     assert decode_axis_index_state(1, referenced_latched=True, status_is_fresh=False) == AxisIndexState.UNKNOWN
 
 

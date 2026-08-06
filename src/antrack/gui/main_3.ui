@@ -825,14 +825,14 @@
                <widget class="QPushButton" name="pushButton_antenna_manual">
                 <property name="geometry">
                  <rect>
-                  <x>160</x>
+                  <x>110</x>
                   <y>20</y>
-                  <width>71</width>
+                  <width>121</width>
                   <height>21</height>
                  </rect>
                 </property>
                 <property name="text">
-                 <string>Manual</string>
+                 <string>Emergency Stop</string>
                 </property>
                </widget>
                <widget class="QFrame" name="frame">
@@ -968,30 +968,40 @@
                   <set>Qt::AlignLeading|Qt::AlignLeft|Qt::AlignVCenter</set>
                  </property>
                 </widget>
-                <widget class="QPushButton" name="pushButton_antenna_manual_right">
+               <widget class="QPushButton" name="pushButton_antenna_manual_right">
                  <property name="geometry">
                   <rect>
                    <x>200</x>
                    <y>30</y>
                    <width>31</width>
                    <height>31</height>
-                  </rect>
+                 </rect>
+                 </property>
+                <property name="font">
+                  <font>
+                   <pointsize>7</pointsize>
+                  </font>
                  </property>
                  <property name="text">
-                  <string>→</string>
+                  <string>CW</string>
                  </property>
                 </widget>
-                <widget class="QPushButton" name="pushButton_antenna_manual_left">
+               <widget class="QPushButton" name="pushButton_antenna_manual_left">
                  <property name="geometry">
                   <rect>
                    <x>140</x>
                    <y>30</y>
                    <width>31</width>
                    <height>31</height>
-                  </rect>
+                 </rect>
+                 </property>
+                <property name="font">
+                  <font>
+                   <pointsize>7</pointsize>
+                  </font>
                  </property>
                  <property name="text">
-                  <string>←</string>
+                  <string>CCW</string>
                  </property>
                 </widget>
                 <widget class="QLineEdit" name="lineEdit_elevation_goto_rate">

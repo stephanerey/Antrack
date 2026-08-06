@@ -11,6 +11,7 @@ from PyQt5.QtCore import QObject, pyqtSignal
 
 from antrack.core.antenna.backend import AntennaBackend
 from antrack.core.antenna.config import AntennaConnectionConfig, load_antenna_connection_config
+from antrack.core.antenna.position_offsets import corrected_position, hardware_position, load_position_offsets
 from antrack.core.antenna.types import (
     AntennaConnectionMode,
     AntennaConnectionState,
@@ -42,6 +43,7 @@ class AntennaControllerQt(QObject):
         thread_manager,
         loop_name: str = "AntennaCoreLoop",
         polling_intervals: tuple[float, float] = (0.2, 1.0),
+        position_offsets: tuple[float, float] = (0.0, 0.0),
     ) -> None:
         super().__init__()
         self.backend = backend
@@ -49,6 +51,8 @@ class AntennaControllerQt(QObject):
         self.loop_name = loop_name
         self.logger = logging.getLogger("AntennaController")
         self.polling_intervals = polling_intervals
+        self.az_position_offset = float(position_offsets[0])
+        self.el_position_offset = float(position_offsets[1])
         self.connection_state = AntennaConnectionState.DISCONNECTED
         self.server_status = self.connection_state
         self.tracking_permission_allowed = False
@@ -61,6 +65,8 @@ class AntennaControllerQt(QObject):
         self.antenna = SimpleNamespace(
             az=None,
             el=None,
+            az_uncorrected=None,
+            el_uncorrected=None,
             az_rate=0.0,
             el_rate=0.0,
             az_setrate=0.0,
@@ -93,7 +99,12 @@ class AntennaControllerQt(QObject):
             config.mode = AntennaConnectionMode.from_value(mode)
         backend = _make_backend_from_config(config)
         polling = _polling_intervals_for_config(config)
-        return cls(backend, thread_manager=thread_manager, polling_intervals=polling)
+        return cls(
+            backend,
+            thread_manager=thread_manager,
+            polling_intervals=polling,
+            position_offsets=load_position_offsets(settings),
+        )
 
     @property
     def backend_name(self) -> str:
@@ -153,11 +164,24 @@ class AntennaControllerQt(QObject):
 
     def snapshot(self) -> dict:
         self._refresh_from_backend()
-        return self.backend.snapshot().to_dict()
+        payload = self.backend.snapshot().to_dict()
+        payload["antenna"] = self.get_antenna_telemetry()
+        return payload
 
     def get_antenna_telemetry(self) -> dict:
         self._refresh_from_backend()
-        return self.backend.get_telemetry().to_dict()
+        payload = self.backend.get_telemetry().to_dict()
+        payload.update(
+            {
+                "az": self.antenna.az,
+                "el": self.antenna.el,
+                "az_uncorrected": self.antenna.az_uncorrected,
+                "el_uncorrected": self.antenna.el_uncorrected,
+                "az_position_offset": self.az_position_offset,
+                "el_position_offset": self.el_position_offset,
+            }
+        )
+        return payload
 
     def emit_versions(self) -> None:
         try:
@@ -174,7 +198,7 @@ class AntennaControllerQt(QObject):
             timeout=self._position_timeout(),
         )
         self._refresh_from_backend()
-        az, el = result
+        az, el = self.antenna.az, self.antenna.el
         if az is not None and el is not None:
             try:
                 self.antenna_position_updated.emit(float(az), float(el))
@@ -184,7 +208,7 @@ class AntennaControllerQt(QObject):
             self.antenna_telemetry_updated.emit(self.get_antenna_telemetry())
         except Exception:
             pass
-        return result
+        return az, el
 
     def get_status(self):
         result = self._run_backend_call(
@@ -210,7 +234,7 @@ class AntennaControllerQt(QObject):
             timeout=self._position_timeout(),
         )
         self._refresh_from_backend()
-        return result
+        return self.antenna.az, self.antenna.el
 
     def poll_status(self):
         backend_call = getattr(self.backend, "poll_status", None) or self.backend.get_status
@@ -222,11 +246,21 @@ class AntennaControllerQt(QObject):
         return result
 
     def set_target_position(self, azimuth: float, elevation: float, timeout: float | None = None) -> None:
+        hardware_az, hardware_el = self.to_hardware_position(azimuth, elevation)
         self._run_backend_call(
-            lambda: self.backend.set_target_position(azimuth, elevation),
+            lambda: self.backend.set_target_position(hardware_az, hardware_el),
             timeout=timeout or self._target_command_timeout(),
         )
         self._refresh_from_backend()
+
+    def to_hardware_position(self, azimuth: float, elevation: float) -> tuple[float, float]:
+        """Convert corrected coordinates to mechanical antenna coordinates."""
+        return hardware_position(
+            azimuth,
+            elevation,
+            self.az_position_offset,
+            self.el_position_offset,
+        )
 
     def set_az_speed(self, speed: float, timeout: float | None = None):
         result = self._run_backend_call(
@@ -314,6 +348,13 @@ class AntennaControllerQt(QObject):
             raise ValueError(f"Unsupported manual axis: {axis!r}")
         return self._submit_manual_command(f"stop_{axis_name}", coro_factory)
 
+    def emergency_stop_async(self):
+        """Queue an unconditional stop request for both antenna axes."""
+        self.axis_status["antenna"] = "STOPPED"
+        self.axis_status["azimuth"] = "STOP"
+        self.axis_status["elevation"] = "STOP"
+        return self._submit_manual_command("emergency_stop", self.backend.stop_all)
+
     def _submit_manual_command(self, command_name: str, coro_factory):
         if not getattr(self, "thread_manager", None):
             raise RuntimeError("ThreadManager is required for antenna controller operations")
@@ -392,6 +433,14 @@ class AntennaControllerQt(QObject):
     def _refresh_telemetry(self, telemetry: AntennaTelemetry) -> None:
         for key, value in telemetry.to_dict().items():
             setattr(self.antenna, key, value)
+        self.antenna.az_uncorrected = telemetry.az
+        self.antenna.el_uncorrected = telemetry.el
+        self.antenna.az, self.antenna.el = corrected_position(
+            telemetry.az,
+            telemetry.el,
+            self.az_position_offset,
+            self.el_position_offset,
+        )
 
     def _refresh_versions(self, versions: AntennaVersions) -> None:
         self._versions = versions

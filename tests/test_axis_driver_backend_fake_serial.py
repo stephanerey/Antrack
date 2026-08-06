@@ -6,7 +6,7 @@ import pytest
 from antrack.core.antenna.config import AxisDriverConnectionConfig
 from antrack.core.antenna.types import AntennaConnectionState
 from antrack.core.axis.axis_driver_backend import AxisDriverBackend
-from antrack.core.axis.axis_driver_constants import COMMAND_REGISTER, COMMAND_TRIGGER_REGISTER, ENDSTOP_REGISTER, MODBUS_FAIL, MODBUS_OK, MOTION_STATE_REGISTER, PARAMETER_TRIGGER_REGISTER, RAW_POSITION_REGISTER, RELEASE_REGISTER, SPEED_REGISTER
+from antrack.core.axis.axis_driver_constants import COMMAND_REGISTER, COMMAND_TRIGGER_REGISTER, ENDSTOP_REGISTER, INDEX_REGISTER, MODBUS_FAIL, MODBUS_OK, MOTION_STATE_REGISTER, PARAMETER_TRIGGER_REGISTER, RAW_POSITION_REGISTER, RELEASE_REGISTER, SPEED_REGISTER
 from antrack.core.axis.modbus_rtu import append_crc, build_fc03_request, build_fc06_request, build_fc16_request
 
 
@@ -573,6 +573,25 @@ def test_axis_driver_marks_only_affected_axis_after_failure_threshold():
     assert backend._axis_failure_counts == {"AZ": 0, "EL": 0}
 
 
+def test_axis_driver_notifies_communication_loss_once_at_failure_threshold():
+    backend, _fake_serial = _backend_and_serial()
+    notifications = []
+    backend.set_disconnect_callback(lambda: notifications.append("lost"))
+
+    for failure_number in range(backend._FAILURE_THRESHOLD + 2):
+        backend._record_modbus_failure(
+            0x03,
+            TimeoutError(f"timeout {failure_number}"),
+            background=True,
+            context="AZ position",
+            latency_s=0.2,
+            axis="AZ",
+        )
+
+    assert notifications == ["lost"]
+    assert backend.state == AntennaConnectionState.DEGRADED
+
+
 def test_axis_driver_snapshot_exposes_configured_and_observed_intervals():
     backend, _fake_serial = _backend_and_serial()
 
@@ -595,6 +614,42 @@ def test_axis_driver_background_status_poll_skips_while_motion_active():
     assert payload["endstop_az"] == 1
     assert build_fc03_request(10, ENDSTOP_REGISTER, 1) in fake_serial.writes
     assert build_fc03_request(10, RAW_POSITION_REGISTER, 1) not in fake_serial.writes
+
+
+def test_axis_driver_background_status_refreshes_indexes_every_ten_seconds():
+    backend, fake_serial = _backend_and_serial()
+    asyncio.run(backend.connect())
+    fake_serial.writes.clear()
+
+    asyncio.run(backend.poll_status())
+
+    assert build_fc03_request(10, INDEX_REGISTER, 1) not in fake_serial.writes
+    assert build_fc03_request(20, INDEX_REGISTER, 1) not in fake_serial.writes
+
+    backend._index_last_update_monotonic -= backend._INDEX_REFRESH_INTERVAL_S
+    fake_serial.writes.clear()
+    asyncio.run(backend.poll_status())
+
+    assert build_fc03_request(10, INDEX_REGISTER, 1) in fake_serial.writes
+    assert build_fc03_request(20, INDEX_REGISTER, 1) in fake_serial.writes
+
+
+def test_axis_driver_periodic_index_refresh_detects_lost_reference_after_reboot():
+    responses = _driver_responses()
+    responses[build_fc03_request(10, INDEX_REGISTER, 1)] = _fc03_response(10, 0)
+    responses[build_fc03_request(20, INDEX_REGISTER, 1)] = _fc03_response(20, 0)
+    backend, _fake_serial = _backend_and_serial_with_responses(responses)
+    asyncio.run(backend.connect())
+    backend.telemetry.index_az = 2
+    backend.telemetry.index_el = 2
+    backend._index_last_update_monotonic -= backend._INDEX_REFRESH_INTERVAL_S
+
+    payload = asyncio.run(backend.poll_status())
+
+    assert payload["index_az"] == 0
+    assert payload["index_el"] == 0
+    assert backend.telemetry.index_az == 0
+    assert backend.telemetry.index_el == 0
 
 
 def test_axis_driver_background_position_poll_continues_during_motion_priority_window():

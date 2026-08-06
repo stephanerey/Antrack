@@ -9,10 +9,13 @@ from antrack.tracking.ephemeris_service import EphemerisService, SimpleSignal
 class RecordingThreadManager:
     def __init__(self):
         self.started = []
+        self.start_calls = []
         self.stopped = []
         self._running = set()
+        self.worker = SimpleNamespace(abort=False)
 
     def start_thread(self, name, func, *args, **kwargs):
+        self.start_calls.append(name)
         if name not in self._running:
             self._running.add(name)
             self.started.append(name)
@@ -21,6 +24,9 @@ class RecordingThreadManager:
     def stop_thread(self, name):
         self._running.discard(name)
         self.stopped.append(name)
+
+    def get_worker(self, name):
+        return self.worker if name in self._running else None
 
 
 def _lightweight_ephem_service(thread_manager):
@@ -59,7 +65,7 @@ def test_ephemeris_service_reuses_single_worker_for_multiple_objects():
     assert sorted(service._targets.keys()) == ["one", "three", "two"]
 
 
-def test_ephemeris_service_stop_all_stops_shared_worker():
+def test_ephemeris_service_stop_all_keeps_shared_worker_alive():
     thread_manager = RecordingThreadManager()
     service = _lightweight_ephem_service(thread_manager)
 
@@ -69,7 +75,20 @@ def test_ephemeris_service_stop_all_stops_shared_worker():
 
     assert service._targets == {}
     assert service._workers == {}
-    assert thread_manager.stopped == ["EphemerisLoop"]
+    assert thread_manager.stopped == []
+    assert thread_manager._running == {"EphemerisLoop"}
+
+
+def test_ephemeris_service_same_target_always_ensures_loop_is_running():
+    thread_manager = RecordingThreadManager()
+    service = _lightweight_ephem_service(thread_manager)
+
+    service.start_object("primary", "Solar System", "Sun", interval=0.1)
+    thread_manager._running.clear()
+    service.start_object("primary", "Solar System", "Sun", interval=0.1)
+
+    assert thread_manager.start_calls == ["EphemerisLoop", "EphemerisLoop"]
+    assert thread_manager.started == ["EphemerisLoop", "EphemerisLoop"]
 
 
 def test_ephemeris_service_compute_wakeup_timeout_uses_true_next_due():
