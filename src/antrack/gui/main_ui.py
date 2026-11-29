@@ -195,12 +195,32 @@ class MainUi(
         tle_groups = None
         tle_refresh_hours = 6.0
         tle_download_timeout_s = 8.0
+        atnf_refresh_days = 7.0
+        catalog_download_timeout_s = 60.0
+        horizons_catalog_refresh_hours = 24.0
+        horizons_track_refresh_hours = 6.0
+        horizons_download_timeout_s = 20.0
         try:
             tle_groups = self.settings.get("TLE_GROUPS", None) if isinstance(self.settings, dict) else None
             tle_settings = self.settings.get("TLE", self.settings.get("tle", {})) if isinstance(self.settings, dict) else {}
             if isinstance(tle_settings, dict):
                 tle_refresh_hours = float(tle_settings.get("refresh_hours", tle_refresh_hours))
                 tle_download_timeout_s = float(tle_settings.get("download_timeout_s", tle_download_timeout_s))
+            data_settings = self.settings.get("EPHEMERIS_DATA", {}) if isinstance(self.settings, dict) else {}
+            if isinstance(data_settings, dict):
+                atnf_refresh_days = float(data_settings.get("atnf_refresh_days", atnf_refresh_days))
+                catalog_download_timeout_s = float(
+                    data_settings.get("catalog_download_timeout_s", catalog_download_timeout_s)
+                )
+                horizons_catalog_refresh_hours = float(
+                    data_settings.get("horizons_catalog_refresh_hours", horizons_catalog_refresh_hours)
+                )
+                horizons_track_refresh_hours = float(
+                    data_settings.get("horizons_track_refresh_hours", horizons_track_refresh_hours)
+                )
+                horizons_download_timeout_s = float(
+                    data_settings.get("horizons_download_timeout_s", horizons_download_timeout_s)
+                )
         except Exception:
             pass
 
@@ -213,9 +233,15 @@ class MainUi(
             tle_groups=tle_groups,
             tle_refresh_hours=tle_refresh_hours,
             tle_download_timeout_s=tle_download_timeout_s,
+            atnf_refresh_days=atnf_refresh_days,
+            catalog_download_timeout_s=catalog_download_timeout_s,
+            horizons_catalog_refresh_hours=horizons_catalog_refresh_hours,
+            horizons_track_refresh_hours=horizons_track_refresh_hours,
+            horizons_download_timeout_s=horizons_download_timeout_s,
         )
         self.ephem = EphemerisQtAdapter(base_ephem)
         self.ephem.pose_updated.connect(self._on_pose_updated)
+        self._refresh_ephemeris_data_info()
 
         references_page = QWidget(self.tabWidget_3)
         references_page.setObjectName("tab_references")

@@ -50,6 +50,21 @@ def test_manual_mode_enables_controls_and_sets_default_rates():
     assert ui.pushButton_antenna_manual_up.enabled is True
 
 
+def test_manual_mode_uses_axis_rates_from_settings():
+    ui = TrackingUiStub()
+    ui.settings = {
+        "ANTENNA": {
+            "az_speed_manual": 125,
+            "el_speed_manual": 80,
+        }
+    }
+
+    ui._set_manual_control_mode(True)
+
+    assert ui.lineEdit_azimuth_goto_rate.value == "125"
+    assert ui.lineEdit_elevation_goto_rate.value == "80"
+
+
 def test_auto_mode_disables_manual_controls():
     ui = TrackingUiStub()
 

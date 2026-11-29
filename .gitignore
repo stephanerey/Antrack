@@ -32,3 +32,4 @@ data/**/*.dat
 src/data/**/*.bsp
 src/data/**/*.bsp.*
 src/data/**/*.lbl
+src/data/spacecrafts/horizons_cache/

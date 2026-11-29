@@ -1,5 +1,6 @@
-import threading
 import math
+import re
+import threading
 import time
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -88,6 +89,11 @@ class EphemerisService:
         tle_download_timeout_s: float = 8.0,
         radiosrc_dir: Optional[str] = None,
         spacecraft_dir: Optional[str] = None,
+        atnf_refresh_days: float = 7.0,
+        catalog_download_timeout_s: float = 60.0,
+        horizons_catalog_refresh_hours: float = 24.0,
+        horizons_track_refresh_hours: float = 6.0,
+        horizons_download_timeout_s: float = 20.0,
     ):
         del parent
         self.thread_manager = thread_manager
@@ -103,6 +109,8 @@ class EphemerisService:
         self._workers: Dict[str, bool] = {}
         self._targets: Dict[str, Dict] = {}
         self._next_run_at: Dict[str, float] = {}
+        self._data_refresh_lock = threading.Lock()
+        self._next_data_refresh_check = 0.0
 
         self._hip_df = None
         self._hip_lock = threading.Lock()
@@ -110,6 +118,7 @@ class EphemerisService:
         # caches objets résolus
         self._star_cache: Dict[str, Star] = {}
         self._radio_cache: Dict[str, Star] = {}
+        self._spacecraft_cache: Dict[str, Star] = {}
         # cache de passes par clé (throttling)
         self._pass_cache: Dict[str, Dict[str, object]] = {}  # key -> {'last_tt': float, 'payload': dict}
 
@@ -133,7 +142,12 @@ class EphemerisService:
         if not radiosrc_dir:
             radiosrc_dir = str(get_radiosources_dir())
         try:
-            self._rs_catalog = RadioSourceCatalog(radiosrc_dir, logger=self.logger)
+            self._rs_catalog = RadioSourceCatalog(
+                radiosrc_dir,
+                logger=self.logger,
+                atnf_refresh_days=atnf_refresh_days,
+                download_timeout_s=catalog_download_timeout_s,
+            )
             self._rs_catalog.refresh(force=False)
         except Exception as e:
             self._rs_catalog = None
@@ -144,11 +158,19 @@ class EphemerisService:
         if not spacecraft_dir:
             spacecraft_dir = str(get_spacecrafts_dir())
         try:
-            self._sc_repo = SpacecraftRepo(spacecraft_dir, logger=self.logger)
+            self._sc_repo = SpacecraftRepo(
+                spacecraft_dir,
+                logger=self.logger,
+                horizons_catalog_refresh_hours=horizons_catalog_refresh_hours,
+                horizons_track_refresh_hours=horizons_track_refresh_hours,
+                download_timeout_s=horizons_download_timeout_s,
+            )
         except Exception as e:
             self._sc_repo = None
             if self.logger:
                 self.logger.error(f"[Ephemeris] SpacecraftRepo init failed: {e}")
+
+        self.schedule_data_refresh()
 
     # ---------- API publique ----------
 
@@ -248,13 +270,110 @@ class EphemerisService:
         return []
 
     # ---------- API Spacecraft ----------
-    def sc_list_spacecrafts(self) -> List[str]:
+    def sc_groups(self) -> List[str]:
         try:
             if self._sc_repo:
-                return self._sc_repo.list_spacecrafts()
+                return self._sc_repo.list_groups()
         except Exception:
             pass
         return []
+
+    def sc_list_spacecrafts(self, group: Optional[str] = None) -> List[str]:
+        try:
+            if self._sc_repo:
+                return self._sc_repo.list_spacecrafts(group)
+        except Exception:
+            pass
+        return []
+
+    def refresh_remote_data(self, force: bool = False) -> Dict[str, bool]:
+        """Refresh dynamic external data sources while retaining local caches on failure."""
+        result = {"tle": False, "radio_sources": False, "spacecraft": False}
+        try:
+            if self._tle_repo:
+                self._tle_repo.refresh_if_due(force=force)
+                result["tle"] = True
+        except Exception as exc:
+            if self.logger:
+                self.logger.warning(f"[Ephemeris] TLE refresh failed: {exc}")
+        try:
+            if self._rs_catalog:
+                result["radio_sources"] = bool(self._rs_catalog.refresh_remote_if_due(force=force))
+        except Exception as exc:
+            if self.logger:
+                self.logger.warning(f"[Ephemeris] radio-source refresh failed: {exc}")
+        try:
+            if self._sc_repo:
+                result["spacecraft"] = bool(self._sc_repo.refresh_remote_if_due(force=force))
+        except Exception as exc:
+            if self.logger:
+                self.logger.warning(f"[Ephemeris] spacecraft refresh failed: {exc}")
+        return result
+
+    def schedule_data_refresh(self) -> bool:
+        """Periodically check remote catalogues without blocking the Qt thread."""
+        now = time.monotonic()
+        with self._data_refresh_lock:
+            if now < self._next_data_refresh_check:
+                return False
+            # Source-specific due checks below still enforce 6 h / 24 h / 7 d.
+            # This hourly scheduler mainly enables retries after transient errors.
+            self._next_data_refresh_check = now + 3600.0
+        try:
+            self.thread_manager.start_thread("EphemerisDataRefresh", self.refresh_remote_data)
+            return True
+        except Exception as exc:
+            # Permit another attempt on the next UI freshness tick.
+            with self._data_refresh_lock:
+                self._next_data_refresh_check = 0.0
+            if self.logger:
+                self.logger.warning(f"[Ephemeris] background data refresh not started: {exc}")
+            return False
+
+    @staticmethod
+    def _local_file_status(path, *, source: str, source_url: str, refresh_label: str, count=None):
+        updated_at = path.stat().st_mtime if path.exists() else None
+        return {
+            "source": source,
+            "source_url": source_url,
+            "updated_at": updated_at,
+            "auto_update": False,
+            "refresh_label": refresh_label,
+            "count": count,
+        }
+
+    def data_status(self, obj_type: str, group: Optional[str] = None) -> Dict[str, object]:
+        """Return source and freshness metadata for a Target tab selection."""
+        if obj_type == "Solar System":
+            return self._local_file_status(
+                get_ephemeris_dir() / "de440s.bsp",
+                source="JPL DE440s planetary ephemeris",
+                source_url="https://ssd.jpl.nasa.gov/planets/eph_export.html",
+                refresh_label="jeu statique; telecharge automatiquement s'il manque",
+                count=10,
+            )
+        if obj_type == "Star":
+            return self._local_file_status(
+                get_ephemeris_dir() / "hip_main.dat",
+                source="ESA Hipparcos catalogue",
+                source_url="https://www.cosmos.esa.int/web/hipparcos/catalogues",
+                refresh_label="catalogue statique; recherche par identifiant HIP",
+                count=118218,
+            )
+        if obj_type == "Artificial Satellite" and self._tle_repo:
+            return self._tle_repo.data_status(group)
+        if obj_type == "Radio Source" and self._rs_catalog:
+            return self._rs_catalog.data_status(group)
+        if obj_type == "Spacecraft" and self._sc_repo:
+            return self._sc_repo.data_status(group)
+        return {
+            "source": "indisponible",
+            "source_url": "",
+            "updated_at": None,
+            "auto_update": False,
+            "refresh_label": "aucune source configuree",
+            "count": None,
+        }
 
     # ---------- Boucle worker ----------
     def _ensure_hipparcos_loaded(self):
@@ -409,8 +528,15 @@ class EphemerisService:
             return None
         if name in self._star_cache:
             return self._star_cache[name]
-        hip_map = {"Polaris": 11767, "Sirius": 32349, "Betelgeuse": 27989}
-        hip_id = hip_map.get(name, 11767)
+        hip_map = {"polaris": 11767, "sirius": 32349, "betelgeuse": 27989}
+        normalized = str(name).strip().casefold()
+        hip_id = hip_map.get(normalized)
+        if hip_id is None:
+            match = re.fullmatch(r"(?:hip\s*)?(\d+)", normalized, flags=re.IGNORECASE)
+            if match:
+                hip_id = int(match.group(1))
+        if hip_id is None:
+            return None
         if self._hip_df is None:
             return None
         try:
@@ -430,25 +556,29 @@ class EphemerisService:
                 self.logger.error(f"[Ephemeris] _resolve_sat error for '{want}': {e}")
             return None
 
-    def _resolve_radio_source(self, name: str) -> Optional[Star]:
+    def _resolve_catalog_star(self, name: str, resolver, cache: Dict[str, Star], label: str) -> Optional[Star]:
         if not name:
             return None
-        if name in self._radio_cache:
-            return self._radio_cache[name]
-        if not self._rs_catalog:
+        if name in cache:
+            return cache[name]
+        if resolver is None:
             return None
         try:
-            rec = self._rs_catalog.resolve(name)
+            rec = resolver(name)
             if not rec:
                 return None
             ra_h, dec_d = rec
             star = Star(ra=Angle(hours=ra_h), dec=Angle(degrees=dec_d))
-            self._radio_cache[name] = star
+            cache[name] = star
             return star
         except Exception as e:
             if self.logger:
-                self.logger.error(f"[Ephemeris] _resolve_radio_source error for '{name}': {e}")
+                self.logger.error(f"[Ephemeris] {label} catalog resolution error for '{name}': {e}")
             return None
+
+    def _resolve_radio_source(self, name: str) -> Optional[Star]:
+        resolver = self._rs_catalog.resolve if self._rs_catalog is not None else None
+        return self._resolve_catalog_star(name, resolver, self._radio_cache, "Radio Source")
 
     # ---------- Calcul de payload ----------
     def _vantage(self):
@@ -457,9 +587,61 @@ class EphemerisService:
         except Exception:
             return None
 
+    def _spacecraft_catalog_star(self, name: str, t=None):
+        """Resolve a spacecraft through Horizons at ``t``, then the local RA/DEC fallback."""
+        if self._sc_repo is None or not name:
+            return None
+        try:
+            if t is not None:
+                coordinates = self._sc_repo.radec_at(name, t.utc_datetime())
+            else:
+                coordinates = self._sc_repo.catalog_radec(name)
+            if coordinates is None:
+                return None
+            ra_hours, dec_degrees = coordinates
+            return Star(ra=Angle(hours=ra_hours), dec=Angle(degrees=dec_degrees))
+        except Exception as exc:
+            if self.logger:
+                self.logger.error(f"[Ephemeris] Spacecraft catalog resolution error for '{name}': {exc}")
+            return None
+
+    def _fixed_direction_star(self, obj_type: str, name: str, t=None) -> Optional[Star]:
+        """Resolve target types backed by the shared RA/DEC catalog format."""
+        if obj_type == "Radio Source":
+            return self._resolve_radio_source(name)
+        if obj_type == "Spacecraft":
+            return self._spacecraft_catalog_star(name, t=t)
+        return None
+
+    def _spacecraft_spice_star(self, name: str, t):
+        """Resolve a spacecraft dynamically through SPICE, returning ``(Star, distance_km)``."""
+        if self._sc_repo is None or not name:
+            return None, None
+        try:
+            import spiceypy as sp
+
+            dt = t.utc_datetime()
+            et = sp.utc2et(dt.strftime("%Y-%m-%dT%H:%M:%S"))
+            x, y, z = self._sc_repo.position_earth_centered(name, et)
+            if (x is None) or (y is None) or (z is None):
+                return None, None
+            distance_km = math.sqrt(x * x + y * y + z * z)
+            if distance_km <= 0.0:
+                return None, None
+            ra_rad = math.atan2(y, x)
+            if ra_rad < 0.0:
+                ra_rad += 2.0 * math.pi
+            dec_rad = math.asin(z / distance_km)
+            return Star(ra=Angle(radians=ra_rad), dec=Angle(radians=dec_rad)), distance_km
+        except Exception as exc:
+            if self.logger:
+                self.logger.debug(f"[Ephemeris] SPICE resolution failed for '{name}': {exc}")
+            return None, None
+
     def _compute_payload(self, obj_type: str, name: str, t) -> dict:
         az = el = dist_km = dist_au = None
         ra_hms = dec_dms = None
+        data_error = None
         try:
             if obj_type == "Solar System":
                 vantage = self._vantage()
@@ -503,55 +685,31 @@ class EphemerisService:
                     dec_dms = decimal_degrees_to_dms(float(getattr(dec, "degrees", 0.0)))
                     dist_au = float(getattr(dist2, "au", 0.0))
 
-            elif obj_type == "Radio Source":
+            elif obj_type in ("Radio Source", "Spacecraft"):
                 vantage = self._vantage()
-                star = self._resolve_radio_source(name)
+                star = self._fixed_direction_star(obj_type, name, t=t)
+                spacecraft_dist_km = None
+                if obj_type == "Spacecraft" and self._sc_repo is not None:
+                    data_error = self._sc_repo.last_error(name)
+                if star is None and obj_type == "Spacecraft":
+                    star, spacecraft_dist_km = self._spacecraft_spice_star(name, t)
                 if star is not None and vantage is not None:
                     app = vantage.at(t).observe(star).apparent()
-                    alt, azm, dist = app.altaz()
-                    ra, dec, dist2 = app.radec()
+                    alt, azm, distance = app.altaz()
+                    ra, dec, radec_distance = app.radec()
                     az = float(azm.degrees)
                     el = float(alt.degrees)
-                    dist_km = float(getattr(dist, 'km', None)) if hasattr(dist, "km") else None
+                    if obj_type == "Radio Source":
+                        dist_km = float(getattr(distance, "km", None)) if hasattr(distance, "km") else None
+                        dist_au = (
+                            float(getattr(radec_distance, "au", 0.0))
+                            if hasattr(radec_distance, "au")
+                            else None
+                        )
+                    else:
+                        dist_km = spacecraft_dist_km
                     ra_hms = convert_float_to_hms(float(getattr(ra, "hours", 0.0)))
                     dec_dms = decimal_degrees_to_dms(float(getattr(dec, "degrees", 0.0)))
-                    dist_au = float(getattr(dist2, "au", 0.0))
-
-            elif obj_type == "Spacecraft":
-                # 1) position J2000 géocentrique via SPICE
-                if self._sc_repo is not None and name:
-                    try:
-                        # Convertit Skyfield Time -> ET (J2000 seconds)
-                        dt = t.utc_datetime()
-                        utc_str = dt.strftime("%Y-%m-%dT%H:%M:%S")
-                        import spiceypy as sp
-                        et = sp.utc2et(utc_str)
-                        x, y, z = self._sc_repo.position_earth_centered(name, et)
-                        if (x is not None) and (y is not None) and (z is not None):
-                            # 2) direction -> RA/DEC (J2000)
-                            r = math.sqrt(x*x + y*y + z*z)
-                            if r > 0.0:
-                                ra_rad = math.atan2(y, x)
-                                if ra_rad < 0.0:
-                                    ra_rad += 2.0 * math.pi
-                                dec_rad = math.asin(z / r)
-                                # distance géocentrique (km)
-                                dist_km = r
-                                # 3) projeter depuis l'observateur topo via Skyfield
-                                star = Star(ra=Angle(radians=ra_rad), dec=Angle(radians=dec_rad))
-                                vantage = self._vantage()
-                                if vantage is not None:
-                                    app = vantage.at(t).observe(star).apparent()
-                                    alt, azm, dist = app.altaz()
-                                    ra, dec, dist2 = app.radec()
-                                    az = float(azm.degrees)
-                                    el = float(alt.degrees)
-                                    ra_hms = convert_float_to_hms(float(getattr(ra, "hours", 0.0)))
-                                    dec_dms = decimal_degrees_to_dms(float(getattr(dec, "degrees", 0.0)))
-                                    dist_au = float(getattr(dist2, "au", 0.0))
-                    except Exception as e:
-                        if self.logger:
-                            self.logger.error(f"[Ephemeris] Spacecraft payload error '{name}': {e}")
 
         except Exception as e:
             if self.logger:
@@ -564,6 +722,7 @@ class EphemerisService:
             'dec_dms': dec_dms,
             'dist_au': dist_au,
             'el_now_deg': el,
+            'data_error': data_error,
         }
 
     # ---------- Passes ----------
@@ -722,7 +881,7 @@ class EphemerisService:
                     return self._normalize_series(vals.tolist(), n)
 
             elif obj_type == "Radio Source":
-                star = self._resolve_radio_source(name)
+                star = self._fixed_direction_star(obj_type, name)
                 if star is not None and vantage is not None:
                     app = vantage.at(times).observe(star).apparent()
                     alt, _, _ = app.altaz()
@@ -730,30 +889,17 @@ class EphemerisService:
                     return self._normalize_series(vals.tolist(), n)
 
             elif obj_type == "Spacecraft":
-                # Pas de vectorisation SPICE ici → on échantillonne scalaire proprement
+                # Horizons and SPICE targets vary with time, so sample each requested instant.
                 tt = np.atleast_1d(np.array(times.tt, dtype=float))
                 out: List[Optional[float]] = []
-                try:
-                    import spiceypy as sp
-                except Exception:
-                    return [None] * n
                 for jd in tt:
                     try:
                         t = self._time_from_tt(jd)
-                        dt = t.utc_datetime()
-                        utc_str = dt.strftime("%Y-%m-%dT%H:%M:%S")
-                        et = sp.utc2et(utc_str)
-                        x, y, z = self._sc_repo.position_earth_centered(name, et) if self._sc_repo else (None, None, None)
-                        if (x is None) or (y is None) or (z is None) or vantage is None:
+                        star = self._spacecraft_catalog_star(name, t=t)
+                        if star is None:
+                            star, _ = self._spacecraft_spice_star(name, t)
+                        if star is None or vantage is None:
                             out.append(None); continue
-                        r = math.sqrt(x*x + y*y + z*z)
-                        if r <= 0.0:
-                            out.append(None); continue
-                        ra_rad = math.atan2(y, x)
-                        if ra_rad < 0.0:
-                            ra_rad += 2.0 * math.pi
-                        dec_rad = math.asin(z / r)
-                        star = Star(ra=Angle(radians=ra_rad), dec=Angle(radians=dec_rad))
                         app = vantage.at(t).observe(star).apparent()
                         alt, _, _ = app.altaz()
                         out.append(float(alt.degrees))
@@ -832,29 +978,12 @@ class EphemerisService:
                     app = vantage.at(t).observe(target).apparent()
                     alt, _, _ = app.altaz()
                     return float(alt.degrees)
-            elif obj_type == "Radio Source":
+            elif obj_type in ("Radio Source", "Spacecraft"):
+                star = self._fixed_direction_star(obj_type, name, t=t)
+                if star is None and obj_type == "Spacecraft":
+                    star, _ = self._spacecraft_spice_star(name, t)
                 vantage = self._vantage()
-                star = self._resolve_radio_source(name)
-                if star is not None and vantage is not None:
-                    app = vantage.at(t).observe(star).apparent()
-                    alt, _, _ = app.altaz()
-                    return float(alt.degrees)
-            elif obj_type == "Spacecraft":
-                import spiceypy as sp
-                dt = t.utc_datetime()
-                utc_str = dt.strftime("%Y-%m-%dT%H:%M:%S")
-                et = sp.utc2et(utc_str)
-                x, y, z = self._sc_repo.position_earth_centered(name, et) if self._sc_repo else (None, None, None)
-                if (x is None) or (y is None) or (z is None):
-                    return None
-                r = math.sqrt(x*x + y*y + z*z)
-                if r <= 0.0:
-                    return None
-                ra_rad = math.atan2(y, x);  ra_rad = ra_rad + (2.0*math.pi if ra_rad < 0.0 else 0.0)
-                dec_rad = math.asin(z / r)
-                star = Star(ra=Angle(radians=ra_rad), dec=Angle(radians=dec_rad))
-                vantage = self._vantage()
-                if vantage is None:
+                if star is None or vantage is None:
                     return None
                 app = vantage.at(t).observe(star).apparent()
                 alt, _, _ = app.altaz()
@@ -907,7 +1036,7 @@ class EphemerisService:
                     return norm2(az, el, n)
 
             elif obj_type == "Radio Source":
-                star = self._resolve_radio_source(name)
+                star = self._fixed_direction_star(obj_type, name)
                 if star is not None and vantage is not None:
                     app = vantage.at(times).observe(star).apparent()
                     alt, azm, _ = app.altaz()
@@ -916,28 +1045,17 @@ class EphemerisService:
                     return norm2(az, el, n)
 
             elif obj_type == "Spacecraft":
-                # Voie scalaire (SPICE non vectorisé ici)
+                # Scalar path for time-dependent Horizons or SPICE coordinates.
                 tt = np.atleast_1d(np.array(times.tt, dtype=float))
                 AZ, EL = [], []
-                try:
-                    import spiceypy as sp
-                except Exception:
-                    return self._normalize_series([None]*n, n), self._normalize_series([None]*n, n)
                 for jd in tt:
                     t = self._time_from_tt(jd)
                     try:
-                        dt = t.utc_datetime()
-                        utc_str = dt.strftime("%Y-%m-%dT%H:%M:%S")
-                        et = sp.utc2et(utc_str)
-                        x, y, z = self._sc_repo.position_earth_centered(name, et) if self._sc_repo else (None, None, None)
-                        if (x is None) or (y is None) or (z is None) or vantage is None:
+                        star = self._spacecraft_catalog_star(name, t=t)
+                        if star is None:
+                            star, _ = self._spacecraft_spice_star(name, t)
+                        if star is None or vantage is None:
                             AZ.append(None); EL.append(None); continue
-                        r = math.sqrt(x*x + y*y + z*z)
-                        if r <= 0.0:
-                            AZ.append(None); EL.append(None); continue
-                        ra_rad = math.atan2(y, x);  ra_rad = ra_rad + (2.0*math.pi if ra_rad < 0.0 else 0.0)
-                        dec_rad = math.asin(z / r)
-                        star = Star(ra=Angle(radians=ra_rad), dec=Angle(radians=dec_rad))
                         app = vantage.at(t).observe(star).apparent()
                         alt, azm, _ = app.altaz()
                         AZ.append(float(azm.degrees)); EL.append(float(alt.degrees))

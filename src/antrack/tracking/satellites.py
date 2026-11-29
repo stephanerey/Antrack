@@ -219,3 +219,16 @@ class TLERepository:
         elif sort_by == "norad":
             rows.sort(key=lambda x: (x[1] if x[1] >= 0 else 9_999_999))
         return rows
+
+    def data_status(self, group: Optional[str]) -> Dict[str, object]:
+        group_name = str(group or "").strip()
+        path = Path(self.loader.path_to(f"celestrak_{group_name}.tle")) if group_name else None
+        updated_at = path.stat().st_mtime if path is not None and path.exists() else None
+        return {
+            "source": f"CelesTrak GP/TLE ({group_name or 'all'})",
+            "source_url": CELESTRAK_URL_TMPL.format(grp=group_name.upper()) if group_name else "https://celestrak.org/NORAD/elements/",
+            "updated_at": updated_at,
+            "auto_update": True,
+            "refresh_label": f"toutes les {self.refresh_delta.total_seconds() / 3600.0:g} h",
+            "count": len(self.by_group.get(group_name, [])) if group_name else len(self.by_name),
+        }

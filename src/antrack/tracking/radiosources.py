@@ -1,8 +1,25 @@
 # tracking/radiosources.py
-import os
 import csv
+import io
+import os
 import re
+import ssl
+import tarfile
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+from urllib.request import urlopen
+
+try:
+    import certifi
+except Exception:  # pragma: no cover - certifi is normally installed with skyfield
+    certifi = None
+
+
+ATNF_PACKAGE_URL = "https://www.atnf.csiro.au/research/pulsar/psrcat/downloads/psrcat_pkg.tar.gz"
+ATNF_SOURCE_URL = "https://www.atnf.csiro.au/research/pulsar/psrcat/"
+NRAO_CALIBRATOR_URL = "https://science.nrao.edu/facilities/vla/docs/observing/callist"
 
 def _ensure_dir(path: str):
     os.makedirs(path, exist_ok=True)
@@ -61,19 +78,21 @@ def to_float(v) -> Optional[float]:
     except Exception:
         return None
 
-class RadioSourceCatalog:
+class RaDecCatalog:
     """
-    Charge des CSV dans src/data/radiosources/*.csv
+    Charge des catalogues CSV contenant des noms et des coordonnees RA/DEC.
     Fournit :
-      - list_groups() -> ['ATNF', 'RFC', ...] (nom = base du fichier)
+      - list_groups() -> groupes derives des noms de fichiers
       - list_sources(group) -> [ '3C 273', '3C 286', ... ]
       - resolve(name) -> (ra_hours, dec_deg) en cherchant dans tous les groupes
     """
-    def __init__(self, base_dir: str, logger=None):
+    def __init__(self, base_dir: str, logger=None, extensions=(".csv",), log_name="RA/DEC"):
         self.base_dir = os.path.abspath(os.path.expanduser(base_dir))
         _ensure_dir(self.base_dir)
         self.logger = logger
-        self._by_group: Dict[str, Dict[str, Tuple[float, float]]] = {}  # group -> name_key -> (ra_h, dec_deg)
+        self.extensions = tuple(str(ext).lower() for ext in extensions)
+        self.log_name = str(log_name)
+        self._by_group: Dict[str, Dict[str, Tuple[str, float, float]]] = {}
         self._loaded = False
 
     def _detect_cols(self, headers: List[str]) -> Dict[str, Optional[int]]:
@@ -124,15 +143,15 @@ class RadioSourceCatalog:
     def _load_once(self):
         if self._loaded:
             return
-        files = [f for f in os.listdir(self.base_dir) if f.lower().endswith('.csv')]
+        files = [f for f in os.listdir(self.base_dir) if f.lower().endswith(self.extensions)]
         if not files and self.logger:
-            self.logger.warning(f"[RadioSource] aucun CSV trouvé dans {self.base_dir}")
+            self.logger.warning(f"[{self.log_name}] aucun catalogue trouve dans {self.base_dir}")
         for fname in files:
             group = os.path.splitext(fname)[0]
             path = os.path.join(self.base_dir, fname)
-            table: Dict[str, Tuple[float,float]] = {}
+            table: Dict[str, Tuple[str, float, float]] = {}
             try:
-                with open(path, 'r', newline='', encoding='utf-8') as f:
+                with open(path, 'r', newline='', encoding='utf-8-sig') as f:
                     reader = csv.reader(f)
                     headers = next(reader, None)
                     if not headers:
@@ -143,13 +162,13 @@ class RadioSourceCatalog:
                         if not rec:
                             continue
                         name, ra_h, dec_d = rec
-                        table[_norm_key(name)] = (ra_h, dec_d)
+                        table[_norm_key(name)] = (name, ra_h, dec_d)
                 self._by_group[group] = table
                 if self.logger:
-                    self.logger.info(f"[RadioSource] loaded {len(table)} sources from {fname}")
+                    self.logger.info(f"[{self.log_name}] loaded {len(table)} sources from {fname}")
             except Exception as e:
                 if self.logger:
-                    self.logger.error(f"[RadioSource] load failed for {fname}: {e}")
+                    self.logger.error(f"[{self.log_name}] load failed for {fname}: {e}")
         self._loaded = True
 
     # -------- API UI --------
@@ -163,12 +182,30 @@ class RadioSourceCatalog:
         self._load_once()
         return sorted(self._by_group.keys())
 
+    def group_path(self, group: str) -> Optional[Path]:
+        self._load_once()
+        requested = str(group or "").strip().casefold()
+        for filename in os.listdir(self.base_dir):
+            path = Path(self.base_dir) / filename
+            if path.is_file() and path.suffix.lower() in self.extensions and path.stem.casefold() == requested:
+                return path
+        return None
+
     def list_sources(self, group: Optional[str]) -> List[str]:
         self._load_once()
         if not group or group not in self._by_group:
             return []
-        names = [name for name in self._by_group[group].keys()]
-        return sorted(names)
+        names = [record[0] for record in self._by_group[group].values()]
+        return sorted(names, key=str.casefold)
+
+    def list_all_sources(self) -> List[str]:
+        """Return display names from every group, deduplicated case-insensitively."""
+        self._load_once()
+        names: Dict[str, str] = {}
+        for table in self._by_group.values():
+            for display_name, _, _ in table.values():
+                names.setdefault(_norm_key(display_name), display_name)
+        return sorted(names.values(), key=str.casefold)
 
     def resolve(self, name: str) -> Optional[Tuple[float, float]]:
         """Cherche par nom (insensible à la casse) dans tous les groupes."""
@@ -176,5 +213,133 @@ class RadioSourceCatalog:
         key = _norm_key(name)
         for table in self._by_group.values():
             if key in table:
-                return table[key]
+                _, ra_h, dec_d = table[key]
+                return ra_h, dec_d
         return None
+
+
+class RadioSourceCatalog(RaDecCatalog):
+    """RA/DEC catalog collection used by the Radio Source target type."""
+
+    MIN_ATNF_ROWS = 1000
+
+    def __init__(
+        self,
+        base_dir: str,
+        logger=None,
+        atnf_refresh_days: float = 7.0,
+        download_timeout_s: float = 60.0,
+    ):
+        super().__init__(base_dir, logger=logger, extensions=(".csv",), log_name="RadioSource")
+        self.atnf_refresh_days = max(0.25, float(atnf_refresh_days))
+        self.download_timeout_s = max(1.0, float(download_timeout_s))
+
+    @staticmethod
+    def _parse_psrcat_database(text: str) -> List[Tuple[str, str, str]]:
+        rows: List[Tuple[str, str, str]] = []
+        record: Dict[str, str] = {}
+
+        def complete_sexagesimal(value: Optional[str]) -> Optional[str]:
+            if not value:
+                return value
+            parts = value.split(":")
+            if len(parts) == 1:
+                return f"{value}:00:00"
+            if len(parts) == 2:
+                return f"{value}:00"
+            return value
+
+        def flush() -> None:
+            name = record.get("PSRJ") or record.get("PSRB") or record.get("NAME")
+            ra = complete_sexagesimal(record.get("RAJ"))
+            dec = complete_sexagesimal(record.get("DECJ"))
+            if name and ra and dec:
+                rows.append((name, ra, dec))
+            record.clear()
+
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("@"):
+                flush()
+                continue
+            fields = line.split()
+            if len(fields) >= 2:
+                record[fields[0].upper()] = fields[1]
+        flush()
+        return rows
+
+    @staticmethod
+    def _atomic_write_catalog(path: Path, rows: List[Tuple[str, str, str]]) -> None:
+        fd, temp_name = tempfile.mkstemp(prefix=f"{path.name}.", suffix=".download", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", newline="", encoding="utf-8") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["Name", "RA_hms", "Dec_dms"])
+                writer.writerows(rows)
+                handle.flush()
+            os.replace(temp_name, path)
+        except Exception:
+            try:
+                os.unlink(temp_name)
+            except OSError:
+                pass
+            raise
+
+    def refresh_remote_if_due(self, force: bool = False) -> bool:
+        destination = Path(self.base_dir) / "Pulsars_atnf.csv"
+        if destination.exists() and not force:
+            modified = datetime.fromtimestamp(destination.stat().st_mtime, tz=timezone.utc)
+            age_days = (datetime.now(timezone.utc) - modified).total_seconds() / 86400.0
+            if age_days < self.atnf_refresh_days:
+                return False
+        try:
+            context = ssl.create_default_context(cafile=certifi.where()) if certifi is not None else None
+            with urlopen(ATNF_PACKAGE_URL, timeout=self.download_timeout_s, context=context) as response:
+                payload = response.read()
+            with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
+                member = next((item for item in archive.getmembers() if item.name.endswith("psrcat.db")), None)
+                if member is None:
+                    raise ValueError("psrcat.db is missing from the ATNF package")
+                extracted = archive.extractfile(member)
+                if extracted is None:
+                    raise ValueError("psrcat.db could not be extracted")
+                rows = self._parse_psrcat_database(extracted.read().decode("utf-8", errors="replace"))
+            if len(rows) < self.MIN_ATNF_ROWS:
+                raise ValueError(
+                    f"ATNF package contains only {len(rows)} usable pulsars "
+                    f"(minimum expected: {self.MIN_ATNF_ROWS})"
+                )
+            self._atomic_write_catalog(destination, rows)
+            self.refresh(force=True)
+            if self.logger:
+                self.logger.info(f"[RadioSource] ATNF pulsar catalog updated ({len(rows)} sources)")
+            return True
+        except Exception as exc:
+            if self.logger:
+                self.logger.warning(f"[RadioSource] ATNF update failed: {exc}")
+            return False
+
+    def data_status(self, group: Optional[str]) -> Dict[str, object]:
+        group = str(group or "").strip()
+        path = self.group_path(group)
+        updated_at = path.stat().st_mtime if path is not None and path.exists() else None
+        count = len(self.list_sources(group)) if group else 0
+        if group.casefold() == "pulsars_atnf":
+            return {
+                "source": "ATNF Pulsar Catalogue (CSIRO)",
+                "source_url": ATNF_SOURCE_URL,
+                "updated_at": updated_at,
+                "auto_update": True,
+                "refresh_label": f"tous les {self.atnf_refresh_days:g} jours",
+                "count": count,
+            }
+        return {
+            "source": "Catalogue local de calibrateurs (NRAO reference)",
+            "source_url": NRAO_CALIBRATOR_URL,
+            "updated_at": updated_at,
+            "auto_update": False,
+            "refresh_label": "statique / selection validee manuellement",
+            "count": count,
+        }

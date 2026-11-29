@@ -7,7 +7,7 @@ from pathlib import Path
 
 Version_Major = 2
 Version_Minor = 1
-Version_patch = 0
+Version_patch = 1
 
 # Chaîne de version affichable
 version = f"v{Version_Major}.{Version_Minor}.{Version_patch}"

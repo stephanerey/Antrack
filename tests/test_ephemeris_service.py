@@ -42,6 +42,8 @@ def _lightweight_ephem_service(thread_manager):
     service._workers = {}
     service._targets = {}
     service._next_run_at = {}
+    service._data_refresh_lock = threading.Lock()
+    service._next_data_refresh_check = 0.0
     service._hip_df = None
     service._hip_lock = threading.Lock()
     service._star_cache = {}
@@ -51,6 +53,15 @@ def _lightweight_ephem_service(thread_manager):
     service._rs_catalog = None
     service._sc_repo = None
     return service
+
+
+def test_ephemeris_service_throttles_background_data_refresh_checks():
+    thread_manager = RecordingThreadManager()
+    service = _lightweight_ephem_service(thread_manager)
+
+    assert service.schedule_data_refresh() is True
+    assert service.schedule_data_refresh() is False
+    assert thread_manager.start_calls == ["EphemerisDataRefresh"]
 
 
 def test_ephemeris_service_reuses_single_worker_for_multiple_objects():

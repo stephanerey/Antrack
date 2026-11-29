@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import time
+from datetime import datetime
+
 from PyQt5.QtGui import QFont
 from PyQt5.QtCore import QTimer, Qt
 from PyQt5.QtWidgets import (
@@ -32,7 +35,8 @@ from antrack.tracking.tracking_diagnostics import load_tracking_diagnostics_conf
 class TrackingUiMixin:
     """Keep tracking selection and tracking-state UI logic out of main_ui.py."""
 
-    _DEFAULT_MANUAL_RATE = 150
+    _DEFAULT_MANUAL_AZ_RATE = 150.0
+    _DEFAULT_MANUAL_EL_RATE = 150.0
 
     def setup_manual_antenna_controls(self):
         """Wire manual controls and initialize the idle state in Manual mode."""
@@ -81,9 +85,10 @@ class TrackingUiMixin:
         self._set_manual_control_mode(True)
 
     def _antenna_settings(self) -> dict:
-        if not isinstance(self.settings, dict):
+        settings = getattr(self, "settings", None)
+        if not isinstance(settings, dict):
             return {}
-        return self.settings.get("ANTENNA", self.settings.get("antenna", {})) or {}
+        return settings.get("ANTENNA", settings.get("antenna", {})) or {}
 
     def _scan_probe_tracking_offset(self) -> tuple[float, float]:
         az = float(getattr(self, "_scan_probe_offset_az_deg", 0.0) or 0.0)
@@ -189,10 +194,29 @@ class TrackingUiMixin:
                 widget.setEnabled(enabled)
 
     def _set_default_manual_rates(self) -> None:
-        for attr_name in ("lineEdit_azimuth_goto_rate", "lineEdit_elevation_goto_rate"):
+        antenna = self._antenna_settings()
+        configured_rates = (
+            (
+                "lineEdit_azimuth_goto_rate",
+                antenna.get("az_speed_manual", self._DEFAULT_MANUAL_AZ_RATE),
+                self._DEFAULT_MANUAL_AZ_RATE,
+            ),
+            (
+                "lineEdit_elevation_goto_rate",
+                antenna.get("el_speed_manual", self._DEFAULT_MANUAL_EL_RATE),
+                self._DEFAULT_MANUAL_EL_RATE,
+            ),
+        )
+        for attr_name, configured_rate, fallback_rate in configured_rates:
             widget = getattr(self, attr_name, None)
             if widget is not None:
-                widget.setText(str(self._DEFAULT_MANUAL_RATE))
+                try:
+                    rate = float(configured_rate)
+                    if rate <= 0.0:
+                        raise ValueError("manual speed must be positive")
+                except (TypeError, ValueError):
+                    rate = fallback_rate
+                widget.setText(f"{rate:g}")
 
     def _set_manual_control_mode(self, enabled: bool):
         """Reflect the automatic Manual/Auto state without controlling motion."""
@@ -698,7 +722,7 @@ class TrackingUiMixin:
 
             self.object_dropdown = QComboBox()
             self.object_dropdown.addItems(
-                ["Select Type", "Solar System", "Star", "Artificial Satellite", "Radio Source"]
+                ["Select Type", "Solar System", "Star", "Artificial Satellite", "Radio Source", "Spacecraft"]
             )
             self.object_dropdown.currentIndexChanged.connect(self.update_secondary_dropdown)
             layout.addWidget(self.object_dropdown)
@@ -748,9 +772,33 @@ class TrackingUiMixin:
                 lambda _index: self.apply_target_btn.setEnabled(bool(self._current_rs_query()))
             )
 
+            self.spacecraft_group_dropdown = QComboBox()
+            self.spacecraft_group_dropdown.setToolTip(
+                "Active: trajectoire courante validee; Archived: catalogue Horizons historique ou non valide"
+            )
+            self.spacecraft_group_dropdown.currentIndexChanged.connect(self._on_spacecraft_group_changed)
+            self.spacecraft_group_dropdown.setVisible(False)
+            layout.addWidget(self.spacecraft_group_dropdown)
+
             self.specific_object_dropdown = QComboBox()
+            self.specific_object_dropdown.setInsertPolicy(QComboBox.NoInsert)
             self.specific_object_dropdown.currentIndexChanged.connect(self.on_target_selection_changed)
+            self.specific_object_dropdown.currentIndexChanged.connect(self._refresh_ephemeris_data_info)
+            self.specific_object_dropdown.currentTextChanged.connect(
+                lambda text: self.apply_target_btn.setEnabled(bool((text or "").strip()))
+            )
             layout.addWidget(self.specific_object_dropdown)
+
+            self.ephemeris_data_info = QLabel("Source des donnees : initialisation...")
+            self.ephemeris_data_info.setWordWrap(True)
+            self.ephemeris_data_info.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            layout.addWidget(self.ephemeris_data_info)
+            self._ephemeris_list_versions = {}
+
+            self.ephemeris_data_info_timer = QTimer(container)
+            self.ephemeris_data_info_timer.setInterval(60_000)
+            self.ephemeris_data_info_timer.timeout.connect(self._refresh_ephemeris_data_info)
+            self.ephemeris_data_info_timer.start()
 
             self.apply_target_btn = QPushButton("Appliquer la selection")
             self.apply_target_btn.setEnabled(False)
@@ -813,6 +861,7 @@ class TrackingUiMixin:
 
             is_sat = selection == "Artificial Satellite"
             is_rs = selection == "Radio Source"
+            is_spacecraft = selection == "Spacecraft"
 
             if hasattr(self, "tle_group_dropdown"):
                 self.tle_group_dropdown.setVisible(is_sat)
@@ -827,16 +876,38 @@ class TrackingUiMixin:
                 self.rs_source_dropdown.setVisible(is_rs)
             if hasattr(self, "rs_query_edit"):
                 self.rs_query_edit.setVisible(is_rs)
+            if hasattr(self, "spacecraft_group_dropdown"):
+                self.spacecraft_group_dropdown.setVisible(is_spacecraft)
 
             self.specific_object_dropdown.setVisible(not (is_sat or is_rs))
+            self.specific_object_dropdown.setEditable(selection == "Star")
+            self.specific_object_dropdown.setToolTip("")
+            if self.specific_object_dropdown.lineEdit() is not None:
+                self.specific_object_dropdown.lineEdit().setPlaceholderText(
+                    "Nom courant ou identifiant, ex: HIP 11767" if selection == "Star" else ""
+                )
             self.specific_object_dropdown.clear()
 
             if selection == "Solar System":
                 self.specific_object_dropdown.addItems(
-                    ["Mercury", "Venus", "Earth", "Mars", "Jupiter", "Saturn", "Uranus", "Neptune", "Moon", "Sun"]
+                    [
+                        "Mercury", "Venus", "Earth", "Mars", "Jupiter", "Saturn",
+                        "Uranus", "Neptune", "Pluto", "Moon", "Sun",
+                    ]
                 )
             elif selection == "Star":
                 self.specific_object_dropdown.addItems(["Polaris", "Sirius", "Betelgeuse"])
+                self.specific_object_dropdown.setToolTip(
+                    "Saisissez un identifiant Hipparcos, par exemple HIP 11767."
+                )
+            elif selection == "Spacecraft":
+                groups = self.ephem.sc_groups() or ["Active", "Archived"]
+                self.spacecraft_group_dropdown.blockSignals(True)
+                self.spacecraft_group_dropdown.clear()
+                self.spacecraft_group_dropdown.addItems(groups)
+                self.spacecraft_group_dropdown.setCurrentText("Active")
+                self.spacecraft_group_dropdown.blockSignals(False)
+                self._populate_spacecraft_for_current_group()
             elif is_sat:
                 try:
                     self.ephem.tle_refresh(force=False)
@@ -893,12 +964,119 @@ class TrackingUiMixin:
             except Exception:
                 pass
 
+            self._refresh_ephemeris_data_info()
+
         except Exception as exc:
             self.logger.error(f"Erreur update_secondary_dropdown: {exc}")
+
+    def _refresh_ephemeris_data_info(self):
+        label = getattr(self, "ephemeris_data_info", None)
+        ephem = getattr(self, "ephem", None)
+        if label is None or ephem is None:
+            return
+        try:
+            schedule_refresh = getattr(ephem, "schedule_data_refresh", None)
+            if callable(schedule_refresh):
+                schedule_refresh()
+            obj_type = (self.object_dropdown.currentText() or "").strip()
+            group = None
+            if obj_type == "Artificial Satellite" and hasattr(self, "tle_group_dropdown"):
+                group = (self.tle_group_dropdown.currentText() or "").strip()
+            elif obj_type == "Radio Source" and hasattr(self, "rs_group_dropdown"):
+                group = (self.rs_group_dropdown.currentText() or "").strip()
+            elif obj_type == "Spacecraft" and hasattr(self, "specific_object_dropdown"):
+                group = (self.specific_object_dropdown.currentText() or "").strip()
+
+            spacecraft_group_count = None
+            if obj_type == "Spacecraft" and hasattr(self, "specific_object_dropdown"):
+                spacecraft_group = (
+                    (self.spacecraft_group_dropdown.currentText() or "").strip()
+                    if hasattr(self, "spacecraft_group_dropdown")
+                    else "Active"
+                )
+                names = ephem.sc_list_spacecrafts(spacecraft_group) or []
+                current = (self.specific_object_dropdown.currentText() or "").strip()
+                if current and current not in names:
+                    alternate_group = "Archived" if spacecraft_group == "Active" else "Active"
+                    alternate_names = ephem.sc_list_spacecrafts(alternate_group) or []
+                    if current in alternate_names:
+                        self.spacecraft_group_dropdown.blockSignals(True)
+                        self.spacecraft_group_dropdown.setCurrentText(alternate_group)
+                        self.spacecraft_group_dropdown.blockSignals(False)
+                        spacecraft_group = alternate_group
+                        names = alternate_names
+                spacecraft_group_count = len(names)
+                displayed_names = [
+                    self.specific_object_dropdown.itemText(index)
+                    for index in range(self.specific_object_dropdown.count())
+                ]
+                if names and displayed_names != names:
+                    self.specific_object_dropdown.blockSignals(True)
+                    self.specific_object_dropdown.clear()
+                    self.specific_object_dropdown.addItems(names)
+                    if current in names:
+                        self.specific_object_dropdown.setCurrentText(current)
+                    self.specific_object_dropdown.blockSignals(False)
+
+            status = ephem.data_status(obj_type, group)
+            if spacecraft_group_count is not None:
+                status = dict(status)
+                status["count"] = spacecraft_group_count
+            updated_at = status.get("updated_at")
+            version_key = (obj_type, group or "")
+            previous_version = self._ephemeris_list_versions.get(version_key)
+            if version_key in self._ephemeris_list_versions and updated_at != previous_version:
+                if obj_type == "Artificial Satellite":
+                    self._populate_tle_satellites_for_current_group()
+                elif obj_type == "Radio Source":
+                    self._populate_rs_sources_for_current_group()
+            self._ephemeris_list_versions[version_key] = updated_at
+            if isinstance(updated_at, (int, float)):
+                updated_text = datetime.fromtimestamp(float(updated_at)).strftime("%d/%m/%Y %H:%M")
+                age_days = max(0.0, (time.time() - float(updated_at)) / 86400.0)
+                age_text = f"{age_days:.1f} jour" + ("s" if abs(age_days - 1.0) > 0.05 else "")
+            else:
+                updated_text = "inconnue"
+                age_text = "inconnu"
+            auto_text = "automatique" if status.get("auto_update") else "statique"
+            count = status.get("count")
+            count_text = f" · {int(count)} objets" if isinstance(count, int) else ""
+            label.setText(
+                f"Donnees : {status.get('source', 'inconnue')}{count_text}\n"
+                f"Mise a jour locale : {updated_text} · Age : {age_text} · "
+                f"Mode : {auto_text} ({status.get('refresh_label', '-')})"
+            )
+            source_url = str(status.get("source_url") or "")
+            label.setToolTip(source_url)
+        except Exception as exc:
+            label.setText(f"Source des donnees indisponible : {exc}")
+
+    def _on_spacecraft_group_changed(self):
+        try:
+            self._populate_spacecraft_for_current_group()
+            self._refresh_ephemeris_data_info()
+        except Exception as exc:
+            self.logger.error(f"_on_spacecraft_group_changed error: {exc}")
+
+    def _populate_spacecraft_for_current_group(self):
+        if not hasattr(self, "spacecraft_group_dropdown"):
+            return
+        group = (self.spacecraft_group_dropdown.currentText() or "Active").strip()
+        names = self.ephem.sc_list_spacecrafts(group) or []
+        previous_name = (self.specific_object_dropdown.currentText() or "").strip()
+        self.specific_object_dropdown.blockSignals(True)
+        self.specific_object_dropdown.clear()
+        self.specific_object_dropdown.addItems(names)
+        previous_index = self.specific_object_dropdown.findText(previous_name)
+        if previous_index >= 0:
+            self.specific_object_dropdown.setCurrentIndex(previous_index)
+        self.specific_object_dropdown.blockSignals(False)
+        self.apply_target_btn.setEnabled(bool(names))
 
     def _on_tle_group_changed(self):
         try:
             self._populate_tle_satellites_for_current_group()
+            self._refresh_ephemeris_data_info()
         except Exception as exc:
             self.logger.error(f"_on_tle_group_changed error: {exc}")
 
@@ -924,6 +1102,7 @@ class TrackingUiMixin:
             except Exception as exc:
                 self.logger.error(f"tle_list_satellites error: {exc}")
 
+            previous_label = (self.tle_sat_dropdown.currentText() or "").strip()
             self.tle_sat_dropdown.blockSignals(True)
             self.tle_sat_dropdown.clear()
             if not rows:
@@ -932,6 +1111,9 @@ class TrackingUiMixin:
                 for name, norad in rows:
                     label = f"{name} [{norad}]" if isinstance(norad, int) and norad >= 0 else name
                     self.tle_sat_dropdown.addItem(label)
+                previous_index = self.tle_sat_dropdown.findText(previous_label)
+                if previous_index >= 0:
+                    self.tle_sat_dropdown.setCurrentIndex(previous_index)
             self.tle_sat_dropdown.blockSignals(False)
 
             try:
@@ -968,6 +1150,7 @@ class TrackingUiMixin:
     def _on_rs_group_changed(self):
         try:
             self._populate_rs_sources_for_current_group()
+            self._refresh_ephemeris_data_info()
         except Exception as exc:
             self.logger.error(f"_on_rs_group_changed error: {exc}")
 
@@ -976,6 +1159,7 @@ class TrackingUiMixin:
             group = (self.rs_group_dropdown.currentText() or "").strip()
             self.ephem.rs_refresh(force=False)
             names = self.ephem.rs_list_sources(group=group) or []
+            previous_name = (self.rs_source_dropdown.currentText() or "").strip()
             self.rs_source_dropdown.blockSignals(True)
             self.rs_source_dropdown.clear()
             if not names:
@@ -983,6 +1167,9 @@ class TrackingUiMixin:
             else:
                 for name in names:
                     self.rs_source_dropdown.addItem(name)
+                previous_index = self.rs_source_dropdown.findText(previous_name)
+                if previous_index >= 0:
+                    self.rs_source_dropdown.setCurrentIndex(previous_index)
             self.rs_source_dropdown.blockSignals(False)
         except Exception as exc:
             self.logger.error(f"_populate_rs_sources_for_current_group error: {exc}")
@@ -1008,6 +1195,15 @@ class TrackingUiMixin:
             dist_au = payload.get("dist_au")
             ra_hms = payload.get("ra_hms")
             dec_dms = payload.get("dec_dms")
+            data_error = payload.get("data_error")
+
+            if data_error:
+                if data_error != getattr(self, "_last_target_data_error", None):
+                    self._last_target_data_error = data_error
+                    self.status_bar.showMessage(f"Ephemeride indisponible : {data_error}", 15000)
+                    self._refresh_ephemeris_data_info()
+            else:
+                self._last_target_data_error = None
 
             if isinstance(az, (int, float)):
                 self.tracked_object.az_theoretical_deg = float(az)
