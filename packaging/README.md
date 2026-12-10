@@ -1,7 +1,7 @@
 # Antrack Windows x64 installer
 
-Run `Setup.exe` for a per-user installation. The Start menu shortcut launches
-the installed executable. An optional desktop shortcut is offered during setup.
+Run `Setup.exe` for a per-user installation. Setup creates Start menu and desktop
+shortcuts by default. To skip the desktop shortcut, clear the option in Setup.
 The default program directory is `%LOCALAPPDATA%\Programs\Antrack`.
 
 Antrack uses `%LOCALAPPDATA%\Antrack` for `settings.txt`, `data` and

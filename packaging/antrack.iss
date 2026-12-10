@@ -14,13 +14,16 @@
   #define AppDirectory "{localappdata}\Temp\Antrack Installer Validation"
   #define StartupValue "Antrack.SetupValidation"
   #define SetupFilename "Setup-validation"
+  #define DesktopFolder "{app}\Desktop"
 #else
   #define AppName "Antrack"
   #define AppIdentifier "{{EDE9ACE0-7E86-4C0B-A233-CF5D6045DB2B}"
   #define AppDirectory "{localappdata}\Programs\Antrack"
   #define StartupValue "Antrack.TimeSync"
   #define SetupFilename "Setup"
+  #define DesktopFolder "{userdesktop}"
 #endif
+#define AntrackIcon PayloadDir + "\_internal\antrack\assets\antrack.ico"
 
 [Setup]
 AppId={#AppIdentifier}
@@ -31,6 +34,7 @@ VersionInfoProductName={#AppName}
 DefaultDirName={#AppDirectory}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
+UsePreviousTasks=no
 OutputDir={#OutputDirectory}
 OutputBaseFilename={#SetupFilename}
 Compression=lzma2
@@ -41,6 +45,9 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 UninstallDisplayIcon={app}\{#AppExe}
+#if FileExists(AntrackIcon)
+SetupIconFile={#AntrackIcon}
+#endif
 CloseApplicationsFilter=Antrack.exe,*.dll,*.pyd
 RestartApplications=no
 
@@ -54,13 +61,13 @@ Source: "{#PayloadDir}\_internal\*"; DestDir: "{app}\_internal"; Excludes: "\ant
 ; Catalog freshness relies on the original timestamp.
 Source: "{#PayloadDir}\_internal\antrack_resources\data\*"; DestDir: "{app}\_internal\antrack_resources\data"; Flags: ignoreversion recursesubdirs createallsubdirs sortfilesbyname skipifsourcedoesntexist
 
-#ifndef Validation
 [Tasks]
-Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
+Name: "desktopicon"; Description: "Create a desktop shortcut"
 
 [Icons]
-Name: "{group}\Antrack"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"; AppUserModelID: "Antrack.Antrack"
-Name: "{userdesktop}\Antrack"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"; Tasks: desktopicon; AppUserModelID: "Antrack.Antrack"
+Name: "{#DesktopFolder}\Antrack"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"; IconFilename: "{app}\{#AppExe}"; Tasks: desktopicon; AppUserModelID: "Antrack.Antrack"
+#ifndef Validation
+Name: "{group}\Antrack"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"; IconFilename: "{app}\{#AppExe}"; AppUserModelID: "Antrack.Antrack"
 
 [Run]
 Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"; Description: "Launch Antrack"; Flags: postinstall unchecked nowait skipifsilent

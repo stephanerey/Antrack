@@ -9,7 +9,7 @@ from PyQt5.QtCore import QEvent, Qt, QTimer
 from PyQt5.uic import loadUi
 from PyQt5.QtWidgets import QHBoxLayout, QMainWindow, QMessageBox, QStatusBar, QToolButton, QWidget
 
-from antrack.app_info import display_version
+from antrack.app_info import APP_NAME, display_version
 from antrack.core.pointing_feed import PointingFeed
 from antrack.core.pointing_server import PointingServer
 from antrack.core.telemetry import TelemetryJournal
@@ -59,7 +59,7 @@ class MainUi(
         super().__init__(parent)
         ui_path = Path(__file__).with_name("main_3.ui")
         loadUi(str(ui_path), self)
-        self.setWindowTitle(f"Antenna Tracker {display_version()}")
+        self.setWindowTitle(f"{APP_NAME} {display_version()}")
 
         self.settings = settings
         self.thread_manager = thread_manager

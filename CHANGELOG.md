@@ -1,5 +1,13 @@
 # Antrack changelog
 
+## [2.2.1] — 2026-12-10
+
+- The in-app manual supports bundled illustrations with offline viewing and sizes them to the help window.
+- Added the Antrack icon to the Windows application, executable, installer and shortcuts.
+- Added a startup splash with the version, author and license. Antrack is distributed under the GNU GPL v3 or later.
+- Windows Setup selects the desktop shortcut by default on a new installation or an update.
+- Added a direct Windows installer download and SHA-256 link near the top of the GitHub README.
+
 ## [2.2.0] — 2026-12-10
 
 ### Targets and pointing
@@ -37,6 +45,7 @@
 
 - First phase of the Python application refactor, covering paths, logging and threads.
 
+[2.2.1]: https://github.com/stephanerey/Antrack/compare/2.2.0...2.2.1
 [2.2.0]: https://github.com/stephanerey/Antrack/compare/2.1.1...2.2.0
 [2.1.1]: https://github.com/stephanerey/Antrack/compare/2.1.0...2.1.1
 [2.1.0]: https://github.com/stephanerey/Antrack/tree/2.1.0

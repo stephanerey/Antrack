@@ -115,6 +115,8 @@ if ((Test-Path -LiteralPath $uninstallRegistry) -or (Test-Path -LiteralPath $val
 
 $fixtureRoot = Join-Path $env:TEMP ('antrack-setup-validation-' + [guid]::NewGuid().ToString('N').Substring(0, 12))
 $fixtureInstall = Join-Path $fixtureRoot 'Program files'
+$fixtureExecutable = Join-Path $fixtureInstall 'Antrack.exe'
+$fixtureDesktopShortcut = Join-Path $fixtureInstall 'Desktop\Antrack.lnk'
 $fixtureProfile = Join-Path $fixtureRoot 'User data'
 $fixtureSettings = Join-Path $fixtureProfile 'settings.txt'
 $fixtureCache = Join-Path $fixtureProfile 'data\tle\example.tle'
@@ -189,6 +191,14 @@ try {
     $upgradeLog = Join-Path $fixtureRoot 'upgrade.log'
     Invoke-InstallerProcess $upgradeInstallerItem.FullName ($installArguments + ('/LOG="{0}"' -f $upgradeLog)) $fixtureRoot
     Confirm-Payload $UpgradePayloadDir $fixtureInstall
+    if (-not (Test-Path -LiteralPath $fixtureDesktopShortcut -PathType Leaf)) {
+        throw 'The default desktop shortcut is missing.'
+    }
+    $shell = New-Object -ComObject WScript.Shell
+    $shortcut = $shell.CreateShortcut($fixtureDesktopShortcut)
+    if ($shortcut.TargetPath -ne $fixtureExecutable -or $shortcut.IconLocation -ne "$fixtureExecutable,0") {
+        throw 'The desktop shortcut does not use the installed Antrack executable and icon.'
+    }
     if ((Get-RegistryValue $validationStartup 'Antrack.SetupValidation') -ne $fixtureStartupCommand) {
         throw 'Upgrade changed the validation startup command.'
     }
@@ -210,7 +220,8 @@ try {
     Invoke-InstallerProcess $uninstaller.FullName @(
         '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', ('/LOG="{0}"' -f $uninstallLog)
     ) $fixtureRoot
-    if ((Test-Path -LiteralPath (Join-Path $fixtureInstall 'Antrack.exe')) -or
+    if ((Test-Path -LiteralPath $fixtureExecutable) -or
+        (Test-Path -LiteralPath $fixtureDesktopShortcut) -or
         (Test-Path -LiteralPath $uninstallRegistry)) {
         throw 'Uninstall left a managed program file or its registration.'
     }
@@ -237,6 +248,7 @@ try {
         Uninstalled = $true
         ProfilePreserved = $true
         StartupVerified = $true
+        DesktopShortcutVerified = $true
         PayloadVerified = [bool]$CheckAntrack
     })
 }

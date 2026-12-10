@@ -51,7 +51,7 @@ Recommended before first use:
 
 ## Windows installer
 
-Run `Setup.exe` and open **Antrack** from the Start menu. The installer includes
+Run `Setup.exe` and open **Antrack** from the Start menu or the desktop shortcut. The installer includes
 Python, Qt, the initial astronomy data and the private Soapy runtime. Simulation
 and SDRBridge UDP are available after installation. For a connected SDRplay
 receiver in **Soapy direct**, install the official **SDRplay Hardware API 3.15**
@@ -391,4 +391,4 @@ These files should not be overwritten casually on a production setup.
 
 ## License
 
-No license file is currently declared in the repository.
+Copyright © 2026 Stéphane Rey. Antrack is distributed under the GNU General Public License v3 or later. [License](LICENSE) · [Third-party notices](packaging/THIRD_PARTY_NOTICES.md)

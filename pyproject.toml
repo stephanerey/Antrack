@@ -1,11 +1,12 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "antrack"
-version = "2.2.0"
-authors = [{name = "Stephane REY"}]
+version = "2.2.1"
+authors = [{name = "Stéphane Rey"}]
+license = "GPL-3.0-or-later"
 description = "Antenna tracking and control application"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -44,4 +45,4 @@ where = ["src"]
 include = ["antrack*"]
 
 [tool.setuptools.package-data]
-antrack = ["USER_MANUAL.md", "gui/*.ui"]
+antrack = ["USER_MANUAL.md", "manual_images/*.png", "gui/*.ui", "assets/antrack.ico"]

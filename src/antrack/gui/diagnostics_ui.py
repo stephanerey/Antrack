@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from PyQt5.QtWidgets import QAction, QDialog, QMessageBox, QVBoxLayout
 
-from antrack.app_info import version
+from antrack.app_info import APP_AUTHOR, APP_LICENSE, APP_NAME, version
 from antrack.gui.diagnostics.diagnostics_ui import ThreadDiagnosticsUI
 from antrack.gui.diagnostics.rs485_monitor import Rs485MonitorDialog
 from antrack.gui.dialogs.log_viewer_ui import LogViewerDialog
@@ -147,10 +147,8 @@ class DiagnosticsUiMixin:
         """Display the About dialog."""
         QMessageBox.about(
             self,
-            "About Antenna Tracker",
-            f"Antenna Noise Tracker {version}\n\n"
-            f"Author: Stephane Rey\n"
-            f"Date: 10.09.2025",
+            f"About {APP_NAME}",
+            f"{APP_NAME} {version}\n\n{APP_AUTHOR}\n{APP_LICENSE}",
         )
 
     def show_log_viewer(self):

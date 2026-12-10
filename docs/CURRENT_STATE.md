@@ -1,6 +1,6 @@
 # Antrack · État courant
 
-Mis à jour le 10 décembre 2026. Version Antrack 2.2.0.
+Mis à jour le 10 décembre 2026. Version Antrack 2.2.1.
 
 Le [manuel utilisateur](../src/antrack/USER_MANUAL.md) est accessible depuis Help → User Manual. Le [changelog](../CHANGELOG.md) regroupe les changements de la version. La recette sur Windows vierge et la qualification des périphériques restent ouvertes.
 

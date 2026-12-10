@@ -1,5 +1,9 @@
 # Antrack Windows build notices
 
+Antrack is distributed under `GPL-3.0-or-later`. Its license is included in
+this directory. The tagged source and Windows build instructions are in the
+[Antrack repository](https://github.com/stephanerey/Antrack).
+
 The dependency versions and payload checksums are in `build-manifest.json`.
 Notices supplied by the Python and wheel distributions are in this directory.
 

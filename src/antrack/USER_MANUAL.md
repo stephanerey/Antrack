@@ -1,8 +1,8 @@
-# Antrack 2.2.0 User Manual
+# Antrack 2.2.1 User Manual
 
 Antrack predicts where an astronomical target is, points an antenna through a compatible controller, and records the pointing and RF measurements. You can browse targets, preview passes, inspect saved sessions, and try the SDR displays with the antenna disconnected.
 
-Open **Help → User Manual** in Antrack to read this guide offline. The tagged copy is also available online. [Antrack 2.2.0 on GitHub](https://github.com/stephanerey/Antrack/blob/2.2.0/src/antrack/USER_MANUAL.md)
+Open **Help → User Manual** in Antrack to read this guide offline. [Antrack user manual on GitHub](https://github.com/stephanerey/Antrack/blob/main/src/antrack/USER_MANUAL.md)
 
 ## Contents
 
@@ -21,8 +21,8 @@ Open **Help → User Manual** in Antrack to read this guide offline. The tagged 
 
 ## 1. Install and start Antrack
 
-1. Close any running copy of Antrack. Run the Windows x64 `Setup.exe` from the 2.2.0 distribution and accept the per-user installation. The installer includes Python, Qt, initial astronomy data and a private Soapy runtime.
-2. Open **Antrack** from the Start menu or use the optional desktop shortcut. The default program directory is `%LOCALAPPDATA%\Programs\Antrack`.
+1. Close any running copy of Antrack. Run the Windows x64 `Setup.exe` and accept the per-user installation. The installer includes Python, Qt, initial astronomy data and a private Soapy runtime. [Download Setup.exe](https://github.com/stephanerey/Antrack/releases/latest/download/Setup.exe)
+2. Open **Antrack** from the Start menu or the desktop shortcut. Setup selects the desktop shortcut by default. The default program directory is `%LOCALAPPDATA%\Programs\Antrack`.
 3. Open **Tools → Settings**. In **Configuration file**, select **OBSERVER** and enter your site's latitude, longitude and altitude. Latitude is positive north, longitude positive east and altitude is in metres. Apply the settings and follow the restart indication in the dialog.
 4. To try the app without an antenna, select **Moon** or **Sun** in **Target** and open **Pass Preview**. Then select **Simulation** in **SDR → IQ input** and press the top-bar SDR **Start** button to try the spectrum and Noise Monitor.
 
@@ -158,7 +158,7 @@ SDRBridge can replay material as a live UDP stream for spectrum and noise viewin
 
 ## 8. Measure and export a scan
 
-Precision scans need a connected antenna with fresh position feedback and a running source whose IQ acquisition time can be compared with antenna position time. In 2.2.0, **Simulation** provides qualified IQ timing for the scan workflow. **Soapy direct** and **SDRBridge UDP** support live spectrum and noise measurements. Precision scan availability for those sources requires acquisition timestamp qualification. Packet arrival time and replay timestamps alone do not establish that samples were acquired after the antenna stabilized.
+Precision scans need a connected antenna with fresh position feedback and a running source whose IQ acquisition time can be compared with antenna position time. **Simulation** provides qualified IQ timing for the scan workflow. **Soapy direct** and **SDRBridge UDP** support live spectrum and noise measurements. Precision scan availability for those sources requires acquisition timestamp qualification. Packet arrival time and replay timestamps alone do not establish that samples were acquired after the antenna stabilized.
 
 ### Plan and run
 

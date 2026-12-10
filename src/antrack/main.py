@@ -1,8 +1,9 @@
-# Antenna Noise Tracker
+# Antenna Tracker
 # Author : Stephane Rey
 # Date   : 07.07.2023
 
 import argparse
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ import sys
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from antrack.app_info import display_version
+from antrack.app_info import APP_NAME, display_version
 
 import logging
 from logging.handlers import TimedRotatingFileHandler
@@ -29,7 +30,9 @@ from antrack.utils.paths import (
     migrate_legacy_installation,
 )
 from antrack.utils.settings_loader import load_settings, resolve_settings_path
-from antrack.gui.main_ui import MainUi
+from antrack.core.application_config import ApplicationSettingsError, load_application_settings
+from antrack.gui.application_icon import load_application_icon
+from antrack.gui.startup_splash import StartupSplash
 from antrack.gui.theme import apply_theme
 
 logger = logging.getLogger("main")
@@ -75,7 +78,7 @@ def _import_legacy(source: Path, report_path: Path | None) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Antenna Noise Tracker")
+    parser = argparse.ArgumentParser(description=APP_NAME)
     parser.add_argument("--settings", type=Path, help="Path to the Antrack configuration file")
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument("--import-legacy", type=Path, help="Import missing files from a previous Antrack installation")
@@ -100,12 +103,13 @@ def main() -> int:
 
     app_version = display_version()
     app = None
+    splash = None
     thread_manager = None
 
     try:
         initialize_user_profile()
         _configure_logging()
-        logger.info("Starting Antenna Noise Tracker %s", app_version)
+        logger.info("Starting %s %s", APP_NAME, app_version)
         settings_path = resolve_settings_path(args.settings)
         if args.settings is not None:
             os.environ["ANTRACK_CONFIG_PATH"] = str(settings_path)
@@ -125,9 +129,24 @@ def main() -> int:
 
         # Qt app
         QLocale.setDefault(QLocale(QLocale.English, QLocale.UnitedStates))
+        if sys.platform == "win32":
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Antrack.Antrack")
         app = QApplication([sys.argv[0], *qt_args])
-        app.setApplicationName("Antenna Noise Tracker")
+        app.setApplicationName(APP_NAME)
+        app.setWindowIcon(load_application_icon())
         apply_theme(app)
+
+        try:
+            start_minimized = load_application_settings(settings).start_minimized
+        except ApplicationSettingsError:
+            start_minimized = False
+        if not start_minimized:
+            splash = StartupSplash(app.windowIcon())
+            splash.show()
+            splash.showMessage("Loading the interface…")
+
+        # Import and initialize the GUI after the splash can render.
+        from antrack.gui.main_ui import MainUi
 
         # Thread manager
         thread_manager = ThreadManager(max_workers=max_workers)
@@ -135,11 +154,15 @@ def main() -> int:
         logger.info("Gestionnaire de threads initialisé")
 
         # UI
+        if splash is not None:
+            splash.showMessage("Initializing pointing and tracking…")
         ui = MainUi(thread_manager=thread_manager, settings=settings)
         if ui._application_settings.start_minimized:
             ui.showMinimized()
         else:
             ui.show()
+        if splash is not None:
+            splash.finish(ui)
         logger.info("Interface graphique initialisée")
 
         exit_code = app.exec_()
@@ -150,6 +173,8 @@ def main() -> int:
         return int(exit_code)
 
     except Exception as e:
+        if splash is not None:
+            splash.close()
         logger.exception("Erreur lors de l'initialisation de l'application")
 
         # Ensure a QApplication exists before showing a QMessageBox

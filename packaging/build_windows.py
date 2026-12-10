@@ -22,6 +22,8 @@ ROOT = PACKAGING.parent
 REQUIREMENTS = PACKAGING / "requirements-windows.txt"
 CATALOGUE_REVISION = "c48cdfe5945b1b6c23e0b32ecee89f3fe93c19e5"
 USER_MANUAL = "USER_MANUAL.md"
+MANUAL_IMAGES = "manual_images"
+APPLICATION_ICON = Path("assets/antrack.ico")
 CATALOGUES = (
     "radiosources/Calibrators.csv", "radiosources/Pulsars_atnf.csv", "spacecrafts/spacecrafts.txt",
     "stations.txt", "tle/celestrak_active.tle", "tle/celestrak_amateur.tle",
@@ -100,9 +102,12 @@ def snapshot_source(destination: Path) -> str:
     source = ROOT / "src" / "antrack"
     fingerprint = sha256()
     for path in sorted(source.rglob("*")):
-        if (path.suffix not in {".py", ".ui"} and path.name != USER_MANUAL) or not path.is_file():
-            continue
         relative = path.relative_to(source)
+        is_manual_image = relative.parent == Path(MANUAL_IMAGES) and path.suffix == ".png"
+        if not path.is_file():
+            continue
+        if not (path.suffix in {".py", ".ui"} or path.name == USER_MANUAL or is_manual_image or relative == APPLICATION_ICON):
+            continue
         copied = destination / "antrack" / relative
         copied.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, copied)
@@ -112,15 +117,21 @@ def snapshot_source(destination: Path) -> str:
 
 def freeze(work: Path, source: Path, env: dict[str, str]) -> Path:
     ui_dir = source / "antrack" / "gui"
+    icon_path = source / "antrack" / APPLICATION_ICON
     args = [
         sys.executable, "-m", "PyInstaller", "--noconfirm", "--onedir", "--windowed", "--noupx",
         "--name", "Antrack", "--paths", str(source),
         "--workpath", str(work / "pyinstaller"), "--distpath", str(work / "payload"),
         "--specpath", str(work),
+        "--icon", str(icon_path),
         "--collect-data", "skyfield", "--collect-data", "tzdata",
         "--collect-binaries", "spiceypy", "--exclude-module", "SoapySDR",
         "--add-data", f"{source / 'antrack' / USER_MANUAL};antrack",
+        "--add-data", f"{icon_path};antrack/assets",
     ]
+    manual_images = source / "antrack" / MANUAL_IMAGES
+    if manual_images.is_dir():
+        args.extend(("--add-data", f"{manual_images};antrack/{MANUAL_IMAGES}"))
     for ui_file in sorted(ui_dir.glob("*.ui")):
         args.extend(("--add-data", f"{ui_file};antrack/gui"))
     subprocess.run([*args, str(PACKAGING / "antrack_entry.py")], cwd=work, env=env, check=True)
@@ -130,6 +141,7 @@ def freeze(work: Path, source: Path, env: dict[str, str]) -> Path:
 def copy_notices(internal: Path, pinned: dict[str, str]) -> None:
     notices = internal / "licenses"
     notices.mkdir(exist_ok=True)
+    shutil.copyfile(ROOT / "LICENSE", notices / "Antrack-LICENSE.txt")
     shutil.copyfile(Path(sys.base_prefix) / "LICENSE.txt", notices / "Python-LICENSE.txt")
     shutil.copyfile(PACKAGING / "THIRD_PARTY_NOTICES.md", notices / "THIRD_PARTY_NOTICES.md")
     for name in pinned:

@@ -17,6 +17,7 @@ import spiceypy
 
 from antrack.core.instruments.soapy_runtime import runtime_status
 from antrack.gui import main_ui
+from antrack.gui.application_icon import load_application_icon
 from antrack.gui.user_manual import UserManualDialog
 from antrack.utils.paths import get_ephemeris_dir, get_tle_dir, get_user_data_dir
 
@@ -26,6 +27,10 @@ def check_installation(qt_args: list[str]) -> dict:
     if not getattr(sys, "frozen", False):
         raise ValueError("Use --verify-install with the packaged Antrack executable.")
     app = QApplication([sys.argv[0], *qt_args])
+    icon = load_application_icon()
+    if icon.pixmap(32, 32).isNull():
+        raise RuntimeError("The bundled Antrack application icon is missing or unreadable.")
+    app.setWindowIcon(icon)
     window = QMainWindow()
     loadUi(str(Path(main_ui.__file__).with_name("main_3.ui")), window)
     if window.tabWidget.count() < 1:
@@ -33,6 +38,9 @@ def check_installation(qt_args: list[str]) -> dict:
     manual = UserManualDialog(window)
     if manual.browser.document().isEmpty():
         raise RuntimeError("The bundled user manual is empty.")
+    if manual.browser.missing_images:
+        images = ", ".join(manual.browser.missing_images)
+        raise RuntimeError(f"Missing or unreadable user manual images: {images}")
 
     with (get_ephemeris_dir() / "hip_main.dat").open("rb") as handle:
         stars = hipparcos.load_dataframe(handle)
@@ -64,6 +72,7 @@ def check_installation(qt_args: list[str]) -> dict:
         "spice": spiceypy.tkvrsn("TOOLKIT"),
         "hipparcos_rows": len(stars),
         "profile": str(get_user_data_dir()),
+        "application_icon": True,
         "user_manual": True,
         "soapy": status,
     }
