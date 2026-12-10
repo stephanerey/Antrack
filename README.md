@@ -1,5 +1,7 @@
 # Antrack
 
+**[Download Antrack for Windows x64 (Setup.exe)](https://github.com/stephanerey/Antrack/releases/latest/download/Setup.exe)** · [SHA-256](https://github.com/stephanerey/Antrack/releases/latest/download/Setup.exe.sha256)
+
 Antrack is a Python desktop application for antenna tracking, pointing, and radio-noise scan workflows.
 
 [User manual](src/antrack/USER_MANUAL.md) · [Changelog](CHANGELOG.md) · [GitHub releases](https://github.com/stephanerey/Antrack/releases)
