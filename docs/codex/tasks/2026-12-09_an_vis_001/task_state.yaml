@@ -1,0 +1,49 @@
+schema_version: 1
+task_id: 2026-12-09_an_vis_001
+status: verified
+objective: Ajouter l’horizon du site et l’aperçu avant suivi. Retirer le Powermeter et ajuster l’accès à la vue compacte.
+scope:
+  allowed:
+  - Code de prévision, réglages d’horizon, aperçu de suivi et retouches de la vue compacte
+  - Suppression du Powermeter et de sa section du settings.txt local
+  - Tests en simulation et recettes Qt isolées
+  excluded:
+  - Commandes vers l’antenne, acquisition SDR et écriture dans les données scientifiques
+requirements:
+- AN-VIS
+decisions:
+- Le masque est activé au redémarrage avec les réglages du site. La prévision utilise le seuil le plus élevé entre le profil et 0°. Les graphiques affichent le profil saisi, y compris ses élévations négatives.
+- Un fichier Lady Heather .sig contient des observations de signal. L’import propose une enveloppe basse à contrôler, indique les lacunes et laisse l’activation à l’utilisateur.
+- Other Site utilise un observateur indépendant et un horizon de 0°. Les caches angulaires de sondes propres au site actif ne servent pas à ce calcul.
+- L’évaluation mécanique estime les interruptions sur la trajectoire échantillonnée avec les limites locales et les offsets. Les occultations sans donnée sont signalées.
+- La section héritée Powermeter est masquée dans les configurations externes et conservée dans leur fichier. Le projet a retiré le code et la configuration de cet instrument.
+evidence:
+- 381 tests passent sous Python 3.12.10.
+- Recette Qt Windows. Affichage de l’horizon sur les deux graphiques, AOS retardé et LOS avancé, découpage au passage d’un secteur AZ interdit et retour au site actif après prévision indépendante.
+- Recette Qt Windows sur import Lady Heather .sig et sauvegarde d’un profil temporaire. Vérification de l’interpolation au nord et du secteur sans observation.
+- Recette Qt Windows avec le profil plat à 9°. Enregistrement sur une configuration temporaire, rappel de redémarrage dans Pass Preview, puis vérification du tracé et des heures AOS et LOS de la Lune au redémarrage.
+- Bouton Compact View à droite du bandeau vérifié à différentes largeurs. Retour Full View et couleurs de la cible vérifiés.
+- La reconstitution de l’ancien settings.txt avec les 51 octets retirés retrouve exactement son empreinte SHA-256 d’avant le lot.
+changed_files:
+- src/antrack/gui/calibration_ui.py
+- src/antrack/gui/compact_ui.py
+- src/antrack/gui/horizon_settings_ui.py
+- src/antrack/gui/main_ui.py
+- src/antrack/gui/settings_ui.py
+- src/antrack/gui/target_table.py
+- src/antrack/gui/tracking_ui.py
+- src/antrack/gui/widgets/calibration.py
+- src/antrack/tracking/ephemeris_service.py
+- src/antrack/tracking/horizon.py
+- src/antrack/tracking/pass_predictions.py
+- src/antrack/tracking/pass_trackability.py
+- src/antrack/utils/settings_schema.py
+- settings.txt
+verification:
+  status: pass
+  checks:
+  - pytest 3.12
+  - Smoke Qt Windows natif sur fichiers temporaires
+  - Contrats SR
+next_action: AN-EPH, géométrie topocentrique, occultations des sondes et précision des flybys.
+stop_reason: null

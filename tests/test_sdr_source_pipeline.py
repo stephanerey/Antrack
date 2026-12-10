@@ -1,0 +1,166 @@
+from dataclasses import replace
+import socket
+import struct
+from time import monotonic, sleep
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from PyQt5.QtWidgets import QApplication
+
+from antrack.core.instruments import sdr_client
+from antrack.core.instruments.sdrbridge_udp import SDBUIQBlock, SDBUSampleFormat, SDBUTimeDomain
+
+
+@pytest.fixture
+def no_soapy_access(monkeypatch):
+    def unexpected_enumeration(*_args):
+        pytest.fail("An explicit non-Soapy source probed SoapySDR.")
+
+    monkeypatch.setattr(sdr_client, "SoapySDR", SimpleNamespace(
+        Device_enumerate=unexpected_enumeration,
+        listModules=unexpected_enumeration,
+    ))
+
+
+def _remote_block(samples=512):
+    return SDBUIQBlock(
+        samples=np.full(samples, 0.25j, dtype=np.complex64),
+        stream_id=7,
+        epoch=1,
+        sequence=0,
+        first_sample_index=0,
+        sample_rate_hz=96_000,
+        center_frequency_hz=1_420_000_000,
+        rf_revision=10,
+        sample_format=SDBUSampleFormat.CF32,
+        timestamp_ns=100,
+        time_domain=SDBUTimeDomain.HOST_MONOTONIC,
+        hardware_timestamp=False,
+        replay=False,
+        discontinuity=False,
+        received_monotonic=monotonic(),
+    )
+
+
+def _udp_client():
+    return sdr_client.SdrClient(settings={
+        "SDR": {"source_mode": "sdrbridge_udp", "fft_size": 1024, "fft_size_mode": "manual"},
+    })
+
+
+def test_udp_monitors_use_a_contiguous_fft_and_drop_previous_rf(no_soapy_access):
+    client = _udp_client()
+    initial = _remote_block()
+    client._accept_udp_block(initial)
+    assert client._spectrum_work(0.1) is None
+    client._accept_udp_block(replace(initial, sequence=1, first_sample_index=512))
+    work = client._spectrum_work(0.2)
+    assert work is not None
+    assert np.all(work[0] == 0.25j)
+    old_spectrum = client._compute_spectrum_payload(*work)
+
+    # A loss clears the pre-loss samples even with unchanged RF metadata.
+    gap = replace(initial, sequence=3, first_sample_index=1536, discontinuity=True, change_reason="sample_gap")
+    client._accept_udp_block(gap)
+    assert client._spectrum_work(0.3) is None
+    client._apply_spectrum_payload(old_spectrum)
+    assert client.data_storage.y is None
+
+    # A retune cannot complete its window with samples from before the change.
+    new_rf = replace(initial, sequence=4, first_sample_index=2048, rf_revision=11,
+                     center_frequency_hz=1_421_000_000, samples=np.full(512, 0.5, dtype=np.complex64))
+    client._accept_udp_block(new_rf)
+    assert client._spectrum_work(0.4) is None
+    client._accept_udp_block(replace(new_rf, sequence=5, first_sample_index=2560))
+    client._publish_spectrum(timestamp=0.5)
+    assert np.isfinite(client.data_storage.y).all()
+    assert client.data_storage.x[512] == 1_421_000_000
+
+    state = client.snapshot_state()
+    assert state["source_mode"] == "sdrbridge_udp"
+    assert state["rf_control_remote"] is True
+    assert state["precision_scan_available"] is False
+    assert state["udp_metadata"]["first_sample_index"] == 2560
+    with pytest.raises(RuntimeError, match="sample freshness"):
+        client.measure_band_power(0, 100, 0.05)
+
+
+def test_udp_remote_controls_wait_and_preserve_local_frequency(no_soapy_access):
+    client = _udp_client()
+    local_center = client.center_freq
+    client._accept_udp_block(_remote_block(1024))
+    client.set_center_frequency(150_000_000)
+    client.set_frequency(150_000_000)
+    client.set_sample_rate(1_000_000)
+    assert client.center_freq == 1_420_000_000
+    assert client.sample_rate == 96_000
+    client.set_receiver_frequency(1_420_001_000)
+    assert client.receiver_freq_hz == 1_420_001_000
+    client._publish_spectrum(timestamp=0.1)
+
+    client._check_udp_interruption(monotonic() + 1)
+    assert client.snapshot_state()["udp_status"] == "interrupted"
+    assert client.snapshot_state()["udp_connected"] is False
+    assert client.data_storage.y is None
+    assert client._latest_iq_copy() is None
+
+    assert client.set_source_mode("simulation")
+    assert client.center_freq == local_center
+    assert client.snapshot_state()["source_label"] == "Simulation"
+    assert client.snapshot_state()["precision_scan_available"] is True
+
+
+def test_soapy_timeout_does_not_fabricate_iq(monkeypatch):
+    monkeypatch.setattr(sdr_client, "SoapySDR", None)
+    client = sdr_client.SdrClient()
+    client.mode = "hardware"
+    client._stream = object()
+    client._sdr = SimpleNamespace(readStream=lambda *args, **kwargs: SimpleNamespace(ret=client._timeout_code))
+    assert client._read_next_block() is None
+    assert client._latest_iq_copy() is None
+    assert client._perf_timeouts == 1
+
+
+def test_live_loopback_source_produces_fft_and_releases_socket_on_mode_change(no_soapy_access, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reserve:
+        reserve.bind(("127.0.0.1", 0))
+        port = reserve.getsockname()[1]
+
+    client = _udp_client()
+    assert client.configure_udp_source("127.0.0.1", port)
+
+    def wait_for(check):
+        stop = monotonic() + 2
+        while monotonic() < stop:
+            app.processEvents()
+            if check():
+                return True
+            sleep(0.01)
+        return False
+
+    try:
+        client.start()
+        assert wait_for(lambda: client._udp_receiver is not None and client._udp_receiver.address is not None)
+        header = struct.Struct(">4sBBHHBBIQQQQIIQII")
+        samples = np.full(128, 0.25j, dtype="<c8").tobytes()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            for sequence in range(8):
+                packet = header.pack(
+                    b"SDBU", 2, 2, 0, 72, 0, 0, 7, 1, sequence, sequence * 128, 0,
+                    10, 96_000, 1_420_000_000, 128, 0,
+                ) + samples
+                sender.sendto(packet, ("127.0.0.1", port))
+        assert wait_for(lambda: client.data_storage.y is not None)
+        assert client.snapshot_state()["udp_stats"]["delivered_packets"] == 8
+        assert client.snapshot_state()["udp_metadata"]["sample_format"] == "CF32"
+
+        assert client.set_source_mode("simulation")
+        assert not client.running
+        assert client.data_storage.y is None
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as bound_again:
+            bound_again.bind(("127.0.0.1", port))
+    finally:
+        client.close()

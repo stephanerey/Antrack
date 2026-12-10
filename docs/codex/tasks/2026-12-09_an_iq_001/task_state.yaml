@@ -1,0 +1,41 @@
+schema_version: 1
+task_id: 2026-12-09_an_iq_001
+status: user_testing
+objective: Fournir une réception IQ commune pour Soapy direct, SDRBridge UDP et Simulation.
+scope:
+  allowed:
+  - Lecture des flux SDBU v2 et affichage local du spectre, du waterfall et du Noise Monitor
+  - Configuration de la source SDR et tests de rejeu sur boucle locale
+  excluded:
+  - Modification des paramètres RF dans SDRBridge
+  - Mesure de scan de précision sur le flux UDP sans temps d’acquisition qualifié
+requirements:
+- AN-IQ
+decisions:
+- Un changement de source arrête le lecteur actif. Le démarrage suivant appartient à l’utilisateur.
+- Les entrées via SDRBridge et Simulation sont normalisées et affichées en dBFS. L’interface signale les flux de rejeu.
+- Les échantillons FFT appartiennent à un segment IQ contigu. Les ruptures et changements RF réinitialisent le calcul et les affichages de la source.
+- L’heure de réception UDP ne permet pas de prouver que les échantillons ont été acquis après la stabilisation de l’antenne.
+evidence:
+- 556 tests passent sous Python 3.12.10.
+- Les tests confrontent le décodeur aux datagrammes CF32 et CS16 de l’encodeur SDRBridge, puis vérifient les pertes, le réordonnancement, les limites de paquets et les changements RF.
+- Recette Windows sur le flux SDRBridge de l’utilisateur. Entrée 127.0.0.1:7355 en CS16, 2 Méch/s et 1296,3 MHz. Le rejeu est identifié et le spectre, le waterfall et le Noise Monitor utilisent les échantillons reçus.
+- Le passage en Simulation arrête l’acquisition UDP, libère le port et permet un redémarrage explicite en IQ simulé.
+- Les réglages utilisateur d’Antrack et de SDRBridge n’ont pas été modifiés pendant les essais.
+changed_files:
+- src/antrack/core/instruments/iq_sources.py
+- src/antrack/core/instruments/sdr_client.py
+- src/antrack/core/instruments/sdrbridge_udp.py
+- src/antrack/gui/instruments/sdr_ui.py
+- src/antrack/gui/noise_measurement_ui.py
+- src/antrack/gui/scan_ui.py
+- src/antrack/utils/settings_schema.py
+- README.md
+verification:
+  status: pass
+  checks:
+  - pytest 3.12
+  - Recette Qt Windows avec SDRBridge UDP et simulation
+  - Contrats SR
+next_action: Poursuivre avec AN-SCAN pour la stabilisation et la preuve de fraîcheur IQ. Qualifier Soapy sur le SDR physique quand il sera disponible.
+stop_reason: null

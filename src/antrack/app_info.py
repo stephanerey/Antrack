@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
 
 Version_Major = 2
-Version_Minor = 1
-Version_patch = 1
+Version_Minor = 2
+Version_patch = 0
 
 # Chaîne de version affichable
 version = f"v{Version_Major}.{Version_Minor}.{Version_patch}"
@@ -15,6 +16,8 @@ version = f"v{Version_Major}.{Version_Minor}.{Version_patch}"
 
 def git_commit_short() -> str | None:
     """Return the current short git SHA when available."""
+    if getattr(sys, "frozen", False):
+        return None
     repo_root = Path(__file__).resolve().parents[2]
     commit = _git_commit_from_files(repo_root)
     if commit:

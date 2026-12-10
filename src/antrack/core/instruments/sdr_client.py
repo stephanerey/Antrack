@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import asdict
+import gc
+from ipaddress import ip_address
 import logging
 import math
 import os
@@ -62,14 +66,27 @@ from antrack.core.dsp import (
     select_fft_size,
 )
 from antrack.core.dsp.snr import compute_band_power_metrics
+from antrack.core.instruments.iq_sources import (
+    IQRead,
+    IQSource,
+    LocalIQSource,
+    SDRBridgeIQSource,
+    SIMULATION_CLOCK,
+)
+from antrack.core.instruments.scan_measurement import (
+    MAX_SCAN_FFT_SIZE,
+    MAX_SCAN_INTEGRATION_S,
+    ScanAcquisitionError,
+    ScanIQCollector,
+    ScanIQMeasurement,
+    ScanMeasurementSettings,
+)
 
-try:
-    import SoapySDR  # type: ignore
-    from SoapySDR import SOAPY_SDR_CF32, SOAPY_SDR_RX  # type: ignore
-except Exception:  # pragma: no cover - optional dependency
-    SoapySDR = None
-    SOAPY_SDR_CF32 = None
-    SOAPY_SDR_RX = None
+from antrack.core.instruments.soapy_runtime import load_soapy, runtime_status
+
+SoapySDR = load_soapy()
+SOAPY_SDR_CF32 = getattr(SoapySDR, "SOAPY_SDR_CF32", None)
+SOAPY_SDR_RX = getattr(SoapySDR, "SOAPY_SDR_RX", None)
 
 
 SAMPLE_RATE_PRESETS_HZ = [
@@ -88,9 +105,14 @@ SMOOTHING_PRESETS = {
     "strong": 0.18,
 }
 
+SDR_SOURCE_MODES = ("soapy", "sdrbridge_udp", "simulation")
+DEFAULT_SDRBRIDGE_BIND_HOST = "127.0.0.1"
+DEFAULT_SDRBRIDGE_BIND_PORT = 7355
+_UDP_INTERRUPTION_S = 0.75
+
 
 class SdrClient(QObject):
-    """Single-source SDR client with Soapy enumeration and RSPdx-style control state."""
+    """Process one active IQ source through a shared spectrum and measurement pipeline."""
 
     iq_block = pyqtSignal(object)
     spectrum_updated = pyqtSignal(object)
@@ -102,6 +124,7 @@ class SdrClient(QObject):
     perf_updated = pyqtSignal(dict)
     started = pyqtSignal()
     stopped = pyqtSignal()
+    data_reset = pyqtSignal()
 
     def __init__(
         self,
@@ -126,6 +149,7 @@ class SdrClient(QObject):
         self._next_display_due_t = 0.0
         self._read_timeout_us = 100_000
         self._state_lock = threading.RLock()
+        self._scan_point: ScanIQCollector | None = None
         self._latest_iq: np.ndarray | None = None
         self._iq_history: np.ndarray | None = None
         self._iq_history_capacity = 0
@@ -134,7 +158,12 @@ class SdrClient(QObject):
         self._latest_freqs: np.ndarray | None = None
         self._latest_spectrum_db: np.ndarray | None = None
         self._latest_timestamp = 0.0
+        self._data_generation = 0
+        self._iq_sequence = 0
+        self._display_sequence = 0
+        self._rf_tune_requested = threading.Event()
         self._dummy_phase = 0.0
+        self._dummy_secondary_phase = 0.0
         self._dummy_rng = np.random.default_rng(12345)
         self._read_frame_counter = 0
         self._display_frame_counter = 0
@@ -158,12 +187,25 @@ class SdrClient(QObject):
         self._gain_names: list[str] = []
         self._available_source_records: list[dict[str, Any]] = []
         self.mode = "dummy"
+        self._udp_status = "stopped"
+        self._udp_receiver = None
+        self._udp_stats = {}
+        self._udp_metadata = {}
+        self._local_rf = None
         self.hwinfo: dict[str, Any] = {}
         self._display_timer = QTimer(self)
         self._display_timer.setTimerType(Qt.PreciseTimer)
         self._display_timer.timeout.connect(self._maybe_publish_inline)
+        self.stopped.connect(self._stop_display_timer_if_idle, Qt.QueuedConnection)
 
         cfg = self._sdr_settings()
+        self.source_mode = str(cfg.get("source_mode", "soapy")).strip().lower()
+        if self.source_mode not in SDR_SOURCE_MODES:
+            self.logger.warning("Unknown SDR source mode %s. Using Soapy direct.", self.source_mode)
+            self.source_mode = "soapy"
+        self.udp_bind_host = str(cfg.get("udp_bind_host", DEFAULT_SDRBRIDGE_BIND_HOST)).strip()
+        self.udp_bind_port = cfg.get("udp_bind_port", DEFAULT_SDRBRIDGE_BIND_PORT)
+        self.udp_peer_host = str(cfg.get("udp_peer_host") or "").strip() or None
         perf = self._performance_settings()
         self.cpu_optimized = bool(self._to_bool(perf.get("cpu_optimized", False)))
         self.sample_rate = float(cfg.get("sample_rate_hz", 2_000_000.0))
@@ -197,6 +239,8 @@ class SdrClient(QObject):
         self.source_key = str(cfg.get("source_key", "")).strip()
         self._apply_cpu_optimized_profile()
         self._heal_frequency_state()
+        if self.source_mode == "sdrbridge_udp":
+            self._local_rf = self.center_freq, self.receiver_freq_hz, self.sample_rate
         self._plot_interval_s = 1.0 / max(1.0, self.fft_fps)
         self._fft_ema_alpha = float(SMOOTHING_PRESETS[self.smoothing])
         self._fft_db_ema: np.ndarray | None = None
@@ -532,6 +576,22 @@ class SdrClient(QObject):
             self.antenna = antennas[0]
 
     def refresh_sources(self, *, open_selected: bool = False) -> None:
+        if self.source_mode != "soapy":
+            self.mode = self.source_mode
+            self._available_source_records = []
+            self._setting_keys = []
+            self._gain_names = []
+            label = "SDRBridge UDP" if self.source_mode == "sdrbridge_udp" else "Simulation"
+            self.hwinfo = {
+                "modules": [],
+                "devices": [],
+                "sources": [{"label": label, "key": self.source_mode}],
+                "antennas": [],
+                "sample_rates": [] if self.source_mode == "sdrbridge_udp" else list(SAMPLE_RATE_PRESETS_HZ),
+            }
+            self.mode_changed.emit(self.mode)
+            self._emit_settings_changed()
+            return
         self.hwinfo = {"modules": self._list_modules(), "devices": [], "sources": []}
         self._available_source_records = []
         self._setting_keys = []
@@ -539,12 +599,13 @@ class SdrClient(QObject):
 
         if SoapySDR is None:
             self.mode = "dummy"
-            self.hwinfo["sources"] = [{"label": "Dummy source", "key": "dummy"}]
+            self.hwinfo["sources"] = [{"label": "Simulation (Soapy unavailable)", "key": "dummy"}]
             self.hwinfo["antennas"] = ["Antenna A", "Antenna B", "Antenna C"]
             self.hwinfo["sample_rates"] = list(SAMPLE_RATE_PRESETS_HZ)
             if open_selected:
                 self._sdr = None
-            self._emit_status("SoapySDR not available; SDR client running in dummy mode.")
+            error = runtime_status().get("error") or "SoapySDR is unavailable."
+            self._emit_status(f"{error} Local IQ is simulated.")
             self.mode_changed.emit(self.mode)
             self._emit_settings_changed()
             return
@@ -561,13 +622,13 @@ class SdrClient(QObject):
 
         if not self._available_source_records:
             self.mode = "dummy"
-            self.hwinfo["sources"] = [{"label": "Dummy source", "key": "dummy"}]
+            self.hwinfo["sources"] = [{"label": "Simulation (no Soapy device)", "key": "dummy"}]
             self.hwinfo["antennas"] = ["Antenna A", "Antenna B", "Antenna C"]
             self.hwinfo["sample_rates"] = list(SAMPLE_RATE_PRESETS_HZ)
             if open_selected:
                 self._close_stream()
                 self._sdr = None
-            self._emit_status("No Soapy SDR source detected; SDR client running in dummy mode.")
+            self._emit_status("No Soapy SDR device detected. Local IQ is simulated.")
             self.mode_changed.emit(self.mode)
             self._emit_settings_changed()
             return
@@ -678,7 +739,12 @@ class SdrClient(QObject):
                 pass
         self._thread_stop.clear()
         self._stream_reconfigure_requested.clear()
+        self._rf_tune_requested.clear()
         self._spectrum_wakeup.clear()
+        self._reset_acquisition()
+        self._udp_metadata = {}
+        self._udp_stats = {}
+        self._udp_status = "waiting" if self.source_mode == "sdrbridge_udp" else "stopped"
         self._read_frame_counter = 0
         self._display_frame_counter = 0
         self._perf_timeouts = 0
@@ -701,7 +767,9 @@ class SdrClient(QObject):
     def stop(self) -> None:
         self._display_timer.stop()
         self._thread_stop.set()
+        self._fail_scan_point("stream_stopped", "The SDR stream was stopped during the scan point.")
         self._stream_reconfigure_requested.clear()
+        self._rf_tune_requested.clear()
         self._spectrum_wakeup.set()
         if self.thread_manager is not None:
             try:
@@ -711,9 +779,10 @@ class SdrClient(QObject):
         else:
             if self._thread and self._thread.is_alive():
                 self._thread.join(timeout=1.0)
-        self._wait_for_stream_thread_stopped(timeout_s=1.5)
-        if not self.running:
+        if self._wait_for_stream_thread_stopped(timeout_s=1.5):
             self._close_stream()
+            self._reset_acquisition()
+            self._udp_status = "stopped"
         if getattr(self, "_started_emitted", False):
             self.stopped.emit()
             self._emit_status("SDR stream stopped.")
@@ -725,35 +794,191 @@ class SdrClient(QObject):
             self._close_stream()
             self._sdr = None
 
+    def _stop_display_timer_if_idle(self) -> None:
+        if self._thread_stop.is_set():
+            self._display_timer.stop()
+
+    @staticmethod
+    def _validate_udp_endpoint(host: str, port: int, peer_host: str | None) -> tuple[str, int, str | None]:
+        bind_address = str(ip_address(str(host).strip()))
+        port_number = int(port)
+        if not 1 <= port_number <= 65535 or float(port) != port_number:
+            raise ValueError("The SDRBridge UDP port must be between 1 and 65535.")
+        peer = str(ip_address(str(peer_host).strip())) if peer_host else None
+        return bind_address, port_number, peer
+
+    def set_source_mode(self, mode: str) -> bool:
+        mode = str(mode).strip().lower()
+        if mode not in SDR_SOURCE_MODES:
+            raise ValueError(f"Unknown SDR source mode {mode!r}.")
+        if mode == self.source_mode:
+            return True
+        if not self._stop_before_source_change():
+            return False
+        if mode == "sdrbridge_udp":
+            self._local_rf = self.center_freq, self.receiver_freq_hz, self.sample_rate
+        elif self._local_rf is not None:
+            self.center_freq, self.receiver_freq_hz, self.sample_rate = self._local_rf
+            self._local_rf = None
+            self._update_fft_size_for_rate()
+        self._sdr = None
+        self._udp_metadata = {}
+        self._udp_stats = {}
+        self._udp_status = "stopped"
+        self.source_mode = mode
+        self.refresh_sources(open_selected=True)
+        self._reset_acquisition()
+        return True
+
+    def configure_udp_source(self, bind_host: str, bind_port: int, *, peer_host: str | None = None) -> bool:
+        endpoint = self._validate_udp_endpoint(bind_host, bind_port, peer_host)
+        if endpoint == (self.udp_bind_host, self.udp_bind_port, self.udp_peer_host):
+            return True
+        if self.source_mode == "sdrbridge_udp" and not self._stop_before_source_change():
+            return False
+        self.udp_bind_host, self.udp_bind_port, self.udp_peer_host = endpoint
+        self._udp_metadata = {}
+        self._udp_stats = {}
+        self._emit_settings_changed()
+        return True
+
+    def _stop_before_source_change(self) -> bool:
+        if self.running:
+            self.stop()
+        if not self._wait_for_stream_thread_stopped(timeout_s=0.1):
+            self._emit_error("Unable to change SDR source while the previous reader is still stopping.")
+            return False
+        return True
+
     def _stream_loop(self) -> None:
         worker = self.thread_manager.get_worker(self._thread_name) if self.thread_manager is not None else None
+        source: IQSource | None = None
         try:
-            if self.mode == "hardware":
-                self._open_stream_with_recovery()
+            if self.source_mode == "sdrbridge_udp":
+                host, port, peer = self._validate_udp_endpoint(self.udp_bind_host, self.udp_bind_port, self.udp_peer_host)
+                source = SDRBridgeIQSource(host, port, peer_host=peer)
+                self._udp_receiver = source.receiver
+            elif self.mode == "hardware":
+                source = LocalIQSource(self._read_next_block, open_stream=self._open_stream_with_recovery,
+                                       close_stream=self._close_stream)
+            else:
+                source = LocalIQSource(
+                    self._generate_dummy_iq_block,
+                    generated_locally=self.source_mode == "simulation",
+                )
+            source.open()
+            self._emit_started()
             while not self._thread_stop.is_set():
                 if worker is not None and getattr(worker, "abort", False):
                     break
                 if self._stream_reconfigure_requested.is_set():
                     self._apply_pending_stream_reconfigure()
+                self._apply_pending_rf_tune()
+                with self._state_lock:
+                    generation = self._data_generation
                 try:
-                    iq = self._read_next_block()
+                    block = source.read()
                 except Exception as exc:
+                    self._fail_scan_point("stream_error", f"The SDR reader failed during the scan point: {exc}")
+                    if self.source_mode == "sdrbridge_udp":
+                        raise
                     self._perf_stream_errors += 1
                     self._emit_error(f"SDR read failure: {exc}")
+                    self._reset_if_iq_exists()
                     time.sleep(0.05)
                     continue
-                self._cache_iq_block(iq)
-                self._maybe_publish_inline()
                 now = time.monotonic()
+                if block is None:
+                    self._fail_scan_point("source_timeout", "The SDR reader returned no IQ during the scan point.")
+                    if self.source_mode == "sdrbridge_udp":
+                        self._check_udp_interruption(now)
+                    else:
+                        self._reset_if_iq_exists()
+                elif block.remote is not None:
+                    self._accept_udp_block(block.remote)
+                else:
+                    self._offer_scan_iq(block, generation)
+                    self._cache_iq_block(block.samples, generation=generation)
+                if block is not None:
+                    self._maybe_publish_inline()
                 if now - self._last_perf_emit >= self._perf_emit_interval_s:
                     self._emit_perf_snapshot(now)
         except Exception as exc:
+            if self.source_mode == "sdrbridge_udp":
+                self._udp_status = "error"
             self.logger.exception("SDR runtime error: %s", exc)
             self._emit_error(f"SDR runtime error: {exc}")
         finally:
             self._spectrum_wakeup.set()
-            self._drain_spectrum_future(block=True)
-            self._close_stream()
+            if self._udp_receiver is not None:
+                self._udp_stats = asdict(self._udp_receiver.stats)
+                self._udp_receiver = None
+            if source is not None:
+                source.close()
+            self._reset_acquisition()
+            if not self._thread_stop.is_set():
+                self._thread_stop.set()
+                self.stopped.emit()
+
+    def _emit_started(self) -> None:
+        if not getattr(self, "_started_emitted", False):
+            self._started_emitted = True
+            self.started.emit()
+            self._emit_status(f"SDR stream started in {self.mode} mode.")
+
+    def _accept_udp_block(self, block) -> None:
+        previous = self._udp_metadata
+        new_rf = (
+            block.stream_id, block.epoch, block.rf_revision, block.sample_rate_hz, block.center_frequency_hz,
+        )
+        old_rf = tuple(previous.get(key) for key in (
+            "stream_id", "epoch", "rf_revision", "sample_rate_hz", "center_frequency_hz",
+        ))
+        changed = new_rf != old_rf
+        resumed = self._udp_status != "receiving"
+        if changed or resumed or block.discontinuity:
+            self._reset_acquisition()
+        with self._state_lock:
+            if changed:
+                self.sample_rate = float(block.sample_rate_hz)
+                self.center_freq = float(block.center_frequency_hz)
+                if not previous:
+                    self.receiver_freq_hz = self.center_freq
+                self._update_fft_size_for_rate()
+                self.receiver_freq_hz = self._clamp_remote_receiver_frequency(self.receiver_freq_hz)
+                self._plot_interval_s = 1.0 / self._effective_fft_fps()
+            self._udp_metadata = {
+                "stream_id": block.stream_id,
+                "epoch": block.epoch,
+                "rf_revision": block.rf_revision,
+                "sample_rate_hz": block.sample_rate_hz,
+                "center_frequency_hz": block.center_frequency_hz,
+                "sequence": block.sequence,
+                "first_sample_index": block.first_sample_index,
+                "sample_count": block.samples.size,
+                "sample_format": block.sample_format.name,
+                "timestamp_ns": block.timestamp_ns,
+                "time_domain": block.time_domain.name.lower(),
+                "hardware_timestamp": block.hardware_timestamp,
+                "replay": block.replay,
+                "discontinuity": block.discontinuity,
+                "change_reason": block.change_reason,
+                "received_monotonic": block.received_monotonic,
+            }
+            self._udp_status = "receiving"
+        self._cache_iq_block(block.samples)
+        if changed or resumed:
+            self._emit_settings_changed()
+
+    def _check_udp_interruption(self, now: float) -> None:
+        if self._udp_status != "receiving":
+            return
+        last_received = self._udp_metadata.get("received_monotonic")
+        if last_received is not None and now - last_received >= _UDP_INTERRUPTION_S:
+            self._udp_status = "interrupted"
+            self._reset_acquisition()
+            self._emit_status("SDRBridge UDP interrupted. Waiting for new IQ samples.")
+            self._emit_settings_changed()
 
     def _maybe_publish_inline(self) -> None:
         with self._display_schedule_lock:
@@ -783,8 +1008,18 @@ class SdrClient(QObject):
         if self.mode != "hardware":
             return
         self._close_stream()
+        self._reset_acquisition()
         if not self._thread_stop.is_set():
             self._open_stream_with_recovery()
+
+    def _apply_pending_rf_tune(self) -> None:
+        if not self._rf_tune_requested.is_set():
+            return
+        with self._state_lock:
+            self._rf_tune_requested.clear()
+            if self.mode == "hardware" and self._sdr is not None and self._stream is not None:
+                self._sdr.setFrequency(SOAPY_SDR_RX, 0, self.center_freq)
+        self._reset_acquisition()
 
     def _open_stream_with_recovery(self) -> None:
         try:
@@ -829,10 +1064,7 @@ class SdrClient(QObject):
                 pass
             self._stream = None
             raise RuntimeError(f"activateStream returned {int(activate_result)}")
-        if not getattr(self, "_started_emitted", False):
-            self._started_emitted = True
-            self.started.emit()
-            self._emit_status(f"SDR stream started in {self.mode} mode.")
+        self._emit_started()
 
     def _close_stream(self) -> None:
         if self._sdr is None or self._stream is None:
@@ -913,7 +1145,7 @@ class SdrClient(QObject):
         if self.if_mode != "auto":
             self._write_setting(["if_mode", "ifMode", "if_khz", "ifKhz"], self.if_mode)
 
-    def _read_next_block(self) -> np.ndarray:
+    def _read_next_block(self) -> np.ndarray | None:
         if self.mode != "hardware":
             return self._generate_dummy_iq_block()
         if self._sdr is None:
@@ -932,39 +1164,75 @@ class SdrClient(QObject):
         if stream_result.ret > 0:
             return buffer[: int(stream_result.ret)].copy()
         if stream_result.ret == self._timeout_code:
+            self._fail_scan_point("source_timeout", "The SDR driver timed out during the scan point.")
             self._perf_timeouts += 1
             time.sleep(0.001)
-            return np.zeros(self.buff_size, dtype=np.complex64)
+            return None
         if stream_result.ret == self._overflow_code:
+            self._fail_scan_point("overflow", "The SDR driver reported a sample overflow during the scan point.")
             self._perf_overflows += 1
             now = time.monotonic()
             if now - self._last_overflow_log_t >= 2.0:
                 self.logger.warning("SDR overflow reported by driver (readStream=%s); dropping samples.", stream_result.ret)
                 self._last_overflow_log_t = now
             time.sleep(0.001)
-            return np.zeros(self.buff_size, dtype=np.complex64)
+            return None
         raise RuntimeError(f"readStream returned {stream_result.ret}")
 
     def _generate_dummy_iq_block(self) -> np.ndarray:
         fs = float(max(1.0, self.sample_rate))
         n = np.arange(self.buff_size, dtype=np.float32)
-        phase = float(self._dummy_phase)
-        tone1 = np.exp(1j * (phase + 2.0 * np.pi * 120_000.0 * n / fs))
-        tone2 = np.exp(1j * (0.3 * phase + 2.0 * np.pi * -260_000.0 * n / fs))
+        first_step = 2.0 * np.pi * 120_000.0 / fs
+        second_step = 2.0 * np.pi * -260_000.0 / fs
+        tone1 = np.exp(1j * (self._dummy_phase + first_step * n))
+        tone2 = np.exp(1j * (self._dummy_secondary_phase + second_step * n))
         noise = 0.08 * (
             self._dummy_rng.standard_normal(self.buff_size)
             + 1j * self._dummy_rng.standard_normal(self.buff_size)
         )
         iq = (0.55 * tone1 + 0.30 * tone2 + noise).astype(np.complex64)
-        self._dummy_phase = float((phase + 2.0 * np.pi * self.buff_size / fs) % (2.0 * np.pi))
+        self._dummy_phase = float((self._dummy_phase + first_step * self.buff_size) % (2.0 * np.pi))
+        self._dummy_secondary_phase = float((self._dummy_secondary_phase + second_step * self.buff_size) % (2.0 * np.pi))
         time.sleep(min(0.02, self.buff_size / fs))
         return iq
 
-    def _cache_iq_block(self, iq: np.ndarray) -> None:
+    def _reset_if_iq_exists(self) -> None:
+        with self._state_lock:
+            has_iq = self._latest_iq is not None
+        if has_iq:
+            self._reset_acquisition()
+
+    def _reset_acquisition(self) -> None:
+        with self._state_lock:
+            self._reset_acquisition_locked()
+        self.data_reset.emit()
+
+    def _reset_acquisition_locked(self) -> None:
+        if self._scan_point is not None:
+            self._scan_point.fail("stream_changed", "The SDR stream changed during the scan point.")
+        self._data_generation += 1
+        self._latest_iq = None
+        self._latest_timestamp = 0.0
+        self._iq_history_size = 0
+        self._iq_history_write_pos = 0
+        self._latest_freqs = None
+        self._latest_spectrum_db = None
+        self._fft_db_ema = None
+        self._freq_axis = None
+        self._freq_axis_key = None
+        self.data_storage.reset()
+        self.data_storage.prev_baseline = None
+        self.data_storage.baseline = None
+        self.data_storage.baseline_x = None
+
+    def _cache_iq_block(self, iq: np.ndarray, *, generation: int | None = None) -> None:
         iq_copy = np.asarray(iq, dtype=np.complex64).copy()
         with self._state_lock:
+            if generation is not None and generation != self._data_generation:
+                return
             self._latest_iq = iq_copy
             self._latest_timestamp = time.monotonic()
+            self._iq_sequence += 1
             self._append_iq_history_locked(iq_copy)
         self._read_frame_counter += 1
         self._spectrum_wakeup.set()
@@ -1004,22 +1272,26 @@ class SdrClient(QObject):
         self._fft_db_ema = spectrum_db.astype(np.float32, copy=False)
         return self._fft_db_ema
 
-    def _compute_raw_spectrum_snapshot(self, iq_data: np.ndarray) -> np.ndarray:
-        self._ensure_fft_window()
-        return compute_power_spectrum_db(
-            iq_data,
-            self.fft_size,
-            window=self._fft_win,
-            window_power=self._fft_win_power,
-        )
-
-    def _latest_iq_for_fft(self) -> np.ndarray | None:
-        with self._state_lock:
-            return self._latest_iq_window_copy_locked(self.fft_size)
-
     def compute_spectrum(self, iq_data: np.ndarray) -> np.ndarray:
         """Compute the display spectrum in dB with the selected smoothing preset."""
         return self._compute_spectrum_snapshot(iq_data, smooth_trace=self.smoothing != "off")
+
+    def _spectrum_work(self, timestamp: float) -> tuple | None:
+        with self._state_lock:
+            if self._iq_sequence <= self._display_sequence:
+                return None
+            if self.source_mode == "sdrbridge_udp" and self._iq_history_size < self.fft_size:
+                return None
+            iq = self._latest_iq_window_copy_locked(self.fft_size)
+            if iq is None or iq.size == 0:
+                return None
+            self._ensure_fft_window()
+            win = None if self._fft_win is None else self._fft_win.copy()
+            return (
+                iq, int(self.fft_size), win, float(self._fft_win_power),
+                self._get_freq_axis(int(self.fft_size)).copy(), float(timestamp),
+                self._data_generation, self._iq_sequence, self.fft_window,
+            )
 
     def _schedule_spectrum_publish(self, *, timestamp: float) -> str:
         if self.thread_manager is None or not hasattr(self.thread_manager, "submit_task"):
@@ -1028,21 +1300,10 @@ class SdrClient(QObject):
             future = self._spectrum_future
         if future is not None and not future.done():
             return "pending"
-        fft_iq = self._latest_iq_for_fft()
-        if fft_iq is None or fft_iq.size == 0:
+        work = self._spectrum_work(timestamp)
+        if work is None:
             return "pending"
-        self._ensure_fft_window()
-        win = None if self._fft_win is None else self._fft_win.copy()
-        freqs = self._get_freq_axis(int(self.fft_size)).copy()
-        future = self.thread_manager.submit_task(
-            self._compute_spectrum_payload,
-            fft_iq,
-            int(self.fft_size),
-            win,
-            float(self._fft_win_power),
-            freqs,
-            float(timestamp),
-        )
+        future = self.thread_manager.submit_task(self._compute_spectrum_payload, *work)
         with self._spectrum_future_lock:
             self._spectrum_future = future
         future.add_done_callback(self._on_spectrum_future_done)
@@ -1056,6 +1317,9 @@ class SdrClient(QObject):
         fft_window_power: float,
         freqs: np.ndarray,
         timestamp: float,
+        generation: int,
+        sequence: int,
+        window_name: str,
     ) -> dict[str, Any]:
         start_t = time.perf_counter()
         raw_spectrum_db = compute_power_spectrum_db(
@@ -1070,37 +1334,22 @@ class SdrClient(QObject):
             "raw_spectrum_db": raw_spectrum_db,
             "freqs": freqs,
             "fft_s": max(0.0, after_fft_t - start_t),
+            "data_generation": generation,
+            "iq_sequence": sequence,
+            "fft_window": window_name,
+            "fft_size": fft_size,
         }
 
-    def _drain_spectrum_future(self, *, block: bool = False) -> None:
-        with self._spectrum_future_lock:
-            future = self._spectrum_future
-        if future is None:
-            return
-        if not block and not future.done():
-            return
-        try:
-            payload = future.result()
-        except Exception as exc:
-            self.logger.warning("Asynchronous SDR spectrum computation failed: %s", exc)
-            payload = None
-        should_apply = False
-        with self._spectrum_future_lock:
-            if self._spectrum_future is future:
-                self._spectrum_future = None
-                should_apply = True
-        if payload and should_apply:
-            self._apply_spectrum_payload(payload)
-
     def _on_spectrum_future_done(self, future) -> None:
+        with self._spectrum_future_lock:
+            if self._spectrum_future is not future:
+                return
+            self._spectrum_future = None
         try:
             payload = future.result()
         except Exception as exc:
             self.logger.warning("Asynchronous SDR spectrum computation failed: %s", exc)
             payload = None
-        with self._spectrum_future_lock:
-            if self._spectrum_future is future:
-                self._spectrum_future = None
         if payload and not self._thread_stop.is_set():
             self._apply_spectrum_payload(payload)
 
@@ -1110,23 +1359,25 @@ class SdrClient(QObject):
         if raw_spectrum_db is None or freqs is None:
             return
         start_storage_t = time.perf_counter()
-        if self.smoothing != "off" and self._fft_ema_alpha < 0.9999:
-            self._fft_db_ema = apply_ema(raw_spectrum_db, self._fft_db_ema, alpha=self._fft_ema_alpha)
-            spectrum_db = self._fft_db_ema.astype(np.float32, copy=False)
-        else:
-            self._fft_db_ema = raw_spectrum_db.astype(np.float32, copy=False)
-            spectrum_db = self._fft_db_ema
         with self._state_lock:
+            if (payload["data_generation"] != self._data_generation
+                    or payload["fft_size"] != self.fft_size or payload["fft_window"] != self.fft_window
+                    or payload["iq_sequence"] <= self._display_sequence):
+                return
+            self._display_sequence = payload["iq_sequence"]
+            if self.smoothing != "off" and self._fft_ema_alpha < 0.9999:
+                self._fft_db_ema = apply_ema(raw_spectrum_db, self._fft_db_ema, alpha=self._fft_ema_alpha)
+            else:
+                self._fft_db_ema = raw_spectrum_db.astype(np.float32, copy=False)
+            spectrum_db = self._fft_db_ema.astype(np.float32, copy=False)
             self._latest_spectrum_db = spectrum_db.copy()
             self._latest_freqs = freqs.copy()
-        self.data_storage.update(
-            {
-                "timestamp": float(payload.get("timestamp", time.monotonic())),
+            self.data_storage.update({
+                "timestamp": float(payload["timestamp"]),
                 "x": freqs,
                 "y": spectrum_db,
                 "history_y": raw_spectrum_db,
-            }
-        )
+            })
         after_storage_t = time.perf_counter()
         snr_db = compute_snr(spectrum_db, self.snr_mode, self.noise_floor_ref_db)
         try:
@@ -1141,26 +1392,16 @@ class SdrClient(QObject):
         self._perf_emit_s += max(0.0, after_emit_t - after_storage_t)
 
     def _publish_spectrum(self, *, timestamp: float) -> None:
-        fft_iq = self._latest_iq_for_fft()
-        if fft_iq is None or fft_iq.size == 0:
-            return
-        start_t = time.perf_counter()
-        raw_spectrum_db = self._compute_raw_spectrum_snapshot(fft_iq)
-        after_fft_t = time.perf_counter()
-        freqs = self._get_freq_axis(len(raw_spectrum_db))
-        payload = {
-            "timestamp": float(timestamp),
-            "raw_spectrum_db": raw_spectrum_db,
-            "freqs": freqs,
-            "fft_s": max(0.0, after_fft_t - start_t),
-        }
-        self._apply_spectrum_payload(payload)
+        work = self._spectrum_work(timestamp)
+        if work is not None:
+            self._apply_spectrum_payload(self._compute_spectrum_payload(*work))
 
     def _emit_perf_snapshot(self, now: float) -> None:
         elapsed = max(1e-6, now - self._last_perf_emit)
         display_count = int(self._display_frame_counter)
         perf_snapshot = {
             "mode": self.mode,
+            "source_mode": self.source_mode,
             "read_frames": int(self._read_frame_counter),
             "display_frames": display_count,
             "sample_rate_hz": float(self.sample_rate),
@@ -1176,6 +1417,7 @@ class SdrClient(QObject):
             "fft_ms_avg": float((self._perf_fft_s / max(1, display_count)) * 1000.0),
             "storage_ms_avg": float((self._perf_storage_s / max(1, display_count)) * 1000.0),
             "emit_ms_avg": float((self._perf_emit_s / max(1, display_count)) * 1000.0),
+            **self._udp_snapshot(),
         }
         self._last_perf_emit = now
         self._read_frame_counter = 0
@@ -1225,8 +1467,8 @@ class SdrClient(QObject):
         if source_index == self.source_index and self.mode == "hardware":
             return
         was_running = self.running
-        if was_running:
-            self.stop()
+        if not self._stop_before_source_change():
+            return
         self.source_index = source_index
         self._open_selected_source()
         if was_running:
@@ -1234,47 +1476,68 @@ class SdrClient(QObject):
         self._emit_settings_changed()
 
     def set_frequency(self, frequency_hz: float) -> None:
-        self.center_freq = float(frequency_hz)
-        self.receiver_freq_hz = float(frequency_hz)
-        self._freq_axis = None
-        self._freq_axis_key = None
-        if self.mode == "hardware" and self._sdr is not None and self._stream is not None:
-            self._sdr.setFrequency(SOAPY_SDR_RX, 0, self.center_freq)
-        self._emit_settings_changed()
+        self._set_local_center_frequency(float(frequency_hz), follow_receiver=True)
 
     def set_receiver_frequency(self, frequency_hz: float) -> None:
-        self.receiver_freq_hz = float(frequency_hz)
+        with self._state_lock:
+            frequency = float(frequency_hz)
+            self.receiver_freq_hz = (
+                self._clamp_remote_receiver_frequency(frequency)
+                if self.source_mode == "sdrbridge_udp" else frequency
+            )
         self._emit_settings_changed()
 
     def set_center_frequency(self, frequency_hz: float) -> None:
-        self.center_freq = float(frequency_hz)
-        self._freq_axis = None
-        self._freq_axis_key = None
-        if self.mode == "hardware" and self._sdr is not None and self._stream is not None:
-            self._sdr.setFrequency(SOAPY_SDR_RX, 0, self.center_freq)
+        self._set_local_center_frequency(float(frequency_hz), follow_receiver=False)
+
+    def _clamp_remote_receiver_frequency(self, frequency_hz: float) -> float:
+        half_band = float(max(0.0, self.sample_rate - self.bandwidth_hz)) * 0.5
+        return max(self.center_freq - half_band, min(self.center_freq + half_band, frequency_hz))
+
+    def _set_local_center_frequency(self, frequency_hz: float, *, follow_receiver: bool) -> None:
+        if self.source_mode == "sdrbridge_udp":
+            return
+        with self._state_lock:
+            changed = self.center_freq != frequency_hz
+            self.center_freq = frequency_hz
+            if follow_receiver:
+                self.receiver_freq_hz = frequency_hz
+            if changed:
+                if self.mode == "hardware" and self.running:
+                    self._rf_tune_requested.set()
+                self._reset_acquisition_locked()
+        if changed:
+            self.data_reset.emit()
         self._emit_settings_changed()
 
+    def _update_fft_size_for_rate(self) -> None:
+        self.bandwidth_hz = float(min(self._max_bandwidth_hz(), max(100.0, float(self.bandwidth_hz))))
+        requested = select_fft_size(self.sample_rate, self.buff_size) if self.fft_size_mode == "auto" else self.fft_size
+        self.fft_size = self._clamp_fft_size(requested)
+        self._fft_win = None
+        self._fft_win_size = 0
+
     def set_sample_rate(self, sample_rate_hz: float) -> None:
+        if self.source_mode == "sdrbridge_udp":
+            return
         requested_rate = float(sample_rate_hz)
         supported_rates = self._supported_sample_rates()
         reconfigure_stream = bool(self.mode == "hardware" and self.running)
-        self.sample_rate = self._coerce_sample_rate(requested_rate, supported_rates)
-        self.bandwidth_hz = float(min(self._max_bandwidth_hz(), max(100.0, float(self.bandwidth_hz))))
-        if self.fft_size_mode == "auto":
-            self.fft_size = self._clamp_fft_size(select_fft_size(self.sample_rate, self.buff_size))
-        else:
-            self.fft_size = self._clamp_fft_size(self.fft_size)
-        self._refresh_plot_interval()
-        self._fft_win = None
-        self._fft_win_size = 0
-        self._fft_db_ema = None
-        self._freq_axis = None
-        self._freq_axis_key = None
         with self._state_lock:
-            self._ensure_iq_history_capacity_locked()
-        if reconfigure_stream:
-            self._stream_reconfigure_requested.set()
-        elif self.mode == "hardware" and self._sdr is not None:
+            rate = self._coerce_sample_rate(requested_rate, supported_rates)
+            changed = rate != self.sample_rate
+            if changed:
+                self.sample_rate = rate
+                self._update_fft_size_for_rate()
+                if reconfigure_stream:
+                    self._stream_reconfigure_requested.set()
+                self._reset_acquisition_locked()
+            elif reconfigure_stream:
+                self._stream_reconfigure_requested.set()
+        if changed:
+            self.data_reset.emit()
+        self._refresh_plot_interval()
+        if not reconfigure_stream and self.mode == "hardware" and self._sdr is not None:
             try:
                 self._sdr.setSampleRate(SOAPY_SDR_RX, 0, self.sample_rate)
             except Exception:
@@ -1443,7 +1706,10 @@ class SdrClient(QObject):
         self._emit_settings_changed()
 
     def set_bandwidth(self, bandwidth_hz: float) -> None:
-        self.bandwidth_hz = float(min(self._max_bandwidth_hz(), max(100.0, abs(float(bandwidth_hz)))))
+        with self._state_lock:
+            self.bandwidth_hz = float(min(self._max_bandwidth_hz(), max(100.0, abs(float(bandwidth_hz)))))
+            if self.source_mode == "sdrbridge_udp":
+                self.receiver_freq_hz = self._clamp_remote_receiver_frequency(self.receiver_freq_hz)
         self._emit_settings_changed()
 
     def _max_bandwidth_hz(self) -> float:
@@ -1457,13 +1723,44 @@ class SdrClient(QObject):
         except Exception:
             pass
 
+    def _udp_snapshot(self) -> dict[str, Any]:
+        receiver = self._udp_receiver
+        metadata = dict(self._udp_metadata)
+        last_received = metadata.get("received_monotonic")
+        connected = (
+            self._udp_status == "receiving" and last_received is not None
+            and time.monotonic() - last_received < _UDP_INTERRUPTION_S
+        )
+        return {
+            "udp_bind_host": self.udp_bind_host,
+            "udp_bind_port": self.udp_bind_port,
+            "udp_peer_host": self.udp_peer_host,
+            "udp_connected": connected,
+            "udp_status": self._udp_status,
+            "udp_stats": asdict(receiver.stats) if receiver is not None else dict(self._udp_stats),
+            "udp_metadata": metadata,
+        }
+
+    def _precision_scan_timing(self) -> tuple[str | None, str]:
+        if self.source_mode == "simulation":
+            return SIMULATION_CLOCK, ""
+        if self.source_mode == "sdrbridge_udp":
+            return None, "SDRBridge UDP does not provide a verified acquisition clock for precision scans."
+        return None, "SoapySDR does not provide a verified acquisition clock for precision scans."
+
     def snapshot_state(self) -> dict[str, Any]:
         sources = list(self.hwinfo.get("sources", []))
         source_label = ""
-        if sources and 0 <= int(self.source_index) < len(sources):
-            source_label = str(sources[int(self.source_index)].get("label", ""))
+        label_index = self.source_index if self.source_mode == "soapy" else 0
+        if sources and 0 <= int(label_index) < len(sources):
+            source_label = str(sources[int(label_index)].get("label", ""))
+        scan_clock, scan_unavailable_reason = self._precision_scan_timing()
         return {
             "mode": self.mode,
+            "source_mode": self.source_mode,
+            "rf_control_remote": self.source_mode == "sdrbridge_udp",
+            "precision_scan_available": scan_clock is not None,
+            "precision_scan_unavailable_reason": scan_unavailable_reason,
             "sample_rate_hz": float(self.sample_rate),
             "center_freq_hz": float(self.center_freq),
             "receiver_freq_hz": float(self.receiver_freq_hz),
@@ -1502,7 +1799,106 @@ class SdrClient(QObject):
             "source_index": int(self.source_index),
             "source_key": str(self.source_key),
             "source_label": source_label,
+            **self._udp_snapshot(),
         }
+
+    def freeze_scan_measurement(
+        self,
+        *,
+        bandwidth_hz: float,
+        band_offset_hz: float,
+        integration_s: float,
+        metric: str,
+    ) -> ScanMeasurementSettings:
+        """Use one RF generation and analysis configuration for the entire scan."""
+        metric = str(metric).strip().lower()
+        metric = {"power": "band_power", "snr": "snr_relative"}.get(metric, metric)
+        if metric not in {"band_power", "snr_relative", "snr_absolute"}:
+            raise ScanAcquisitionError("invalid_settings", "Select a supported scan metric.")
+        if not math.isfinite(integration_s) or not 0.0 <= integration_s <= MAX_SCAN_INTEGRATION_S:
+            raise ScanAcquisitionError(
+                "invalid_settings", f"Scan integration must be between 0 and {MAX_SCAN_INTEGRATION_S:g} seconds.",
+            )
+        with self._state_lock:
+            time_source, reason = self._precision_scan_timing()
+            if time_source is None:
+                raise ScanAcquisitionError("unverified_source", reason)
+            if not (math.isfinite(self.sample_rate) and self.sample_rate > 0
+                    and math.isfinite(bandwidth_hz) and bandwidth_hz > 0
+                    and math.isfinite(band_offset_hz)
+                    and abs(band_offset_hz) + bandwidth_hz / 2 <= self.sample_rate / 2):
+                raise ScanAcquisitionError("invalid_settings", "The selected scan band must fit within the SDR sample rate.")
+            if metric == "snr_absolute" and not math.isfinite(self.noise_floor_ref_db):
+                raise ScanAcquisitionError("invalid_settings", "Absolute SNR requires a finite reference noise level.")
+            return ScanMeasurementSettings(
+                generation=self._data_generation,
+                time_source=time_source,
+                metric=metric,
+                bandwidth_hz=bandwidth_hz,
+                band_offset_hz=band_offset_hz,
+                integration_s=integration_s,
+                sample_rate_hz=float(self.sample_rate),
+                center_frequency_hz=float(self.center_freq),
+                fft_size=min(int(self.fft_size), MAX_SCAN_FFT_SIZE),
+                fft_window=str(self.fft_window),
+                noise_floor_ref_db=float(self.noise_floor_ref_db),
+            )
+
+    def _check_scan_generation(self, settings: ScanMeasurementSettings) -> None:
+        if not self.running:
+            raise ScanAcquisitionError("stream_stopped", "Start the SDR before taking a scan measurement.")
+        if settings.generation != self._data_generation or self._precision_scan_timing()[0] != settings.time_source:
+            raise ScanAcquisitionError("stream_changed", "The SDR source or RF setup changed during the scan.")
+
+    def validate_scan_measurement(self, settings: ScanMeasurementSettings) -> None:
+        """Check that a scan's frozen capture stream is still running and unchanged."""
+        with self._state_lock:
+            self._check_scan_generation(settings)
+
+    def _fail_scan_point(self, code: str, message: str) -> None:
+        with self._state_lock:
+            if self._scan_point is not None:
+                self._scan_point.fail(code, message)
+
+    def _offer_scan_iq(self, block: IQRead, generation: int) -> None:
+        with self._state_lock:
+            point = self._scan_point
+            if point is not None and point.settings.generation == generation == self._data_generation:
+                point.offer(block)
+
+    def measure_scan_point(
+        self,
+        settings: ScanMeasurementSettings,
+        *,
+        not_before_monotonic: float,
+        cancel_requested: Callable[[], bool],
+        validate_pose: Callable[[], None] | None = None,
+    ) -> ScanIQMeasurement:
+        """Measure fresh IQ after settle and the opening of this scan point."""
+        if not math.isfinite(not_before_monotonic) or not_before_monotonic > time.monotonic():
+            raise ScanAcquisitionError("invalid_gate", "A completed settle timestamp is required before measuring.")
+
+        def check_point() -> None:
+            if cancel_requested():
+                raise ScanAcquisitionError("cancelled", "The scan point was cancelled.")
+            if validate_pose is not None:
+                validate_pose()
+
+        check_point()
+        with self._state_lock:
+            self._check_scan_generation(settings)
+            if self._scan_point is not None:
+                raise ScanAcquisitionError("busy", "Another scan point already owns the SDR measurement window.")
+            point = ScanIQCollector(settings, time.monotonic())
+            self._scan_point = point
+        try:
+            measurement = point.integrate(check_point)
+            self.validate_scan_measurement(settings)
+            check_point()
+            return measurement
+        finally:
+            with self._state_lock:
+                self._scan_point = None
 
     def _latest_iq_copy(self) -> np.ndarray | None:
         with self._state_lock:
@@ -1519,20 +1915,35 @@ class SdrClient(QObject):
         bandwidth_hz: float,
         integration_s: float,
     ) -> float:
-        """Measure integrated in-band power in dBm over the requested integration duration."""
+        """Estimate in-band power from the local IQ history without capture-time certification."""
+        if self.source_mode == "sdrbridge_udp":
+            raise RuntimeError("Precision measurement is unavailable for SDRBridge UDP without verified sample freshness.")
         integration_s = float(max(0.01, integration_s))
         bandwidth_hz = float(max(1.0, abs(bandwidth_hz)))
         deadline = time.monotonic() + integration_s
         accum_linear = 0.0
         frames = 0
-        while time.monotonic() < deadline or frames == 0:
-            iq = self._latest_iq_copy()
+        with self._state_lock:
+            generation = self._data_generation
+            center_freq = float(self.center_freq)
+            sample_rate = float(self.sample_rate)
+        if not self.running and self.mode == "hardware":
+            raise RuntimeError("Start the SDR before measuring band power.")
+        while time.monotonic() < deadline:
+            with self._state_lock:
+                if generation != self._data_generation:
+                    raise RuntimeError("The SDR stream changed during band-power measurement.")
+                iq = self._latest_iq_copy()
             if iq is None or iq.size == 0:
-                iq = self._read_next_block()
+                if not self.running and self.mode in {"dummy", "simulation"}:
+                    iq = self._generate_dummy_iq_block()
+                else:
+                    time.sleep(0.002)
+                    continue
             analysis_fft_size = int(max(1024, min(int(np.asarray(iq).size), int(self.buff_size))))
             spectrum_db = compute_power_spectrum_db(iq, analysis_fft_size)
-            freqs = self._get_freq_axis(len(spectrum_db))
-            band_center = float(self.center_freq + center_offset_hz)
+            freqs = frequency_axis(len(spectrum_db), sample_rate, center_freq)
+            band_center = center_freq + center_offset_hz
             half_bw = bandwidth_hz / 2.0
             mask = (freqs >= band_center - half_bw) & (freqs <= band_center + half_bw)
             if not np.any(mask):
@@ -1540,7 +1951,7 @@ class SdrClient(QObject):
                 mask = np.zeros_like(freqs, dtype=bool)
                 mask[nearest] = True
             band_db = spectrum_db[mask]
-            bin_width_hz = float(max(1.0, abs(float(self.sample_rate)) / max(1, len(spectrum_db))))
+            bin_width_hz = float(max(1.0, abs(sample_rate) / max(1, len(spectrum_db))))
             effective_bandwidth_hz = float(max(bin_width_hz, int(np.count_nonzero(mask)) * bin_width_hz))
             metrics = compute_band_power_metrics(
                 band_db,

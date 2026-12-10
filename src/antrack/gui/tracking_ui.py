@@ -3,17 +3,15 @@
 from __future__ import annotations
 
 import time
-from datetime import datetime
+from datetime import UTC, datetime
+from math import isfinite
 
 from PyQt5.QtGui import QFont
 from PyQt5.QtCore import QTimer, Qt
 from PyQt5.QtWidgets import (
-    QComboBox,
     QGridLayout,
     QLabel,
-    QLineEdit,
     QMessageBox,
-    QPushButton,
     QVBoxLayout,
     QWidget,
 )
@@ -26,10 +24,33 @@ from antrack.gui.ui_styles import (
     standard_label_color,
 )
 from antrack.gui.event_countdown import format_next_event_countdown, next_event_tooltip
+from antrack.gui.replay_ui import block_live_command_during_replay
+from antrack.gui.selected_target_ui import install_selected_target_layout, set_tracking_button_state
+from antrack.gui.spacecraft_visibility import occultation_label, occultation_tooltip
+from antrack.gui.target_table import TargetEntry, TargetTable
+from antrack.gui.widgets.angle_gauge_widget import ScanAxisReadout
 from antrack.gui.widgets.multi_track_card import MultiTrackStrip
 from antrack.tracking.positioning import PositioningController
 from antrack.tracking.tracking import Tracker, automatic_tracking_elevation_allowed
 from antrack.tracking.tracking_diagnostics import load_tracking_diagnostics_config
+
+
+def _distance_or_none(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value) and value > 0:
+        return float(value)
+    return None
+
+
+def _short_azimuth_delta(az_deg: float, reference_deg: float) -> float:
+    return (az_deg - reference_deg + 180.0) % 360.0 - 180.0
+
+
+_DOPPLER_DETAILS = {
+    "station_range_rate_unavailable": "The station range rate is unavailable for this epoch.",
+    "catalog_has_no_velocity": "The target catalog has no range rate.",
+    "common_sightline_unavailable": "The two velocity terms are unavailable on a common line of sight and epoch.",
+    "not_applicable": "This target has no planet or probe term.",
+}
 
 
 class TrackingUiMixin:
@@ -60,8 +81,7 @@ class TrackingUiMixin:
             except Exception:
                 pass
             manual_btn.setText("Emergency Stop")
-            manual_btn.setStyleSheet(red_label_color)
-            manual_btn.setToolTip("Arret immediat des deux axes de l'antenne.")
+            manual_btn.setToolTip("Stop both antenna axes immediately.")
             manual_btn.clicked.connect(self.on_emergency_stop_clicked)
 
         goto_btn = getattr(self, "pushButton_antenna_manual_goto", None)
@@ -139,34 +159,55 @@ class TrackingUiMixin:
     def clear_scan_probe_offset(self) -> None:
         self.set_scan_probe_offset(0.0, 0.0)
 
-    def _stop_tracking_loop_from_ui(self):
-        """Stop the motor tracking loop and restore the idle UI state."""
+    def _cancel_tracking_start(self) -> None:
         self._auto_restart_tracking = False
+        if getattr(self, "_tracking_start_request", None) is not None:
+            self._tracking_start_request = None
+            set_tracking_button_state(getattr(self, "pushButton_antenna_track", None))
+
+    def _cancel_scan_for_motion_stop(self, *, tracking_only: bool = False) -> None:
+        scan = getattr(self, "scan_session", None)
+        if scan is None or (tracking_only and getattr(self, "_scan_active_center_mode", "") != "tracking_relative"):
+            return
+        if scan.is_running() or getattr(self, "_scan_repeat_pending", False):
+            try:
+                self._stop_scan_session()
+            except Exception as exc:
+                self.logger.error("Scan cancellation during motion stop: %s", exc)
+
+    def _stop_tracking_loop_from_ui(self, *, preserve_axes=()):
+        """Stop motor tracking while keeping the selected ephemeris active."""
+        self._cancel_tracking_start()
+        self._cancel_scan_for_motion_stop(tracking_only=True)
         try:
             self.logger.info("[UI] STOP tracking")
         except Exception:
             pass
         try:
             if getattr(self, "tracker", None) is not None:
-                self.tracker.stop()
+                if preserve_axes:
+                    self.tracker.stop(preserve_axes=preserve_axes)
+                else:
+                    self.tracker.stop()
         except Exception:
             pass
         self.stop_tracking_ui_timer()
         self._ui_show_tracking_stopped()
-        try:
-            self.pushButton_antenna_track.setText("Track")
-        except Exception:
-            pass
+        set_tracking_button_state(getattr(self, "pushButton_antenna_track", None))
 
-    def _stop_positioning_loop_from_ui(self):
+    def _stop_positioning_loop_from_ui(self, *, preserve_axes=()):
         """Stop the fixed-position controller and restore the idle UI state."""
         try:
             if getattr(self, "positioner", None) is not None:
-                self.positioner.stop()
+                if preserve_axes:
+                    self.positioner.stop(preserve_axes=preserve_axes)
+                else:
+                    self.positioner.stop()
         except Exception:
             pass
         self.stop_tracking_ui_timer()
         self._ui_show_tracking_stopped()
+        set_tracking_button_state(getattr(self, "pushButton_antenna_track", None))
 
     def _motion_controller_running(self) -> bool:
         tracker_running = bool(getattr(self, "tracker", None) and self.tracker.is_running())
@@ -222,7 +263,6 @@ class TrackingUiMixin:
         """Reflect the automatic Manual/Auto state without controlling motion."""
         enabled = bool(enabled)
         self._manual_control_mode = enabled
-        self._manual_setpoint_mode = enabled
         if enabled:
             self._set_default_manual_rates()
         else:
@@ -244,7 +284,9 @@ class TrackingUiMixin:
 
     def on_emergency_stop_clicked(self):
         """Stop motion controllers and unconditionally request both axes to stop."""
-        self._auto_restart_tracking = False
+        self._cancel_tracking_start()
+        self._positioning_start_generation = getattr(self, "_positioning_start_generation", 0) + 1
+        self._cancel_scan_for_motion_stop()
         try:
             if getattr(self, "tracker", None) is not None:
                 self.tracker.stop()
@@ -272,8 +314,8 @@ class TrackingUiMixin:
             self.logger.error(f"Emergency stop antenna command error: {exc}")
 
         self._ui_show_tracking_stopped()
+        set_tracking_button_state(getattr(self, "pushButton_antenna_track", None))
         try:
-            self.pushButton_antenna_track.setText("Track")
             self.status_bar.showMessage("EMERGENCY STOP: antenna motion stopped", 5000)
         except Exception:
             pass
@@ -289,9 +331,11 @@ class TrackingUiMixin:
             rate = float(raw)
         except Exception:
             return None
-        return rate if rate > 0 else None
+        return rate if isfinite(rate) and rate > 0 else None
 
     def _start_manual_jog(self, axis: str, direction: str):
+        if block_live_command_during_replay(self):
+            return
         if not getattr(self, "_manual_control_mode", False):
             return
         if not self.has_connection():
@@ -309,10 +353,11 @@ class TrackingUiMixin:
             QMessageBox.information(
                 self,
                 "Manual",
-                "Renseignez une vitesse positive pour l'axe manuel utilise.",
+                "Enter a positive speed for the selected axis.",
             )
             return
 
+        self._cancel_scan_for_motion_stop()
         try:
             if getattr(self, "positioner", None) and self.positioner.is_running():
                 self._stop_positioning_loop_from_ui()
@@ -362,10 +407,12 @@ class TrackingUiMixin:
             self.label_antenna_status.setStyleSheet(red_label_color)
 
     def on_manual_goto_clicked(self):
+        if block_live_command_during_replay(self):
+            return
         if not getattr(self, "_manual_control_mode", False):
             return
         if not self.has_connection():
-            QMessageBox.warning(self, "Manual", "Veuillez d'abord vous connecter au serveur Axis.")
+            QMessageBox.warning(self, "Manual", "Connect to Axis first.")
             return
 
         az_widget = getattr(self, "lineEdit_azimuth_goto_pos", None)
@@ -375,11 +422,13 @@ class TrackingUiMixin:
         try:
             az_set = float(az_raw.strip())
             el_set = float(el_raw.strip())
+            if not isfinite(az_set) or not isfinite(el_set):
+                raise ValueError("Pointing angles must be finite")
         except Exception:
             QMessageBox.information(
                 self,
                 "Manual Goto",
-                "Renseignez un azimuth et une elevation valides.",
+                "Enter a valid azimuth and elevation.",
             )
             return
 
@@ -417,18 +466,25 @@ class TrackingUiMixin:
                     self.settings,
                     self.thread_manager,
                     self.tracked_object,
+                    telemetry=getattr(self, "telemetry", None),
                 )
             except Exception as exc:
                 self.logger.error(f"Impossible d'initialiser le positioner: {exc}")
-                QMessageBox.warning(self, "Positioning", "Initialisation du positionnement impossible.")
+                QMessageBox.warning(self, "Positioning", "Unable to initialize positioning.")
                 return False
         return True
 
     def _clear_selected_target_details(self):
         """Clear non-pointing fields when the target context is no longer an ephemeris object."""
         try:
+            tracked_object = getattr(self, "tracked_object", None)
+            if tracked_object is not None:
+                tracked_object.distance_km = None
+                tracked_object.distance_au = None
             text_fields = (
                 "label_object_distance_km",
+                "label_object_distance_au",
+                "distance_label",
                 "target_ra_label",
                 "target_dec_label",
                 "target_dist_au_label",
@@ -456,6 +512,8 @@ class TrackingUiMixin:
                     self.target_visible_now_label.setToolTip("-")
                 except Exception:
                     pass
+            self._update_spacecraft_details({})
+            self._update_doppler_details({})
         except Exception as exc:
             self.logger.error(f"_clear_selected_target_details error: {exc}")
 
@@ -467,7 +525,7 @@ class TrackingUiMixin:
             if not self.has_connection():
                 self._positioning_motion_expected = False
                 self.logger.warning("[Positioning] Start abandoned: antenna disconnected")
-                self.status_bar.showMessage("Positioning non demarre: antenne deconnectee", 5000)
+                self.status_bar.showMessage("Positioning unavailable: antenna disconnected", 5000)
                 return
             if getattr(self, "tracker", None) and self.tracker.is_running():
                 if attempts_left > 0:
@@ -478,7 +536,7 @@ class TrackingUiMixin:
                 else:
                     self.logger.warning("[Positioning] Tracker still running; fixed-position restart abandoned")
                     self._positioning_motion_expected = False
-                    self.status_bar.showMessage("Positioning non demarre: tracker toujours actif", 5000)
+                    self.status_bar.showMessage("Stop tracking before starting positioning.", 5000)
                 return
             if getattr(self, "positioner", None) and self.positioner.is_running():
                 if attempts_left > 0:
@@ -489,23 +547,23 @@ class TrackingUiMixin:
                 else:
                     self._positioning_motion_expected = False
                     self.logger.warning("[Positioning] Previous positioner still running; restart abandoned")
-                    self.status_bar.showMessage("Positioning non demarre: ancien mouvement toujours actif", 5000)
+                    self.status_bar.showMessage("Wait for the previous movement to stop.", 5000)
                 return
             if not self._ensure_positioner():
                 return
             if hasattr(self, "pushButton_antenna_track"):
                 self.pushButton_antenna_track.setEnabled(True)
-                self.pushButton_antenna_track.setText("Stop")
             self.positioner.start()
             if not self.positioner.is_running():
                 self._positioning_motion_expected = False
                 self.logger.error("[Positioning] Worker failed to start")
-                self.status_bar.showMessage("Positioning non demarre: worker indisponible", 5000)
+                self.status_bar.showMessage("Positioning is unavailable.", 5000)
                 return
+            set_tracking_button_state(getattr(self, "pushButton_antenna_track", None), positioning=True)
             self._positioning_motion_expected = True
             self.start_tracking_ui_timer()
             label = getattr(self, "_pending_positioning_label", "Positioning")
-            self.status_bar.showMessage(f"{label} en cours", 3000)
+            self.status_bar.showMessage(f"{label} in progress", 3000)
         except Exception as exc:
             self.logger.error(f"_start_fixed_positioning_motion error: {exc}")
 
@@ -516,6 +574,8 @@ class TrackingUiMixin:
 
     def start_fixed_positioning(self, az_set: float, el_set: float, label: str = "Goto"):
         """Drive the antenna to a fixed AZ/EL target and stop on arrival."""
+        self._cancel_scan_for_motion_stop()
+        self._cancel_tracking_start()
         self._manual_setpoint_mode = True
         self._positioning_start_generation = getattr(self, "_positioning_start_generation", 0) + 1
         generation = self._positioning_start_generation
@@ -532,10 +592,16 @@ class TrackingUiMixin:
         except Exception:
             pass
 
+        self._mark_fixed_target(str(label), "Fixed")
         self._apply_manual_setpoints(az_set, el_set)
+        telemetry = getattr(self, "telemetry", None)
+        if telemetry is not None:
+            telemetry.publish(
+                "target", "fixed_position", {"name": label, "object_type": "Fixed", "az": az_set, "el": el_set}
+            )
         if hasattr(self, "pushButton_antenna_track"):
             self.pushButton_antenna_track.setEnabled(True)
-            self.pushButton_antenna_track.setText("Track")
+            set_tracking_button_state(self.pushButton_antenna_track)
 
         try:
             if hasattr(self, "label_tracked_object"):
@@ -545,7 +611,7 @@ class TrackingUiMixin:
             pass
 
         self._clear_selected_target_details()
-        self.status_bar.showMessage(f"Demarrage {label}...", 3000)
+        self.status_bar.showMessage(f"Starting {label}…", 3000)
         QTimer.singleShot(
             100,
             lambda: self._start_fixed_positioning_motion(attempts_left=20, generation=generation),
@@ -564,47 +630,81 @@ class TrackingUiMixin:
                 base_size = 9
             self._selected_target_header_base_point_size = base_size
         font.setBold(True)
-        font.setPointSize(base_size + 2)
+        font.setPointSize(max(14, base_size + 2))
         self.label_tracked_object.setFont(font)
         self.label_tracked_object.setStyleSheet(orange_label_color)
 
     def _select_target_from_card(self, obj_type: str, name: str):
-        """Map a quick-pick card click back to the target-selection UI."""
-        if not hasattr(self, "object_dropdown"):
-            return
+        table = getattr(self, "target_table", None)
+        entry = table.entry_for(obj_type, name) if table is not None else TargetEntry(obj_type, name, name)
+        return self._activate_target(entry)
 
-        if (self.object_dropdown.currentText() or "") != obj_type:
-            self.object_dropdown.setCurrentText(obj_type)
+    def _target_selection_blocked(self) -> bool:
+        if block_live_command_during_replay(self):
+            return True
+        active_scan = getattr(self, "_scan_current_stage", None) in {
+            "queued", "running", "paused", "move", "settle", "measure",
+        } or getattr(self, "_scan_repeat_pending", False)
+        if (
+            self._motion_controller_running()
+            or getattr(self, "_tracking_start_request", None) is not None
+            or any(getattr(self, "_manual_jog_state", {}).values())
+            or active_scan
+        ):
+            self.status_bar.showMessage("Stop movement or scanning before changing the target.", 4000)
+            return True
+        return False
 
-        if obj_type == "Artificial Satellite":
-            if hasattr(self, "tle_query_edit"):
-                self.tle_query_edit.setText(name)
-            if hasattr(self, "apply_target_btn"):
-                self.apply_target_btn.setEnabled(bool(name))
-            return
+    def _clear_spacecraft_target_pose(self) -> None:
+        clear_pose = getattr(getattr(self, "multi_cards", None), "clear_spacecraft_pose", None)
+        if callable(clear_pose):
+            clear_pose()
 
-        if obj_type == "Radio Source":
-            if hasattr(self, "rs_query_edit"):
-                self.rs_query_edit.setText(name)
-            if hasattr(self, "apply_target_btn"):
-                self.apply_target_btn.setEnabled(bool(name))
-            return
+    def _mark_fixed_target(self, name: str, object_type: str) -> None:
+        self._active_catalog_target = None
+        table = getattr(self, "target_table", None)
+        if table is not None:
+            table.set_active(TargetEntry(object_type, name, name))
+        self._selected_target_name = name
+        clear_preview = getattr(self, "clear_calibration_preview", None)
+        if callable(clear_preview):
+            clear_preview()
+        self._clear_spacecraft_target_pose()
 
-        if hasattr(self, "specific_object_dropdown"):
-            index = -1
-            for current in range(self.specific_object_dropdown.count()):
-                if self.specific_object_dropdown.itemText(current).lower() == name.lower():
-                    index = current
-                    break
-            if index >= 0:
-                self.specific_object_dropdown.setCurrentIndex(index)
-            else:
-                self.specific_object_dropdown.addItem(name)
-                self.specific_object_dropdown.setCurrentText(name)
+    def _activate_target(self, entry: TargetEntry) -> bool:
+        if not entry.query or self._target_selection_blocked():
+            return False
+        self._manual_setpoint_mode = False
+        self._auto_restart_tracking = False
+        self._active_catalog_target = entry
+        table = getattr(self, "target_table", None)
+        if table is not None:
+            table.set_active(entry)
+        self._clear_spacecraft_target_pose()
+        self._selected_target_name = entry.name
+        self._prime_selected_target_display(entry.name, entry.object_type)
+        self.ephem.start_object("primary", entry.object_type, entry.query, interval=0.1)
+        request_preview = getattr(self, "request_calibration_plot_refresh", None)
+        if callable(request_preview):
+            request_preview(step_s=2.0, target=(entry.object_type, entry.query))
+        self.status_bar.showMessage(f"Target selected: {entry.name}", 3000)
+        return True
 
-    def _prime_selected_target_display(self, name: str):
+    def _on_target_row_requested(self, entry: TargetEntry) -> None:
+        try:
+            self._activate_target(entry)
+        except Exception as exc:
+            self.logger.error("Sélection de cible impossible : %s", exc)
+            self.status_bar.showMessage("Unable to select the target.", 4000)
+
+    def _prime_selected_target_display(self, name: str, obj_type: str):
         """Show the newly selected target immediately while fresh ephemeris is loading."""
         try:
+            if getattr(self, "_tracking_start_request", None) is not None:
+                self._cancel_tracking_start()
+            telemetry = getattr(self, "telemetry", None)
+            if telemetry is not None:
+                telemetry.publish("target", "ephemeris", {"name": name, "object_type": obj_type}, valid=False)
             if hasattr(self, "label_tracked_object"):
                 self.label_tracked_object.setText(str(name or "-"))
                 self._apply_selected_target_header_style()
@@ -613,11 +713,16 @@ class TrackingUiMixin:
 
             running = self._motion_controller_running()
             if not running:
+                self.tracked_object.az_set = None
+                self.tracked_object.el_set = None
+                self.tracked_object.az_theoretical_deg = None
+                self.tracked_object.el_theoretical_deg = None
                 for attr in ("label_antenna_az_set_deg", "label_antenna_el_set_deg"):
                     if hasattr(self, attr):
                         widget = getattr(self, attr)
                         widget.setText("-")
                         widget.setStyleSheet("")
+                self._update_tracking_ui()
         except Exception as exc:
             self.logger.error(f"_prime_selected_target_display error: {exc}")
 
@@ -633,7 +738,6 @@ class TrackingUiMixin:
 
         if not hasattr(self, "label_tracked_object"):
             self.label_tracked_object = QLabel("-", group)
-            self.label_tracked_object.setGeometry(10, 30, 121, 21)
         self._apply_selected_target_header_style()
 
         for attr in (
@@ -652,7 +756,6 @@ class TrackingUiMixin:
 
         panel = QWidget(group)
         panel.setObjectName("selected_target_info_panel")
-        panel.setGeometry(10, 60, 231, 275)
 
         layout = QGridLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -670,6 +773,7 @@ class TrackingUiMixin:
             setattr(self, attr_name, value_label)
             layout.addWidget(title_label, row, 0)
             layout.addWidget(value_label, row, 1)
+            return title_label, value_label
 
         add_row(0, "Azimuth", "label_antenna_az_set_deg")
         add_row(1, "Elevation", "label_antenna_el_set_deg")
@@ -677,7 +781,7 @@ class TrackingUiMixin:
         add_row(3, "RA", "target_ra_label")
         add_row(4, "DEC", "target_dec_label")
         add_row(5, "Distance (AU)", "target_dist_au_label")
-        add_row(6, "Visible", "target_visible_now_label")
+        self.target_visibility_title, _ = add_row(6, "Visible", "target_visible_now_label")
         add_row(7, "EL Now", "target_el_now_label")
         add_row(8, "Next Event", "target_next_event_label")
         add_row(9, "Duration", "target_dur_label")
@@ -685,9 +789,23 @@ class TrackingUiMixin:
         add_row(11, "LOS", "target_los_label")
         add_row(12, "Max EL", "target_max_el_label")
         add_row(13, "Max EL @", "target_max_el_time_label")
+        add_row(14, "Doppler factor", "target_doppler_label")
+        self._spacecraft_detail_rows = (
+            add_row(15, "Planet term", "target_doppler_planet_label"),
+            add_row(16, "Probe term", "target_doppler_probe_label"),
+            add_row(17, "Occultation", "target_occultation_label"),
+            add_row(18, "Next transition", "target_occultation_event_label"),
+            add_row(19, "Trajectory", "target_trajectory_label"),
+        )
+        for name, value in self._spacecraft_detail_rows:
+            name.hide()
+            value.hide()
+            value.setWordWrap(True)
 
         self.target_max_el_time_label.setWordWrap(True)
+        layout.setRowStretch(20, 1)
         self._selected_target_info_panel = panel
+        install_selected_target_layout(group, self.label_tracked_object, self.pushButton_antenna_track, panel)
         return True
 
     def has_setpoints(self) -> bool:
@@ -709,474 +827,69 @@ class TrackingUiMixin:
             QMessageBox.information(self, "Tracking", message)
 
     def setup_tracker_tab(self):
-        """
-        Create the controls used to select a target object and display its payload.
-        """
-        try:
-            container = getattr(self, "tab_TargetObject", None)
-            if container is None:
-                self.logger.warning("tab_TargetObject introuvable dans l'UI")
-                return
+        container = getattr(self, "tab_TargetObject", None)
+        if container is None:
+            self.logger.warning("tab_TargetObject introuvable dans l’interface")
+            return
 
-            layout = QVBoxLayout()
+        layout = QVBoxLayout(container)
+        self.target_table = TargetTable(
+            submit_task=self.thread_manager.submit_task,
+            format_time=lambda utc: self.format_event_time_for_ui(utc, compact=True),
+            parent=container,
+        )
+        self.target_table.target_requested.connect(self._on_target_row_requested)
+        layout.addWidget(self.target_table, 1)
+        self.ephemeris_data_info = self.target_table.catalog_label
+        self.ephemeris_data_info_timer = QTimer(container)
+        self.ephemeris_data_info_timer.setInterval(60_000)
+        self.ephemeris_data_info_timer.timeout.connect(self._refresh_ephemeris_data_info)
+        self.ephemeris_data_info_timer.start()
 
-            self.object_dropdown = QComboBox()
-            self.object_dropdown.addItems(
-                ["Select Type", "Solar System", "Star", "Artificial Satellite", "Radio Source", "Spacecraft"]
-            )
-            self.object_dropdown.currentIndexChanged.connect(self.update_secondary_dropdown)
-            layout.addWidget(self.object_dropdown)
+        if not self._setup_selected_target_groupbox():
+            grid = QGridLayout()
+            row = 0
 
-            self.tle_group_dropdown = QComboBox()
-            self.tle_group_dropdown.setToolTip("TLE group (stations, active, amateur, weather, ...)")
-            self.tle_group_dropdown.currentIndexChanged.connect(self._on_tle_group_changed)
-            self.tle_group_dropdown.setVisible(False)
-            layout.addWidget(self.tle_group_dropdown)
+            def add_row(title: str, attr_name: str):
+                nonlocal row
+                grid.addWidget(QLabel(title), row, 0)
+                value = QLabel("-")
+                setattr(self, attr_name, value)
+                grid.addWidget(value, row, 1)
+                row += 1
 
-            self.tle_sat_dropdown = QComboBox()
-            self.tle_sat_dropdown.currentIndexChanged.connect(
-                lambda _index: self.apply_target_btn.setEnabled(bool(self._current_sat_query()))
-            )
-            self.tle_sat_dropdown.setToolTip("Satellite (depuis le groupe selectionne)")
-            self.tle_sat_dropdown.setVisible(False)
-            layout.addWidget(self.tle_sat_dropdown)
+            add_row("Azimuth:", "azimuth_label")
+            add_row("Elevation:", "elevation_label")
+            add_row("Distance (km):", "distance_label")
+            add_row("RA (hms):", "target_ra_label")
+            add_row("DEC (dms):", "target_dec_label")
+            add_row("Distance (AU):", "target_dist_au_label")
+            add_row("Visible now:", "target_visible_now_label")
+            add_row("Next event:", "target_next_event_label")
+            add_row("AOS (UTC):", "target_aos_label")
+            add_row("LOS (UTC):", "target_los_label")
+            add_row("Duration:", "target_dur_label")
+            add_row("Max EL:", "target_max_el_label")
+            add_row("Max EL @ (UTC):", "target_max_el_time_label")
+            add_row("EL NOW:", "target_el_now_label")
+            add_row("Doppler factor:", "target_doppler_label")
 
-            self.tle_query_edit = QLineEdit()
-            self.tle_query_edit.textChanged.connect(
-                lambda _text: self.apply_target_btn.setEnabled(bool(self._current_sat_query()))
-            )
-            self.tle_query_edit.setPlaceholderText("Nom/NORAD (optionnel, ex: 25544 ou 'NOAA 19')")
-            self.tle_query_edit.setVisible(False)
-            layout.addWidget(self.tle_query_edit)
-
-            self.rs_group_dropdown = QComboBox()
-            self.rs_group_dropdown.setToolTip("Catalogue (fichier CSV)")
-            self.rs_group_dropdown.currentIndexChanged.connect(self._on_rs_group_changed)
-            self.rs_group_dropdown.setVisible(False)
-            layout.addWidget(self.rs_group_dropdown)
-
-            self.rs_source_dropdown = QComboBox()
-            self.rs_source_dropdown.setToolTip("Source radio (depuis le catalogue)")
-            self.rs_source_dropdown.setVisible(False)
-            layout.addWidget(self.rs_source_dropdown)
-
-            self.rs_query_edit = QLineEdit()
-            self.rs_query_edit.setPlaceholderText("Nom (optionnel, ex: 3C 273)")
-            self.rs_query_edit.setVisible(False)
-            layout.addWidget(self.rs_query_edit)
-
-            self.rs_query_edit.textChanged.connect(
-                lambda _text: self.apply_target_btn.setEnabled(bool(self._current_rs_query()))
-            )
-            self.rs_source_dropdown.currentIndexChanged.connect(
-                lambda _index: self.apply_target_btn.setEnabled(bool(self._current_rs_query()))
-            )
-
-            self.spacecraft_group_dropdown = QComboBox()
-            self.spacecraft_group_dropdown.setToolTip(
-                "Active: trajectoire courante validee; Archived: catalogue Horizons historique ou non valide"
-            )
-            self.spacecraft_group_dropdown.currentIndexChanged.connect(self._on_spacecraft_group_changed)
-            self.spacecraft_group_dropdown.setVisible(False)
-            layout.addWidget(self.spacecraft_group_dropdown)
-
-            self.specific_object_dropdown = QComboBox()
-            self.specific_object_dropdown.setInsertPolicy(QComboBox.NoInsert)
-            self.specific_object_dropdown.currentIndexChanged.connect(self.on_target_selection_changed)
-            self.specific_object_dropdown.currentIndexChanged.connect(self._refresh_ephemeris_data_info)
-            self.specific_object_dropdown.currentTextChanged.connect(
-                lambda text: self.apply_target_btn.setEnabled(bool((text or "").strip()))
-            )
-            layout.addWidget(self.specific_object_dropdown)
-
-            self.ephemeris_data_info = QLabel("Source des donnees : initialisation...")
-            self.ephemeris_data_info.setWordWrap(True)
-            self.ephemeris_data_info.setTextInteractionFlags(Qt.TextSelectableByMouse)
-            layout.addWidget(self.ephemeris_data_info)
-            self._ephemeris_list_versions = {}
-
-            self.ephemeris_data_info_timer = QTimer(container)
-            self.ephemeris_data_info_timer.setInterval(60_000)
-            self.ephemeris_data_info_timer.timeout.connect(self._refresh_ephemeris_data_info)
-            self.ephemeris_data_info_timer.start()
-
-            self.apply_target_btn = QPushButton("Appliquer la selection")
-            self.apply_target_btn.setEnabled(False)
-            self.apply_target_btn.setToolTip(
-                "Demarre le calcul periodique des consignes (Set) pour l'objet selectionne. "
-                "N'actionne pas les moteurs. Utilisez 'Track' pour demarrer/arreter le suivi."
-            )
-            self.apply_target_btn.clicked.connect(self.on_apply_target_clicked)
-            layout.addWidget(self.apply_target_btn)
-
-            if not self._setup_selected_target_groupbox():
-                grid = QGridLayout()
-                row = 0
-
-                def add_row(title: str, attr_name: str):
-                    nonlocal row
-                    grid.addWidget(QLabel(title), row, 0)
-                    value = QLabel("-")
-                    setattr(self, attr_name, value)
-                    grid.addWidget(value, row, 1)
-                    row += 1
-
-                add_row("Azimuth:", "azimuth_label")
-                add_row("Elevation:", "elevation_label")
-                add_row("Distance (km):", "distance_label")
-                add_row("RA (hms):", "target_ra_label")
-                add_row("DEC (dms):", "target_dec_label")
-                add_row("Distance (AU):", "target_dist_au_label")
-                add_row("Visible now:", "target_visible_now_label")
-                add_row("Next event:", "target_next_event_label")
-                add_row("AOS (UTC):", "target_aos_label")
-                add_row("LOS (UTC):", "target_los_label")
-                add_row("Duration:", "target_dur_label")
-                add_row("Max EL:", "target_max_el_label")
-                add_row("Max EL @ (UTC):", "target_max_el_time_label")
-                add_row("EL NOW:", "target_el_now_label")
-
-                layout.addLayout(grid)
-
-            try:
-                self.object_dropdown.setCurrentText("Solar System")
-                self.update_secondary_dropdown()
-                for index in range(self.specific_object_dropdown.count()):
-                    if self.specific_object_dropdown.itemText(index).lower() == "sun":
-                        self.specific_object_dropdown.setCurrentIndex(index)
-                        break
-            except Exception:
-                pass
-
-            container.setLayout(layout)
-        except Exception as exc:
-            self.logger.error(f"Erreur setup_tracker_tab: {exc}")
+            layout.addLayout(grid)
 
     def update_secondary_dropdown(self):
-        """
-        Update the secondary selection area based on the chosen target type.
-        """
-        try:
-            selection = (self.object_dropdown.currentText() or "").strip()
-
-            is_sat = selection == "Artificial Satellite"
-            is_rs = selection == "Radio Source"
-            is_spacecraft = selection == "Spacecraft"
-
-            if hasattr(self, "tle_group_dropdown"):
-                self.tle_group_dropdown.setVisible(is_sat)
-            if hasattr(self, "tle_sat_dropdown"):
-                self.tle_sat_dropdown.setVisible(is_sat)
-            if hasattr(self, "tle_query_edit"):
-                self.tle_query_edit.setVisible(is_sat)
-
-            if hasattr(self, "rs_group_dropdown"):
-                self.rs_group_dropdown.setVisible(is_rs)
-            if hasattr(self, "rs_source_dropdown"):
-                self.rs_source_dropdown.setVisible(is_rs)
-            if hasattr(self, "rs_query_edit"):
-                self.rs_query_edit.setVisible(is_rs)
-            if hasattr(self, "spacecraft_group_dropdown"):
-                self.spacecraft_group_dropdown.setVisible(is_spacecraft)
-
-            self.specific_object_dropdown.setVisible(not (is_sat or is_rs))
-            self.specific_object_dropdown.setEditable(selection == "Star")
-            self.specific_object_dropdown.setToolTip("")
-            if self.specific_object_dropdown.lineEdit() is not None:
-                self.specific_object_dropdown.lineEdit().setPlaceholderText(
-                    "Nom courant ou identifiant, ex: HIP 11767" if selection == "Star" else ""
-                )
-            self.specific_object_dropdown.clear()
-
-            if selection == "Solar System":
-                self.specific_object_dropdown.addItems(
-                    [
-                        "Mercury", "Venus", "Earth", "Mars", "Jupiter", "Saturn",
-                        "Uranus", "Neptune", "Pluto", "Moon", "Sun",
-                    ]
-                )
-            elif selection == "Star":
-                self.specific_object_dropdown.addItems(["Polaris", "Sirius", "Betelgeuse"])
-                self.specific_object_dropdown.setToolTip(
-                    "Saisissez un identifiant Hipparcos, par exemple HIP 11767."
-                )
-            elif selection == "Spacecraft":
-                groups = self.ephem.sc_groups() or ["Active", "Archived"]
-                self.spacecraft_group_dropdown.blockSignals(True)
-                self.spacecraft_group_dropdown.clear()
-                self.spacecraft_group_dropdown.addItems(groups)
-                self.spacecraft_group_dropdown.setCurrentText("Active")
-                self.spacecraft_group_dropdown.blockSignals(False)
-                self._populate_spacecraft_for_current_group()
-            elif is_sat:
-                try:
-                    self.ephem.tle_refresh(force=False)
-                    groups = self.ephem.tle_groups() or []
-                    if not groups and isinstance(self.settings, dict):
-                        groups = self.settings.get("TLE_GROUPS", []) or []
-                    if not groups:
-                        groups = ["stations", "active", "amateur", "weather"]
-
-                    self.tle_group_dropdown.blockSignals(True)
-                    self.tle_group_dropdown.clear()
-                    self.tle_group_dropdown.addItems(groups)
-                    self.tle_group_dropdown.blockSignals(False)
-
-                    self._populate_tle_satellites_for_current_group()
-                except Exception as exc:
-                    self.logger.error(f"update_secondary_dropdown TLE init error: {exc}")
-            elif is_rs:
-                try:
-                    self.ephem.rs_refresh(force=False)
-                    groups = self.ephem.rs_groups() or []
-
-                    self.rs_group_dropdown.blockSignals(True)
-                    self.rs_group_dropdown.clear()
-                    self.rs_group_dropdown.addItems(groups)
-                    self.rs_group_dropdown.blockSignals(False)
-
-                    self._populate_rs_sources_for_current_group()
-                except Exception as exc:
-                    self.logger.error(f"update_secondary_dropdown RS init error: {exc}")
-
-            try:
-                if is_sat:
-                    selected_object = "(selectionnez un satellite)"
-                elif is_rs:
-                    selected_object = "(selectionnez une source radio)"
-                else:
-                    selected_object = self.specific_object_dropdown.currentText()
-                self.status_bar.showMessage(
-                    f"Selection: {selection} / {selected_object} - cliquez 'Appliquer la selection' pour demarrer.",
-                    3000,
-                )
-            except Exception:
-                pass
-
-            try:
-                if is_sat:
-                    enabled = bool(self._current_sat_query())
-                elif is_rs:
-                    enabled = bool(self._current_rs_query())
-                else:
-                    enabled = self.specific_object_dropdown.count() > 0
-                self.apply_target_btn.setEnabled(enabled)
-            except Exception:
-                pass
-
-            self._refresh_ephemeris_data_info()
-
-        except Exception as exc:
-            self.logger.error(f"Erreur update_secondary_dropdown: {exc}")
+        """Refresh the target category controls for existing callers."""
+        self._refresh_ephemeris_data_info()
 
     def _refresh_ephemeris_data_info(self):
-        label = getattr(self, "ephemeris_data_info", None)
+        table = getattr(self, "target_table", None)
         ephem = getattr(self, "ephem", None)
-        if label is None or ephem is None:
+        if table is None or ephem is None:
             return
-        try:
-            schedule_refresh = getattr(ephem, "schedule_data_refresh", None)
-            if callable(schedule_refresh):
-                schedule_refresh()
-            obj_type = (self.object_dropdown.currentText() or "").strip()
-            group = None
-            if obj_type == "Artificial Satellite" and hasattr(self, "tle_group_dropdown"):
-                group = (self.tle_group_dropdown.currentText() or "").strip()
-            elif obj_type == "Radio Source" and hasattr(self, "rs_group_dropdown"):
-                group = (self.rs_group_dropdown.currentText() or "").strip()
-            elif obj_type == "Spacecraft" and hasattr(self, "specific_object_dropdown"):
-                group = (self.specific_object_dropdown.currentText() or "").strip()
-
-            spacecraft_group_count = None
-            if obj_type == "Spacecraft" and hasattr(self, "specific_object_dropdown"):
-                spacecraft_group = (
-                    (self.spacecraft_group_dropdown.currentText() or "").strip()
-                    if hasattr(self, "spacecraft_group_dropdown")
-                    else "Active"
-                )
-                names = ephem.sc_list_spacecrafts(spacecraft_group) or []
-                current = (self.specific_object_dropdown.currentText() or "").strip()
-                if current and current not in names:
-                    alternate_group = "Archived" if spacecraft_group == "Active" else "Active"
-                    alternate_names = ephem.sc_list_spacecrafts(alternate_group) or []
-                    if current in alternate_names:
-                        self.spacecraft_group_dropdown.blockSignals(True)
-                        self.spacecraft_group_dropdown.setCurrentText(alternate_group)
-                        self.spacecraft_group_dropdown.blockSignals(False)
-                        spacecraft_group = alternate_group
-                        names = alternate_names
-                spacecraft_group_count = len(names)
-                displayed_names = [
-                    self.specific_object_dropdown.itemText(index)
-                    for index in range(self.specific_object_dropdown.count())
-                ]
-                if names and displayed_names != names:
-                    self.specific_object_dropdown.blockSignals(True)
-                    self.specific_object_dropdown.clear()
-                    self.specific_object_dropdown.addItems(names)
-                    if current in names:
-                        self.specific_object_dropdown.setCurrentText(current)
-                    self.specific_object_dropdown.blockSignals(False)
-
-            status = ephem.data_status(obj_type, group)
-            if spacecraft_group_count is not None:
-                status = dict(status)
-                status["count"] = spacecraft_group_count
-            updated_at = status.get("updated_at")
-            version_key = (obj_type, group or "")
-            previous_version = self._ephemeris_list_versions.get(version_key)
-            if version_key in self._ephemeris_list_versions and updated_at != previous_version:
-                if obj_type == "Artificial Satellite":
-                    self._populate_tle_satellites_for_current_group()
-                elif obj_type == "Radio Source":
-                    self._populate_rs_sources_for_current_group()
-            self._ephemeris_list_versions[version_key] = updated_at
-            if isinstance(updated_at, (int, float)):
-                updated_text = datetime.fromtimestamp(float(updated_at)).strftime("%d/%m/%Y %H:%M")
-                age_days = max(0.0, (time.time() - float(updated_at)) / 86400.0)
-                age_text = f"{age_days:.1f} jour" + ("s" if abs(age_days - 1.0) > 0.05 else "")
-            else:
-                updated_text = "inconnue"
-                age_text = "inconnu"
-            auto_text = "automatique" if status.get("auto_update") else "statique"
-            count = status.get("count")
-            count_text = f" · {int(count)} objets" if isinstance(count, int) else ""
-            label.setText(
-                f"Donnees : {status.get('source', 'inconnue')}{count_text}\n"
-                f"Mise a jour locale : {updated_text} · Age : {age_text} · "
-                f"Mode : {auto_text} ({status.get('refresh_label', '-')})"
-            )
-            source_url = str(status.get("source_url") or "")
-            label.setToolTip(source_url)
-        except Exception as exc:
-            label.setText(f"Source des donnees indisponible : {exc}")
-
-    def _on_spacecraft_group_changed(self):
-        try:
-            self._populate_spacecraft_for_current_group()
-            self._refresh_ephemeris_data_info()
-        except Exception as exc:
-            self.logger.error(f"_on_spacecraft_group_changed error: {exc}")
-
-    def _populate_spacecraft_for_current_group(self):
-        if not hasattr(self, "spacecraft_group_dropdown"):
-            return
-        group = (self.spacecraft_group_dropdown.currentText() or "Active").strip()
-        names = self.ephem.sc_list_spacecrafts(group) or []
-        previous_name = (self.specific_object_dropdown.currentText() or "").strip()
-        self.specific_object_dropdown.blockSignals(True)
-        self.specific_object_dropdown.clear()
-        self.specific_object_dropdown.addItems(names)
-        previous_index = self.specific_object_dropdown.findText(previous_name)
-        if previous_index >= 0:
-            self.specific_object_dropdown.setCurrentIndex(previous_index)
-        self.specific_object_dropdown.blockSignals(False)
-        self.apply_target_btn.setEnabled(bool(names))
-
-    def _on_tle_group_changed(self):
-        try:
-            self._populate_tle_satellites_for_current_group()
-            self._refresh_ephemeris_data_info()
-        except Exception as exc:
-            self.logger.error(f"_on_tle_group_changed error: {exc}")
-
-    def _populate_tle_satellites_for_current_group(self):
-        try:
-            if not hasattr(self, "tle_group_dropdown") or not hasattr(self, "tle_sat_dropdown"):
-                return
-
-            group = (self.tle_group_dropdown.currentText() or "").strip()
-            if not group:
-                self.tle_sat_dropdown.clear()
-                self.tle_sat_dropdown.addItem("(aucun groupe)")
-                return
-
-            try:
-                self.ephem.tle_refresh(force=False)
-            except Exception:
-                pass
-
-            rows = []
-            try:
-                rows = self.ephem.tle_list_satellites(group=group) or []
-            except Exception as exc:
-                self.logger.error(f"tle_list_satellites error: {exc}")
-
-            previous_label = (self.tle_sat_dropdown.currentText() or "").strip()
-            self.tle_sat_dropdown.blockSignals(True)
-            self.tle_sat_dropdown.clear()
-            if not rows:
-                self.tle_sat_dropdown.addItem("(vide)")
-            else:
-                for name, norad in rows:
-                    label = f"{name} [{norad}]" if isinstance(norad, int) and norad >= 0 else name
-                    self.tle_sat_dropdown.addItem(label)
-                previous_index = self.tle_sat_dropdown.findText(previous_label)
-                if previous_index >= 0:
-                    self.tle_sat_dropdown.setCurrentIndex(previous_index)
-            self.tle_sat_dropdown.blockSignals(False)
-
-            try:
-                name = self._parse_sat_label(self.tle_sat_dropdown.currentText() or "")
-                enabled = bool(name) or bool((self.tle_query_edit.text() or "").strip())
-                self.apply_target_btn.setEnabled(enabled)
-            except Exception:
-                pass
-
-        except Exception as exc:
-            self.logger.error(f"_populate_tle_satellites_for_current_group error: {exc}")
-            try:
-                self.tle_sat_dropdown.blockSignals(True)
-                self.tle_sat_dropdown.clear()
-                self.tle_sat_dropdown.addItem("(erreur)")
-                self.tle_sat_dropdown.blockSignals(False)
-            except Exception:
-                pass
-
-    def _parse_rs_label(self, label: str) -> str:
-        normalized = (label or "").strip()
-        if normalized in ("(vide)", "(erreur)", "(aucun groupe)"):
-            return ""
-        return normalized
-
-    def _current_rs_query(self) -> str:
-        query = (self.rs_query_edit.text() if hasattr(self, "rs_query_edit") else "") or ""
-        query = query.strip()
-        if query:
-            return query
-        label = (self.rs_source_dropdown.currentText() if hasattr(self, "rs_source_dropdown") else "") or ""
-        return self._parse_rs_label(label)
-
-    def _on_rs_group_changed(self):
-        try:
-            self._populate_rs_sources_for_current_group()
-            self._refresh_ephemeris_data_info()
-        except Exception as exc:
-            self.logger.error(f"_on_rs_group_changed error: {exc}")
-
-    def _populate_rs_sources_for_current_group(self):
-        try:
-            group = (self.rs_group_dropdown.currentText() or "").strip()
-            self.ephem.rs_refresh(force=False)
-            names = self.ephem.rs_list_sources(group=group) or []
-            previous_name = (self.rs_source_dropdown.currentText() or "").strip()
-            self.rs_source_dropdown.blockSignals(True)
-            self.rs_source_dropdown.clear()
-            if not names:
-                self.rs_source_dropdown.addItem("(vide)")
-            else:
-                for name in names:
-                    self.rs_source_dropdown.addItem(name)
-                previous_index = self.rs_source_dropdown.findText(previous_name)
-                if previous_index >= 0:
-                    self.rs_source_dropdown.setCurrentIndex(previous_index)
-            self.rs_source_dropdown.blockSignals(False)
-        except Exception as exc:
-            self.logger.error(f"_populate_rs_sources_for_current_group error: {exc}")
-            self.rs_source_dropdown.blockSignals(True)
-            self.rs_source_dropdown.clear()
-            self.rs_source_dropdown.addItem("(erreur)")
-            self.rs_source_dropdown.blockSignals(False)
+        schedule_refresh = getattr(ephem, "schedule_data_refresh", None)
+        if callable(schedule_refresh):
+            schedule_refresh()
+        table.bind_ephemeris(ephem)
+        table.refresh_catalog()
 
     def _on_pose_updated(self, key: str, payload: dict):
         """
@@ -1188,11 +901,14 @@ class TrackingUiMixin:
                 return
             if getattr(self, "_manual_setpoint_mode", False):
                 return
+            active = getattr(self, "_active_catalog_target", None)
+            if active is not None and payload.get("object_type") == active.object_type and payload.get("name") == active.query:
+                payload = {**payload, "name": active.name}
 
             az = payload.get("az")
             el = payload.get("el")
-            dist_km = payload.get("dist_km")
-            dist_au = payload.get("dist_au")
+            dist_km = _distance_or_none(payload.get("dist_km"))
+            dist_au = _distance_or_none(payload.get("dist_au"))
             ra_hms = payload.get("ra_hms")
             dec_dms = payload.get("dec_dms")
             data_error = payload.get("data_error")
@@ -1200,11 +916,27 @@ class TrackingUiMixin:
             if data_error:
                 if data_error != getattr(self, "_last_target_data_error", None):
                     self._last_target_data_error = data_error
-                    self.status_bar.showMessage(f"Ephemeride indisponible : {data_error}", 15000)
+                    self.status_bar.showMessage(f"Ephemeris unavailable: {data_error}", 15000)
                     self._refresh_ephemeris_data_info()
             else:
+                prior_error = getattr(self, "_last_target_data_error", None)
+                status_bar = getattr(self, "status_bar", None)
+                if prior_error and status_bar is not None:
+                    if status_bar.currentMessage() == f"Ephemeris unavailable: {prior_error}":
+                        status_bar.clearMessage()
                 self._last_target_data_error = None
 
+            telemetry = getattr(self, "telemetry", None)
+            if telemetry is not None:
+                target = dict(payload)
+                telemetry.publish(
+                    "target",
+                    "ephemeris",
+                    target,
+                    measured_at=target.pop("calculated_at", None),
+                    measured_monotonic=target.pop("calculated_monotonic", None),
+                    valid=not data_error and all(isinstance(angle, (int, float)) and isfinite(angle) for angle in (az, el)),
+                )
             if isinstance(az, (int, float)):
                 self.tracked_object.az_theoretical_deg = float(az)
             if isinstance(el, (int, float)):
@@ -1220,10 +952,8 @@ class TrackingUiMixin:
                 self.tracked_object.az_set = corrected_az
             if isinstance(corrected_el, (int, float)):
                 self.tracked_object.el_set = corrected_el
-            if isinstance(dist_km, (int, float)):
-                self.tracked_object.distance_km = dist_km
-            if isinstance(dist_au, (int, float)):
-                self.tracked_object.distance_au = dist_au
+            self.tracked_object.distance_km = dist_km
+            self.tracked_object.distance_au = dist_au
             if isinstance(ra_hms, tuple):
                 hour, minute, second = ra_hms
                 self.tracked_object.ra_set.decimal_hours = hour + minute / 60.0 + second / 3600.0
@@ -1255,41 +985,71 @@ class TrackingUiMixin:
             self.logger.error(f"Erreur _on_pose_updated: {exc}")
 
     def start_object_selection_tracking(self):
-        """Start the periodic position computation for the selected object."""
-        try:
-            self._manual_setpoint_mode = False
-            if getattr(self, "positioner", None) and self.positioner.is_running():
-                self._stop_positioning_loop_from_ui()
-            selected_type = self.object_dropdown.currentText() if hasattr(self, "object_dropdown") else "Select Type"
-            selected_object = (
-                self.specific_object_dropdown.currentText() if hasattr(self, "specific_object_dropdown") else ""
-            )
-            self.ephem.start_object("primary", selected_type, selected_object, interval=0.1)
-        except Exception as exc:
-            self.logger.error(f"Erreur start_object_selection_tracking: {exc}")
-
-    def on_target_selection_changed(self):
-        """
-        Selection changes do not start tracking automatically.
-        """
-        try:
-            selected_type = self.object_dropdown.currentText() if hasattr(self, "object_dropdown") else "?"
-            selected_object = (
-                self.specific_object_dropdown.currentText() if hasattr(self, "specific_object_dropdown") else "?"
-            )
-            self.status_bar.showMessage(
-                f"Selection: {selected_type} / {selected_object} - cliquez 'Appliquer la selection' pour demarrer l'actualisation.",
-                3000,
-            )
-        except Exception as exc:
-            self.logger.error(f"Erreur on_target_selection_changed: {exc}")
+        """Apply the target selected by the table or legacy callers."""
+        self.on_apply_target_clicked()
 
     def track_object(self):
         """Compatibility entry point."""
-        try:
-            self.start_object_selection_tracking()
-        except Exception as exc:
-            self.logger.error(f"Erreur track_object (deprecated): {exc}")
+        self.start_object_selection_tracking()
+
+    def _update_spacecraft_details(self, payload: dict) -> None:
+        rows = getattr(self, "_spacecraft_detail_rows", ())
+        spacecraft = payload.get("object_type") == "Spacecraft"
+        if hasattr(self, "target_visibility_title"):
+            self.target_visibility_title.setText("Above horizon" if spacecraft else "Visible")
+        for title, value in rows:
+            title.setVisible(spacecraft)
+            value.setVisible(spacecraft)
+        if not rows or not spacecraft:
+            return
+
+        text, style = occultation_label(payload, with_body=True)
+        tooltip = occultation_tooltip(payload)
+        self.target_occultation_label.setText(text)
+        self.target_occultation_label.setStyleSheet(style)
+        self.target_occultation_label.setToolTip(tooltip)
+        event_time = payload.get("occultation_next_utc")
+        event_kind = payload.get("occultation_next_kind")
+        event = f"{event_kind.capitalize()} ~{self.format_event_time_for_ui(event_time)}" if event_kind and event_time else "—"
+        self.target_occultation_event_label.setText(event)
+        self.target_occultation_event_label.setToolTip(tooltip)
+
+        trajectory = payload.get("ephemeris_source") or "—"
+        precision_status = {
+            "pending": ("Flyby pending", "Loading the topocentric flyby window."),
+            "unavailable": ("Flyby unavailable", "Topocentric flyby coverage unavailable."),
+            "cooldown": ("Flyby retry", "Waiting to retry flyby ephemerides."),
+        }.get(payload.get("precision_status"))
+        if precision_status:
+            notice, detail = precision_status
+            self.target_trajectory_label.setText(f"{trajectory} · {notice}")
+            self.target_trajectory_label.setToolTip(detail)
+        else:
+            self.target_trajectory_label.setText(trajectory)
+            self.target_trajectory_label.setToolTip("")
+
+    def _update_doppler_details(self, payload: dict) -> None:
+        doppler = payload.get("doppler") or {}
+        rows = (
+            ("target_doppler_label", doppler),
+            ("target_doppler_planet_label", doppler.get("planet") or {}),
+            ("target_doppler_probe_label", doppler.get("spacecraft") or {}),
+        )
+        for attr, term in rows:
+            label = getattr(self, attr, None)
+            if label is None:
+                continue
+            factor = term.get("factor")
+            if not isinstance(factor, (int, float)) or not isfinite(factor):
+                label.setText("—")
+                label.setToolTip(_DOPPLER_DETAILS.get(term.get("reason"), "Doppler unavailable."))
+                continue
+            label.setText(f"{factor:.10f}")
+            detail = [value for value in (term.get("body"), doppler.get("source"), doppler.get("sample_utc")) if value]
+            radial = term.get("radial_velocity_km_s")
+            if isinstance(radial, (int, float)) and isfinite(radial):
+                detail.insert(0, f"{radial:+.6f} km/s (positive away)")
+            label.setToolTip("\n".join(detail))
 
     def ui_update_tracked_display(self, payload: dict):
         """
@@ -1299,10 +1059,18 @@ class TrackingUiMixin:
             name = payload.get("name") or "Unknown"
             az = payload.get("az")
             el = payload.get("el")
-            dist_km = payload.get("dist_km")
+            dist_km = _distance_or_none(payload.get("dist_km"))
             ra_hms = payload.get("ra_hms")
             dec_dms = payload.get("dec_dms")
-            dist_au = payload.get("dist_au")
+            dist_au = _distance_or_none(payload.get("dist_au"))
+            distance_reference = ""
+            if payload.get("object_type") == "Spacecraft":
+                distance_reference = (
+                    "Topocentric distance (observer site)" if payload.get("distance_reference") == "topocentric"
+                    else "Geocentric distance (center of Earth)"
+                )
+            self._update_spacecraft_details(payload)
+            self._update_doppler_details(payload)
 
             if hasattr(self, "label_tracked_object"):
                 self.label_tracked_object.setText(str(name))
@@ -1316,13 +1084,15 @@ class TrackingUiMixin:
                 )
             if hasattr(self, "distance_label"):
                 self.distance_label.setText(
-                    f"Distance: {dist_km:.0f} km" if isinstance(dist_km, (int, float)) else "Distance: N/A"
+                    f"Distance: {dist_km:.0f} km" if dist_km is not None else "Distance: N/A"
                 )
+                self.distance_label.setToolTip(distance_reference if dist_km is not None else "")
             if hasattr(self, "label_object_distance_km"):
                 self.label_object_distance_km.setText(
-                    f"{dist_km:.0f}" if isinstance(dist_km, (int, float)) else "-"
+                    f"{dist_km:.0f}" if dist_km is not None else "-"
                 )
                 self.label_object_distance_km.setStyleSheet("")
+                self.label_object_distance_km.setToolTip(distance_reference if dist_km is not None else "")
 
             running = self._motion_controller_running()
             if not running:
@@ -1341,8 +1111,9 @@ class TrackingUiMixin:
             if isinstance(dec_dms, tuple) and hasattr(self, "target_dec_label"):
                 degree, minute, second = dec_dms
                 self.target_dec_label.setText(f"{int(degree)}° {int(minute)}' {second:04.1f}\"")
-            if isinstance(dist_au, (int, float)) and hasattr(self, "target_dist_au_label"):
-                self.target_dist_au_label.setText(f"{dist_au:.3f}")
+            if hasattr(self, "target_dist_au_label"):
+                self.target_dist_au_label.setText(f"{dist_au:.3f}" if dist_au is not None else "-")
+                self.target_dist_au_label.setToolTip(distance_reference if dist_au is not None else "")
 
             if isinstance(ra_hms, tuple) and hasattr(self, "label_antenna_ra_set"):
                 hour, minute, second = ra_hms
@@ -1352,12 +1123,17 @@ class TrackingUiMixin:
                 degree, minute, second = dec_dms
                 self.label_antenna_dec_set.setText(f"{int(degree)}° {int(minute)}' {second:04.1f}\"")
                 self.label_antenna_dec_set.setStyleSheet("")
-            if isinstance(dist_au, (int, float)) and hasattr(self, "label_object_distance_au"):
-                self.label_object_distance_au.setText(f"{dist_au:.3f}")
+            if hasattr(self, "label_object_distance_au"):
+                self.label_object_distance_au.setText(f"{dist_au:.3f}" if dist_au is not None else "-")
                 self.label_object_distance_au.setStyleSheet("")
+                self.label_object_distance_au.setToolTip(distance_reference if dist_au is not None else "")
 
             visible = payload.get("visible_now", None)
             if hasattr(self, "target_visible_now_label"):
+                horizon_elevation = payload.get("horizon_el_deg")
+                self.target_visible_now_label.setToolTip(
+                    f"Horizon at this azimuth: {horizon_elevation:.2f}°" if horizon_elevation is not None else ""
+                )
                 if visible is True:
                     self.target_visible_now_label.setText("YES")
                     self.target_visible_now_label.setStyleSheet(green_label_color)
@@ -1486,13 +1262,20 @@ class TrackingUiMixin:
         except Exception:
             pass
 
-    def _start_tracker_when_ready(self, attempts_left: int = 20):
+    def _start_tracker_when_ready(self, attempts_left: int = 20, request: object | None = None):
         """
         Wait until telemetry and setpoints are ready, then start the tracker.
         """
+        if not getattr(self, "_auto_restart_tracking", False):
+            return
+        if request is None:
+            request = object()
+            self._tracking_start_request = request
+        elif request is not getattr(self, "_tracking_start_request", None):
+            return
         try:
             if not self.validate_tracking_start(show_message=False):
-                self._auto_restart_tracking = False
+                self._cancel_tracking_start()
                 return
             absolute_backend = bool(
                 getattr(getattr(self, "axis_client", None), "supports_absolute_targets", lambda: False)()
@@ -1503,7 +1286,7 @@ class TrackingUiMixin:
             set_ok = isinstance(az_set, (int, float)) and isinstance(el_set, (int, float))
 
             if set_ok and not automatic_tracking_elevation_allowed(el_set):
-                self._auto_restart_tracking = False
+                self._cancel_tracking_start()
                 self._show_tracking_below_horizon_message(dialog=True)
                 return
 
@@ -1519,8 +1302,11 @@ class TrackingUiMixin:
                     self.logger.warning(f"[Tracking] prime_axis_motion before start failed: {exc}")
 
                 self.tracker.start()
-                if self.tracker.is_running():
-                    self._set_manual_control_mode(False)
+                if not self.tracker.is_running():
+                    self._cancel_tracking_start()
+                    return
+                self._tracking_start_request = None
+                self._set_manual_control_mode(False)
 
                 try:
                     if hasattr(self, "label_antenna_az_set_deg"):
@@ -1537,10 +1323,7 @@ class TrackingUiMixin:
                 except Exception:
                     pass
                 self.start_tracking_ui_timer()
-                try:
-                    self.pushButton_antenna_track.setText("Stop")
-                except Exception:
-                    pass
+                set_tracking_button_state(getattr(self, "pushButton_antenna_track", None), tracking=True)
             else:
                 if attempts_left > 0:
                     if attempts_left == 20:
@@ -1548,16 +1331,57 @@ class TrackingUiMixin:
                             f"[Tracking] Waiting for readiness (telemetry_ready={self.telemetry_ready}, "
                             f"az_set={az_set}, el_set={el_set})"
                         )
-                    QTimer.singleShot(250, lambda: self._start_tracker_when_ready(attempts_left - 1))
+                    set_tracking_button_state(getattr(self, "pushButton_antenna_track", None), pending=True)
+                    QTimer.singleShot(250, lambda: self._start_tracker_when_ready(attempts_left - 1, request))
                 else:
+                    self._cancel_tracking_start()
                     self.logger.warning("[Tracking] Abandon start: telemetry or setpoints still not ready")
                     QMessageBox.information(
                         self,
                         "Tracking",
-                        "Tracking non demarre: telemetrie ou setpoints indisponibles.",
+                        "Tracking could not start because telemetry or target angles are unavailable.",
                     )
         except Exception as exc:
+            self._cancel_tracking_start()
             self.logger.error(f"_start_tracker_when_ready error: {exc}")
+
+    def _scan_gauge_readouts(
+        self,
+        az_set: float | None,
+        el_set: float | None,
+        az_actual: float | None,
+        el_actual: float | None,
+    ) -> tuple[ScanAxisReadout | None, ScanAxisReadout | None]:
+        scan = getattr(self, "scan_session", None)
+        if scan is None or not scan.is_running():
+            return None, None
+        config = getattr(self, "_scan_active_config", None) or {}
+        if config.get("center_mode") == "tracking_relative":
+            reference = self._tracking_theoretical_pointing()
+        else:
+            reference = config.get("center_az_deg"), config.get("center_el_deg")
+        if reference is None or not all(
+            isinstance(angle, (int, float)) and isfinite(angle) for angle in (*reference, az_set, el_set)
+        ):
+            return None, None
+
+        az_reference, el_reference = reference
+        az_offset = _short_azimuth_delta(az_set, az_reference)
+        el_offset = el_set - el_reference
+        az_observed = az_actual if isinstance(az_actual, (int, float)) and isfinite(az_actual) else None
+        el_observed = el_actual if isinstance(el_actual, (int, float)) and isfinite(el_actual) else None
+        return (
+            ScanAxisReadout(
+                az_reference % 360.0, az_observed % 360.0 if az_observed is not None else None, az_offset,
+                _short_azimuth_delta(az_observed, az_reference) if az_observed is not None else None,
+                _short_azimuth_delta(az_observed, az_set) if az_observed is not None else None,
+            ),
+            ScanAxisReadout(
+                el_reference, el_observed, el_offset,
+                el_observed - el_reference if el_observed is not None else None,
+                el_observed - el_set if el_observed is not None else None,
+            ),
+        )
 
     def _update_tracking_ui(self):
         """
@@ -1572,6 +1396,16 @@ class TrackingUiMixin:
 
             tracker_running = bool(getattr(self, "tracker", None) and self.tracker.is_running())
             positioner_running = bool(getattr(self, "positioner", None) and self.positioner.is_running())
+            set_tracking_button_state(
+                getattr(self, "pushButton_antenna_track", None),
+                tracking=tracker_running,
+                positioning=positioner_running,
+                pending=getattr(self, "_tracking_start_request", None) is not None,
+            )
+            running = tracker_running or positioner_running
+            table = getattr(self, "target_table", None)
+            if table is not None:
+                table.set_motion_active(running)
             if (
                 getattr(self, "_positioning_motion_expected", False)
                 and not positioner_running
@@ -1583,17 +1417,17 @@ class TrackingUiMixin:
                     reason = getattr(getattr(self, "positioner", None), "last_stop_reason", None)
                 label = getattr(self, "_pending_positioning_label", "Positioning")
                 if reason == "position reached":
-                    self.status_bar.showMessage(f"{label} atteint", 5000)
+                    self.status_bar.showMessage(f"{label} position reached", 5000)
                 else:
-                    detail = reason or "worker arrete sans resultat"
+                    detail = reason or "Positioning ended without a result"
                     self.logger.warning("[Positioning] %s stopped: %s", label, detail)
-                    self.status_bar.showMessage(f"{label} interrompu: {detail}", 8000)
+                    self.status_bar.showMessage(f"{label} interrupted: {detail}", 8000)
             manual_mode = not tracker_running
             if bool(getattr(self, "_manual_control_mode", True)) != manual_mode:
                 self._set_manual_control_mode(manual_mode)
-            running = tracker_running or positioner_running
+            suspended = tracker_running and self._tracking_target_below_horizon()
             if hasattr(self, "label_antenna_status"):
-                if tracker_running and self._tracking_target_below_horizon():
+                if suspended:
                     self.label_antenna_status.setText("Tracking suspended: below horizon")
                     self.label_antenna_status.setStyleSheet(red_label_color)
                 elif tracker_running:
@@ -1606,29 +1440,30 @@ class TrackingUiMixin:
                     self.label_antenna_status.setText("Stopped")
                     self.label_antenna_status.setStyleSheet(red_label_color)
 
-            az_cur = (
-                getattr(getattr(self.axis_client, "antenna", None), "az", None)
-                if hasattr(self, "axis_client")
-                else None
-            )
-            el_cur = (
-                getattr(getattr(self.axis_client, "antenna", None), "el", None)
-                if hasattr(self, "axis_client")
-                else None
-            )
-            if az_cur is None:
-                az_cur = getattr(self, "_last_tel_az", None)
-            if el_cur is None:
-                el_cur = getattr(self, "_last_tel_el", None)
+            telemetry = getattr(self, "telemetry", None)
+            antenna_sample = telemetry.latest("antenna") if telemetry is not None else None
+            if telemetry is not None:
+                position = antenna_sample.payload if antenna_sample is not None and antenna_sample.valid else {}
+                az_cur, el_cur = position.get("az"), position.get("el")
+            else:
+                antenna = getattr(getattr(self, "axis_client", None), "antenna", None)
+                az_cur = getattr(antenna, "az", None)
+                el_cur = getattr(antenna, "el", None)
+                if az_cur is None:
+                    az_cur = getattr(self, "_last_tel_az", None)
+                if el_cur is None:
+                    el_cur = getattr(self, "_last_tel_el", None)
 
             az_set = getattr(self.tracked_object, "az_set", None)
             el_set = getattr(self.tracked_object, "el_set", None)
+            scan_az, scan_el = self._scan_gauge_readouts(az_set, el_set, az_cur, el_cur)
+            az_err = el_err = None
 
             if isinstance(az_set, (int, float)) and isinstance(el_set, (int, float)):
                 if hasattr(self, "label_antenna_az_set_deg"):
-                    self.label_antenna_az_set_deg.setText(f"{az_set:.2f}°")
+                    self.label_antenna_az_set_deg.setText(f"{(scan_az.set_deg if scan_az else az_set):.2f}°")
                 if hasattr(self, "label_antenna_el_set_deg"):
-                    self.label_antenna_el_set_deg.setText(f"{el_set:.2f}°")
+                    self.label_antenna_el_set_deg.setText(f"{(scan_el.set_deg if scan_el else el_set):.2f}°")
                 try:
                     self.g1.set_setpoint(az_set)
                     self.g2.set_setpoint(el_set)
@@ -1636,9 +1471,9 @@ class TrackingUiMixin:
                     pass
 
                 if isinstance(az_cur, (int, float)):
-                    az_err = az_cur - az_set
+                    az_err = scan_az.residual_deg if scan_az else az_cur - az_set
                     self.tracked_object.az_error = az_err
-                    if hasattr(self, "label_antenna_az_error"):
+                    if az_err is not None and hasattr(self, "label_antenna_az_error"):
                         self.label_antenna_az_error.setText(f"{az_err:.2f} °")
                         threshold = self.settings.get("ANTENNA", {}).get(
                             "az_tracking_error_threshold",
@@ -1647,10 +1482,12 @@ class TrackingUiMixin:
                         color = green_label_color if abs(az_err) <= float(threshold) else red_label_color
                         self.label_antenna_az_error.setStyleSheet(color)
                     self.g1.set_error(az_err)
+                else:
+                    self.g1.set_error(None)
                 if isinstance(el_cur, (int, float)):
-                    el_err = el_cur - el_set
+                    el_err = scan_el.residual_deg if scan_el else el_cur - el_set
                     self.tracked_object.el_error = el_err
-                    if hasattr(self, "label_antenna_el_error"):
+                    if el_err is not None and hasattr(self, "label_antenna_el_error"):
                         self.label_antenna_el_error.setText(f"{el_err:.2f} °")
                         threshold = self.settings.get("ANTENNA", {}).get(
                             "el_tracking_error_threshold",
@@ -1659,6 +1496,8 @@ class TrackingUiMixin:
                         color = green_label_color if abs(el_err) <= float(threshold) else red_label_color
                         self.label_antenna_el_error.setStyleSheet(color)
                     self.g2.set_error(el_err)
+                else:
+                    self.g2.set_error(None)
             else:
                 try:
                     self.g1.set_setpoint(None)
@@ -1668,10 +1507,50 @@ class TrackingUiMixin:
                 except Exception:
                     pass
 
+            self.g1.set_scan_readout(scan_az)
+            self.g2.set_scan_readout(scan_el)
+            if telemetry is not None:
+                if suspended:
+                    state = "suspended"
+                elif tracker_running:
+                    state = "tracking"
+                elif positioner_running:
+                    state = "positioning"
+                else:
+                    state = "stopped"
+                target_sample = telemetry.latest("target")
+                snapshot = {
+                    "state": state,
+                    "az_set_deg": az_set,
+                    "el_set_deg": el_set,
+                    "az_error_deg": az_err,
+                    "el_error_deg": el_err,
+                    "antenna_sequence": antenna_sample.sequence if antenna_sample is not None else None,
+                    "target_sequence": target_sample.sequence if target_sample is not None else None,
+                    "static_setpoint": bool(getattr(self, "_manual_setpoint_mode", False)),
+                }
+                if scan_az is not None and scan_el is not None:
+                    snapshot["scan_pointing"] = {
+                        "az": {
+                            "set_deg": scan_az.set_deg,
+                            "offset_deg": scan_az.offset_deg,
+                            "error_deg": scan_az.error_deg,
+                        },
+                        "el": {
+                            "set_deg": scan_el.set_deg,
+                            "offset_deg": scan_el.offset_deg,
+                            "error_deg": scan_el.error_deg,
+                        },
+                    }
+                previous = telemetry.latest("tracking")
+                if previous is None or previous.payload != snapshot:
+                    telemetry.publish(
+                        "tracking", "antrack", snapshot,
+                        measured_at=datetime.now(UTC), measured_monotonic=time.monotonic(),
+                    )
+
             if not running:
                 try:
-                    if hasattr(self, "pushButton_antenna_track"):
-                        self.pushButton_antenna_track.setText("Track")
                     self.stop_tracking_ui_timer()
                 except Exception:
                     pass
@@ -1680,54 +1559,37 @@ class TrackingUiMixin:
             self.logger.error(f"Erreur _update_tracking_ui: {exc}")
 
     def on_apply_target_clicked(self):
+        """Compatibility entry point for activating the current table row."""
         try:
-            self._manual_setpoint_mode = False
-            if getattr(self, "positioner", None) and self.positioner.is_running():
-                self._stop_positioning_loop_from_ui()
-            selected_type = (self.object_dropdown.currentText() or "").strip()
-            if selected_type == "Artificial Satellite":
-                selected_object = self._current_sat_query()
-                if not selected_object:
-                    QMessageBox.information(
-                        self,
-                        "Target Object",
-                        "Choisissez un satellite ou saisissez un Nom/NORAD.",
-                    )
-                    return
-            elif selected_type == "Radio Source":
-                selected_object = self._current_rs_query()
-                if not selected_object:
-                    QMessageBox.information(
-                        self,
-                        "Target Object",
-                        "Choisissez une source radio ou tapez son nom (ex: 3C 273).",
-                    )
-                    return
-            else:
-                selected_object = self.specific_object_dropdown.currentText()
-                if not selected_object:
-                    QMessageBox.information(self, "Target Object", "Veuillez selectionner un objet.")
-                    return
-
-            self._prime_selected_target_display(selected_object)
-            self.ephem.start_object("primary", selected_type, selected_object, interval=0.1)
-            self.status_bar.showMessage(f"Consignes demarrees pour: {selected_type} / {selected_object}", 3000)
-            try:
-                self.request_calibration_plot_refresh(step_s=2.0)
-            except Exception as exc:
-                self.logger.error(f"request_calibration_plot_refresh failed: {exc}")
-
+            table = getattr(self, "target_table", None)
+            entry = table.current_entry() if table is not None else None
+            if entry is None and table is None:
+                object_type = self.object_dropdown.currentText().strip()
+                name = self.specific_object_dropdown.currentText().strip()
+                entry = TargetEntry(object_type, name, name)
+            if entry is not None:
+                self._activate_target(entry)
         except Exception as exc:
             self.logger.error(f"Erreur on_apply_target_clicked: {exc}")
-            QMessageBox.warning(self, "Target Object", f"Impossible de demarrer les consignes:\n{exc}")
 
     def on_track_button_clicked(self):
         """
         Start or stop the motor tracking loop and its associated UI updates.
         """
         try:
+            tracker = getattr(self, "tracker", None)
+            if getattr(self, "_tracking_start_request", None) is not None or (tracker and tracker.is_running()):
+                self._stop_tracking_loop_from_ui()
+                return
+            if getattr(self, "positioner", None) and self.positioner.is_running():
+                self._cancel_scan_for_motion_stop()
+                if self.positioner.is_running():
+                    self._stop_positioning_loop_from_ui()
+                return
+            if block_live_command_during_replay(self):
+                return
             if not self.has_connection():
-                QMessageBox.warning(self, "Tracking", "Veuillez d'abord vous connecter au serveur Axis.")
+                QMessageBox.warning(self, "Tracking", "Connect to Axis first.")
                 return
             if self.tracker is None:
                 try:
@@ -1736,19 +1598,12 @@ class TrackingUiMixin:
                         self.settings,
                         self.thread_manager,
                         self.tracked_object,
+                        telemetry=getattr(self, "telemetry", None),
                     )
                 except Exception as exc:
                     self.logger.error(f"Impossible d'initialiser le tracker: {exc}")
-                    QMessageBox.warning(self, "Tracking", "Initialisation du tracker impossible.")
+                    QMessageBox.warning(self, "Tracking", "Unable to initialize tracking.")
                     return
-
-            if getattr(self, "positioner", None) and self.positioner.is_running():
-                self._stop_positioning_loop_from_ui()
-                try:
-                    self.pushButton_antenna_track.setText("Track")
-                except Exception:
-                    pass
-                return
 
             if not self.tracker.is_running():
                 az_set = getattr(self.tracked_object, "az_set", None)
@@ -1758,7 +1613,7 @@ class TrackingUiMixin:
                     QMessageBox.information(
                         self,
                         "Tracking",
-                        "Selectionnez un objet puis cliquez sur 'Appliquer la selection' pour calculer les consignes.",
+                        "Select a target in the Target tab and wait for its angles.",
                     )
                     return
                 if self._tracking_target_below_horizon():
@@ -1770,12 +1625,9 @@ class TrackingUiMixin:
                     return
 
                 try:
-                    selected_type = self.object_dropdown.currentText() if hasattr(self, "object_dropdown") else "?"
-                    selected_object = (
-                        self.specific_object_dropdown.currentText()
-                        if hasattr(self, "specific_object_dropdown")
-                        else "?"
-                    )
+                    active = getattr(self, "_active_catalog_target", None)
+                    selected_type = active.object_type if active is not None else "?"
+                    selected_object = getattr(self, "_selected_target_name", "?")
                     az_cur = getattr(getattr(self, "axis_client", None), "antenna", None)
                     az_cur = getattr(az_cur, "az", None)
                     el_cur = (
@@ -1817,14 +1669,12 @@ class TrackingUiMixin:
 
     def on_park_button_clicked(self):
         """Toggle out of target tracking and drive the antenna toward park setpoints."""
+        if block_live_command_during_replay(self):
+            return
         try:
             if not self.has_connection():
-                QMessageBox.warning(self, "Park", "Veuillez d'abord vous connecter au serveur Axis.")
+                QMessageBox.warning(self, "Park", "Connect to Axis first.")
                 return
-            try:
-                self.ephem.stop_object("primary")
-            except Exception:
-                pass
 
             antenna_settings = self._antenna_settings()
             park_az = antenna_settings.get("PARK_AZ", antenna_settings.get("park_az"))
@@ -1833,18 +1683,20 @@ class TrackingUiMixin:
                 QMessageBox.warning(
                     self,
                     "Park",
-                    "Parametres PARK_AZ / PARK_EL manquants dans la section ANTENNA.",
+                    "PARK_AZ or PARK_EL is missing from the ANTENNA settings.",
                 )
                 return
 
             try:
                 park_az = float(park_az)
                 park_el = float(park_el)
+                if not isfinite(park_az) or not isfinite(park_el):
+                    raise ValueError("Parking angles must be finite")
             except Exception:
                 QMessageBox.warning(
                     self,
                     "Park",
-                    "Parametres PARK_AZ / PARK_EL invalides dans la section ANTENNA.",
+                    "Enter valid PARK_AZ and PARK_EL values in the ANTENNA settings.",
                 )
                 return
 
@@ -1852,7 +1704,7 @@ class TrackingUiMixin:
 
         except Exception as exc:
             self.logger.error(f"Erreur on_park_button_clicked: {exc}")
-            QMessageBox.warning(self, "Park", f"Impossible de charger le park:\n{exc}")
+            QMessageBox.warning(self, "Park", f"Unable to start parking:\n{exc}")
 
     def setup_multi_tracking_tab_in_tabwidget3(self):
         """
@@ -1891,67 +1743,44 @@ class TrackingUiMixin:
     def _on_multitrack_pick(self, obj_type: str, name: str):
         try:
             self._select_target_from_card(obj_type, name)
-            self.on_apply_target_clicked()
-            self.status_bar.showMessage(f"Objet selectionne: {obj_type} / {name}", 3000)
         except Exception as exc:
             self.logger.error(f"_on_multitrack_pick error: {exc}")
 
     def _on_multi_pick(self, obj_type: str, name: str):
         try:
             if obj_type == "Reference":
+                if self._target_selection_blocked():
+                    return
                 reference = getattr(self, "_fixed_references_by_name", {}).get(str(name).casefold())
                 if not isinstance(reference, dict):
                     raise ValueError(f"Reference fixe introuvable: {name}")
-                if getattr(self, "positioner", None) and self.positioner.is_running():
-                    self._stop_positioning_loop_from_ui()
                 self.ephem.stop_object("primary")
                 self._manual_setpoint_mode = True
+                self._auto_restart_tracking = False
+                self._mark_fixed_target(str(reference["name"]), obj_type)
                 azimuth = float(reference["azimuth"])
                 elevation = float(reference["elevation"])
                 self.tracked_object.az_theoretical_deg = azimuth
                 self.tracked_object.el_theoretical_deg = elevation
                 self._apply_manual_setpoints(azimuth, elevation)
-                self.ui_update_tracked_display(
-                    {
-                        "name": reference["name"],
-                        "az": azimuth,
-                        "el": elevation,
-                        "el_now_deg": elevation,
-                        "visible_now": elevation > 0.0,
-                    }
-                )
+                payload = {
+                    "name": reference["name"],
+                    "object_type": obj_type,
+                    "az": azimuth,
+                    "el": elevation,
+                    "el_now_deg": elevation,
+                    "visible_now": elevation > 0.0,
+                }
+                telemetry = getattr(self, "telemetry", None)
+                if telemetry is not None:
+                    telemetry.publish("target", "reference", payload)
+                self.ui_update_tracked_display(payload)
                 self._update_tracking_ui()
                 self.status_bar.showMessage(
-                    f"Reference selectionnee: {reference['name']} - AZ={azimuth:.1f}° EL={elevation:.1f}°",
+                    f"Reference selected: {reference['name']} · AZ {azimuth:.1f}° · EL {elevation:.1f}°",
                     4000,
                 )
                 return
             self._select_target_from_card(obj_type, name)
-            self.on_apply_target_clicked()
         except Exception as exc:
             self.logger.error(f"_on_multi_pick error: {exc}")
-
-    def _parse_sat_label(self, label: str) -> str:
-        """
-        Extract the satellite name from a label like 'ISS [25544]'.
-        """
-        if not label:
-            return ""
-        normalized = label.strip()
-        if normalized in ("(vide)", "(erreur)", "(aucun groupe)"):
-            return ""
-        pos = normalized.rfind("[")
-        if pos > 0 and normalized.endswith("]"):
-            return normalized[:pos].strip()
-        return normalized
-
-    def _current_sat_query(self) -> str:
-        """
-        Return the satellite query to send to Ephemeris.
-        """
-        query = (self.tle_query_edit.text() if hasattr(self, "tle_query_edit") else "") or ""
-        query = query.strip()
-        if query:
-            return query
-        label = (self.tle_sat_dropdown.currentText() if hasattr(self, "tle_sat_dropdown") else "") or ""
-        return self._parse_sat_label(label)

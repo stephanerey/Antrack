@@ -1,0 +1,190 @@
+import threading
+import time
+
+import pytest
+from PyQt5.QtCore import QObject
+from PyQt5.QtWidgets import QApplication
+
+from antrack.tracking.scan_session import ScanSession
+
+
+class DeferredThreadManager:
+    def __init__(self):
+        self.tasks = []
+
+    def start_thread(self, name, function, config):
+        self.tasks.append((name, function, config))
+
+    def run_task(self, index):
+        _, function, config = self.tasks[index]
+        function(config)
+
+
+@pytest.fixture
+def scan_config():
+    return {"strategy": "grid", "span_deg": 1.0, "step_deg": 1.0, "settle_s": 0.0, "integration_s": 0.25}
+
+
+def test_each_scan_uses_frozen_config_and_retains_evidence(scan_config):
+    manager = DeferredThreadManager()
+    events = []
+    pose = {"position_monotonic_s": 20.0, "az_deg": 0.0, "el_deg": 0.0}
+    axis_client = QObject()
+
+    def move(*, point, config):
+        events.append("move")
+        config["_applied"] = True
+
+    def settle(*, point, config, settle_s):
+        events.append("settle")
+        assert config["_applied"]
+        assert "_scan_settled_monotonic_s" not in config
+        return pose
+
+    def measure(config):
+        events.append("measure")
+        assert config["integration_s"] == 0.25
+        assert config["receiver"]["channel"] == 0
+        assert config["_scan_axis_client"] is axis_client
+        assert config["_scan_pose_evidence"] == pose
+        settled = config["_scan_settled_monotonic_s"]
+        assert settled <= time.monotonic()
+        return {"value": -8.5, "started_monotonic": settled, "fft_windows": 3}
+
+    session = ScanSession(thread_manager=manager, move_to=move, wait_for_settle=settle, measure=measure)
+    scan_config["receiver"] = {"channel": 0}
+    scan_config["_scan_axis_client"] = axis_client
+    session.start(scan_config)
+    scan_config["integration_s"] = 5.0
+    scan_config["receiver"]["channel"] = 1
+    manager.run_task(0)
+    sample = session.latest_result["samples"][0]
+
+    assert [point["phase"] for point in session.latest_result["samples"]] == ["main"] * 4 + ["grid_el"] * 3
+    assert events == ["move", "settle", "measure"] * 7
+    assert sample["value"] == -8.5
+    assert sample["pose_evidence"] == pose
+    assert sample["iq_evidence"]["fft_windows"] == 3
+    assert sample["iq_evidence"]["started_monotonic"] == sample["settled_monotonic_s"]
+
+
+def test_scan_rejects_measurement_that_started_before_settling(scan_config):
+    emitted = []
+    states = []
+
+    def measure(config):
+        return {"value": -8.5, "started_monotonic": config["_scan_settled_monotonic_s"] - 0.01}
+
+    session = ScanSession(measure=measure)
+    session.point_measured.connect(emitted.append)
+    session.state_changed.connect(states.append)
+    session._run(scan_config)
+
+    assert emitted == []
+    assert session.latest_result is None
+    assert states == ["error"]
+    assert session.latest_failure["code"] == "invalid_measurement"
+
+
+def test_settle_failure_does_not_start_iq_integration(scan_config):
+    measurements = []
+    progress = []
+
+    def settle(_az, _el, _settle_s):
+        raise TimeoutError("No fresh stable antenna pose")
+
+    session = ScanSession(wait_for_settle=settle, measure=measurements.append)
+    session.progress_updated.connect(progress.append)
+    session._run(scan_config)
+
+    assert measurements == []
+    assert [event["stage"] for event in progress] == ["move", "settle"]
+    assert session.latest_result is None
+    assert session.latest_failure == {"code": "timeout", "message": "No fresh stable antenna pose"}
+
+
+@pytest.mark.parametrize("error_code", ["timeout", "overflow", "gap"])
+def test_failed_acquisition_keeps_reason_without_committing_point(scan_config, error_code):
+    class AcquisitionFailure(RuntimeError):
+        code = error_code
+
+    def measure(_config):
+        raise AcquisitionFailure(f"IQ {error_code}")
+
+    emitted = []
+    session = ScanSession(measure=measure)
+    session.point_measured.connect(emitted.append)
+    session._run(scan_config)
+
+    assert emitted == []
+    assert session.latest_result is None
+    assert session.latest_failure == {"code": error_code, "message": f"IQ {error_code}"}
+
+
+def test_stop_rejects_completed_events_already_queued_in_qt(scan_config, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    manager = DeferredThreadManager()
+    session = ScanSession(thread_manager=manager, measure=lambda config: config["value"])
+    points = []
+    progress = []
+    results = []
+    session.point_measured.connect(points.append)
+    session.progress_updated.connect(progress.append)
+    session.completed.connect(results.append)
+
+    session.start({**scan_config, "value": 1.0})
+    worker = threading.Thread(target=manager.run_task, args=(0,), daemon=True)
+    worker.start()
+    worker.join(timeout=2)
+    assert not worker.is_alive()
+    assert points == []
+    assert results == []
+    session.stop()
+    app.processEvents()
+
+    assert points == []
+    assert progress == []
+    assert results == []
+    assert session.latest_result is None
+
+
+def test_new_run_accepts_its_own_point_and_rejects_late_old_point(scan_config, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    manager = DeferredThreadManager()
+    measuring = threading.Event()
+    release_measurement = threading.Event()
+    cancelled = []
+
+    def measure(config):
+        if config["value"] == 1.0:
+            measuring.set()
+            release_measurement.wait(timeout=2)
+            cancelled.append(config["_scan_cancelled"]())
+        return config["value"]
+
+    session = ScanSession(thread_manager=manager, measure=measure)
+    points = []
+    states = []
+    session.point_measured.connect(points.append)
+    session.state_changed.connect(states.append)
+    session.start({**scan_config, "value": 1.0})
+    worker = threading.Thread(target=manager.run_task, args=(0,), daemon=True)
+    worker.start()
+    try:
+        assert measuring.wait(timeout=2)
+        session.stop()
+        session.start({**scan_config, "value": 2.0})
+        manager.run_task(1)
+    finally:
+        release_measurement.set()
+        worker.join(timeout=2)
+    app.processEvents()
+
+    assert not worker.is_alive()
+    assert cancelled == [True]
+    assert manager.tasks[0][0] != manager.tasks[1][0]
+    assert [point["value"] for point in points] == [2.0] * 7
+    assert points[0]["_scan_run_id"] == session.latest_result["_scan_run_id"]
+    assert states == ["running", "stopped", "running", "completed"]

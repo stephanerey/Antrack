@@ -57,6 +57,7 @@ class AxisServerBackend(BaseAntennaBackend):
         return self.axis.server_status == ServerStatus.CONNECTED
 
     async def connect(self) -> None:
+        self.telemetry.stamp_position_sample(None, None)
         self.telemetry.status_update_monotonic = None
         self.telemetry.status_update_timestamp = None
         self.state = AntennaConnectionState.CONNECTING
@@ -135,6 +136,10 @@ class AxisServerBackend(BaseAntennaBackend):
         now_monotonic = time.monotonic()
         self._position_last_update_monotonic = now_monotonic
         self._sync_from_axis()
+        if all(value is not None for value in result):
+            self.telemetry.stamp_position_sample(now_monotonic, time.time())
+        elif any(value is not None for value in result):
+            self.telemetry.stamp_position_sample(None, None)
         self._update_rate_estimate(now_monotonic)
         return result
 

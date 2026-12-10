@@ -23,7 +23,7 @@ class LogViewerDialog(QDialog):
         self.refresh()
 
     def _build_ui(self) -> None:
-        self.setWindowTitle("Journal de l'application")
+        self.setWindowTitle("Application Log")
         self.resize(900, 600)
         layout = QVBoxLayout(self)
 
@@ -32,9 +32,9 @@ class LogViewerDialog(QDialog):
         layout.addWidget(self.text)
 
         btns = QHBoxLayout()
-        self.refresh_btn = QPushButton("Rafraichir", self)
-        self.open_btn = QPushButton("Ouvrir le dossier", self)
-        self.close_btn = QPushButton("Fermer", self)
+        self.refresh_btn = QPushButton("Refresh", self)
+        self.open_btn = QPushButton("Open Folder", self)
+        self.close_btn = QPushButton("Close", self)
 
         self.refresh_btn.clicked.connect(self.refresh)
         self.open_btn.clicked.connect(self.open_folder)
@@ -47,13 +47,13 @@ class LogViewerDialog(QDialog):
     def refresh(self) -> None:
         """Reload the log contents."""
         if not self.log_file.exists():
-            QMessageBox.information(self, "Journal", "Fichier de log introuvable.")
+            QMessageBox.information(self, "Application Log", "Log file not found.")
             return
         try:
             with self.log_file.open("r", encoding="utf-8", errors="replace") as handle:
                 lines = list(deque(handle, maxlen=self.max_lines))
         except Exception as exc:
-            QMessageBox.warning(self, "Journal", f"Impossible de lire le log:\n{exc}")
+            QMessageBox.warning(self, "Application Log", f"Unable to read the log:\n{exc}")
             return
         self.text.setPlainText("".join(lines))
         self.text.moveCursor(self.text.textCursor().End)

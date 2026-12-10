@@ -1,0 +1,52 @@
+schema_version: 1
+task_id: 2026-12-09_an_peak_001
+status: user_testing
+objective: Mesurer la coupe EL à l’azimut du pic et distinguer les mesures, les estimations et les écarts de pointage.
+scope:
+  allowed:
+  - Séquences GRID et Cross, estimation et affichage des résultats
+  - Jauges de scan dans les vues complète, compacte et en rejeu
+  - Essais avec positions et IQ simulés
+  excluded:
+  - Application ou sauvegarde dédiée de la calibration solaire avant décision utilisateur
+  - Mouvement réel de l’antenne pendant les essais
+requirements:
+- AN-PEAK
+decisions:
+- GRID conserve son raster 2D et ajoute trois points d’élévation dans la plage demandée à l’azimut du pic.
+- La coupe d’élévation suit l’offset AZ du pic en mode relatif. Cross ajuste ses deux coupes séparément.
+- Auto fit vérifie la courbure, le support et la qualité du maximum. Un fit non concluant conserve le meilleur point mesuré.
+- La carte interpolée n’ajoute aucun échantillon à l’export et les points acquis restent repérables.
+- Les jauges affichent l’écart à la cible et le résidu à la commande. Le journal conserve les champs nécessaires au rejeu.
+- La sauvegarde et l’application éventuelle d’une correction solaire feront l’objet d’un choix utilisateur.
+evidence:
+- 611 tests passent sous Python 3.12.10.
+- Recette Qt Windows en simulation avec neuf points du raster et trois points de coupe.
+- Un pic injecté entre deux positions est identifié à 112,180° AZ et 34,820° EL. La carte et son interpolation conservent les mesures.
+- Les jauges compactes montrent la référence, la position réelle, l’offset, l’écart et le résidu.
+changed_files:
+- src/antrack/tracking/scan_cross.py
+- src/antrack/tracking/scan_grid.py
+- src/antrack/tracking/scan_peak.py
+- src/antrack/tracking/scan_session.py
+- src/antrack/gui/scan_ui.py
+- src/antrack/gui/main_ui.py
+- src/antrack/gui/replay_ui.py
+- src/antrack/gui/tracking_ui.py
+- src/antrack/gui/widgets/angle_gauge_widget.py
+- src/antrack/gui/widgets/heatmap_widget.py
+- tests/test_scan_peak_fit.py
+- tests/test_scan_peak_sequence.py
+- tests/test_scan_peak_ui.py
+- tests/test_scan_session_freshness.py
+- tests/test_scan_strategies.py
+- tests/test_tracking_ui_manual_mode.py
+- README.md
+verification:
+  status: pass
+  checks:
+  - pytest sous Python 3.12
+  - Recette Qt Windows avec IQ et positions simulés
+  - Contrats SR
+next_action: Poursuivre avec AN-MOTION. L’utilisateur a choisi la sauvegarde du résultat solaire et reporté la correction 3D.
+stop_reason: null

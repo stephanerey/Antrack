@@ -1,0 +1,44 @@
+schema_version: 1
+task_id: 2026-12-09_an_config_001
+status: verified
+objective: Modifier les paramètres du fichier de configuration et les préférences Qt depuis Antrack.
+scope:
+  allowed:
+  - Éditeur Qt, schéma, sauvegarde et intégration des réglages
+  - Tests et recette sur des réglages temporaires
+  excluded:
+  - Écriture dans les paramètres, données scientifiques et journaux utilisateur
+  - Commandes vers l’antenne et acquisition SDR
+requirements:
+- AN-CONFIG
+decisions:
+- Tools → Settings édite le fichier résolu par ANTRACK_CONFIG_PATH et les préférences Qt dans deux onglets. Apply enregistre l’onglet affiché. Show unset settings propose les options reconnues absentes du fichier.
+- La sauvegarde par remplacement est conditionnée à la vérification du fichier source. Elle préserve les lignes non modifiées, les sections inconnues et la casse des clés.
+- Les réglages des quatre sections de connexion sont regroupés pour la prochaine connexion. Les autres paramètres du fichier nécessitent un redémarrage.
+- Les favoris et réglages du Noise Monitor prennent effet dans les widgets existants. Les valeurs de gain automatique au démarrage sont calculées sans réécrire le fichier.
+evidence:
+- Les 161 entrées du fichier local ont chacune une règle et passent la validation sans écriture.
+- Qt Windows natif sur une configuration isolée. Le menu, la validation de latitude, la sauvegarde groupée, la séparation reconnexion et redémarrage, les préférences du Noise Monitor, l’annulation et les conflits externes ont été exercés.
+- La recette Qt a aussi validé l’ajout d’une clé absente et la modification immédiate d’un favori.
+- Le test de connexion simulée vérifie que les changements en attente n’affectent pas la connexion courante, puis que la prochaine connexion reçoit les nouveaux paramètres.
+- Une première recette a écrit trois préférences Noise Monitor dans le profil Windows. Les valeurs affichées par l’instance utilisateur déjà ouverte ont été rétablies et vérifiées. La recette finale utilise un fichier Qt temporaire explicite. L’empreinte du settings.txt utilisateur est identique avant et après le lot.
+- 363 tests passent sous Python 3.12.10. Les contrats SR et le contrôle d’installation SR 4.1.0 passent.
+changed_files:
+- src/antrack/gui/connection_ui.py
+- src/antrack/gui/diagnostics_ui.py
+- src/antrack/gui/favorites.py
+- src/antrack/gui/instruments/sdr_ui.py
+- src/antrack/gui/main_ui.py
+- src/antrack/gui/settings_integration.py
+- src/antrack/gui/settings_ui.py
+- src/antrack/gui/widgets/noise_measurement.py
+- src/antrack/utils/settings_loader.py
+- src/antrack/utils/settings_schema.py
+verification:
+  status: pass
+  checks:
+  - pytest 3.12
+  - Smoke Qt Windows natif
+  - Contrats SR
+next_action: AN-VIS, horizon artificiel et aperçu avant suivi. Recette Axis et SDR à reprendre après le raccordement.
+stop_reason: null

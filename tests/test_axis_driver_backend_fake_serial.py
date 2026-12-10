@@ -5,8 +5,24 @@ import pytest
 
 from antrack.core.antenna.config import AxisDriverConnectionConfig
 from antrack.core.antenna.types import AntennaConnectionState
-from antrack.core.axis.axis_driver_backend import AxisDriverBackend
-from antrack.core.axis.axis_driver_constants import COMMAND_REGISTER, COMMAND_TRIGGER_REGISTER, ENDSTOP_REGISTER, INDEX_REGISTER, MODBUS_FAIL, MODBUS_OK, MOTION_STATE_REGISTER, PARAMETER_TRIGGER_REGISTER, RAW_POSITION_REGISTER, RELEASE_REGISTER, SPEED_REGISTER
+from antrack.core.axis.axis_driver_backend import AxisDriverBackend, AxisDriverForcedReturnError
+from antrack.core.axis.axis_driver_constants import (
+    CCW_LIMIT_REGISTER,
+    COMMAND_REGISTER,
+    COMMAND_TRIGGER_REGISTER,
+    CW_LIMIT_REGISTER,
+    ENDSTOP_REGISTER,
+    INDEX_REGISTER,
+    MODBUS_FAIL,
+    MODBUS_OK,
+    MOTION_DIRECTION_REGISTER,
+    MOTION_STATE_REGISTER,
+    PARAMETER_TRIGGER_REGISTER,
+    RAW_POSITION_REGISTER,
+    RELEASE_REGISTER,
+    SPEED_REGISTER,
+    decode_axis_limit_degrees,
+)
 from antrack.core.axis.modbus_rtu import append_crc, build_fc03_request, build_fc06_request, build_fc16_request
 
 
@@ -451,6 +467,251 @@ def test_axis_driver_connect_tolerates_echoed_fc03_frames():
     assert backend.is_connected()
     assert backend.versions.driver_version_az == "1.50"
     assert backend.telemetry.index_az == 2
+
+
+def test_axis_driver_parameter_snapshot_is_cached_and_labels_unread_fields():
+    backend, fake_serial = _backend_and_serial()
+    disconnected = backend.get_parameter_snapshot()
+    assert not disconnected["connected"]
+    assert disconnected["axes"]["AZ"]["firmware"] is None
+    assert disconnected["limits"] is None
+    assert fake_serial.writes == []
+    asyncio.run(backend.connect())
+    asyncio.run(backend.get_position())
+    traffic = list(fake_serial.writes)
+
+    snapshot = backend.get_parameter_snapshot()
+
+    assert snapshot["connected"]
+    assert snapshot["configured"]["move_refresh_mode"] == "edge_only"
+    assert snapshot["configured"]["speed_readback_enabled"] is False
+    az = snapshot["axes"]["AZ"]
+    assert az["slave_address"] == 10
+    assert az["firmware"] == "1.50"
+    assert az["registers"][RAW_POSITION_REGISTER]["value"] == 32768
+    assert az["registers"][ENDSTOP_REGISTER]["value"] == 1
+    assert az["registers"][RELEASE_REGISTER]["measured_at"] is not None
+    assert az["registers"][RELEASE_REGISTER]["age_s"] >= 0
+    assert az["registers"][SPEED_REGISTER] == {"value": None, "measured_at": None, "age_s": None}
+    assert az["registers"][CW_LIMIT_REGISTER]["value"] is None
+    assert az["registers"][CCW_LIMIT_REGISTER]["value"] is None
+    assert snapshot["limits"] is None
+    assert {"endstop_enable_203", "firmware_offset_303"} <= snapshot["unavailable"].keys()
+    assert fake_serial.writes == traffic
+
+    asyncio.run(backend.disconnect())
+    assert backend.get_parameter_snapshot()["axes"]["AZ"]["firmware"] is None
+
+
+def _stopped_driver_responses():
+    responses = _driver_responses()
+    for slave in (10, 20):
+        responses[build_fc03_request(slave, MOTION_STATE_REGISTER, 1)] = _fc03_response(slave, 10)
+        responses[build_fc03_request(slave, MOTION_DIRECTION_REGISTER, 1)] = _fc03_response(slave, 0)
+    for slave, cw, ccw in ((10, 36123, 64536), (20, 9950, 65286)):
+        responses[build_fc03_request(slave, CW_LIMIT_REGISTER, 1)] = _fc03_response(slave, cw)
+        responses[build_fc03_request(slave, CCW_LIMIT_REGISTER, 1)] = _fc03_response(slave, ccw)
+    return responses
+
+
+def test_axis_driver_limit_words_respect_unsigned_and_signed_units():
+    assert decode_axis_limit_degrees(0xFFFF, signed=False) == 655.35
+    assert decode_axis_limit_degrees(0x7FFF, signed=True) == 327.67
+    assert decode_axis_limit_degrees(0x8000, signed=True) == -327.68
+    assert decode_axis_limit_degrees(0xFFFF, signed=True) == -0.01
+
+
+def test_axis_driver_parameter_refresh_sends_only_known_reads_from_stopped_axes():
+    backend, fake_serial = _backend_and_serial_with_responses(_stopped_driver_responses())
+    asyncio.run(backend.connect())
+    fake_serial.writes.clear()
+    safety_update = backend.telemetry.status_update_monotonic
+
+    refreshed = asyncio.run(backend.refresh_parameter_snapshot())
+
+    assert refreshed["status"] == "refreshed"
+    reads = [(request[0], request[1], int.from_bytes(request[2:4], "big")) for request in fake_serial.writes]
+    assert reads[:2] == [(10, 3, MOTION_STATE_REGISTER), (20, 3, MOTION_STATE_REGISTER)]
+    assert set(reads) == {(slave, 3, register) for slave in (10, 20) for register in range(101, 110)}
+    assert len(reads) == 18
+    assert refreshed["snapshot"]["axes"]["EL"]["registers"][MOTION_DIRECTION_REGISTER]["value"] == 0
+    assert backend.telemetry.status_update_monotonic == safety_update
+    limits = refreshed["snapshot"]["limits"]
+    assert limits["AZ"] == {"cw_raw": 36123, "ccw_raw": 64536, "cw_deg": 361.23, "ccw_deg": -10.0, "endstop_raw": 1}
+    assert limits["EL"] == {"cw_raw": 9950, "ccw_raw": 65286, "cw_deg": 99.5, "ccw_deg": -2.5, "endstop_raw": 1}
+    assert limits["measured_at"] > 0 and limits["age_s"] >= 0
+    assert backend.get_parameter_snapshot()["limits"]["AZ"] == limits["AZ"]
+    assert refreshed["snapshot"]["axes"]["AZ"]["registers"][CCW_LIMIT_REGISTER]["value"] == 64536
+    asyncio.run(backend.disconnect())
+    assert backend.get_parameter_snapshot()["limits"] is None
+
+
+def test_axis_driver_parameter_refresh_waits_for_recent_connection_commands():
+    backend, fake_serial = _backend_and_serial_with_responses(_stopped_driver_responses())
+    asyncio.run(backend.connect())
+    fake_serial.writes.clear()
+    backend._mark_command_priority()
+    backend._release_command_priority()
+
+    refreshed = asyncio.run(backend.refresh_parameter_snapshot())
+
+    assert refreshed["status"] == "refreshed"
+    assert refreshed["snapshot"]["limits"] is not None
+    assert len(fake_serial.writes) == 18
+
+
+def test_axis_driver_parameter_refresh_defers_for_firmware_movement_or_queued_command(monkeypatch):
+    backend, fake_serial = _backend_and_serial_with_responses(_stopped_driver_responses())
+    asyncio.run(backend.connect())
+    assert asyncio.run(backend.refresh_parameter_snapshot())["snapshot"]["limits"] is not None
+    fake_serial.writes.clear()
+    az_motion = build_fc03_request(10, MOTION_STATE_REGISTER, 1)
+    fake_serial.responses[az_motion] = _fc03_response(10, 30)
+
+    deferred = asyncio.run(backend.refresh_parameter_snapshot())
+
+    assert deferred["status"] == "deferred" and deferred["snapshot"] is None
+    assert fake_serial.writes == [az_motion]
+    assert backend.get_parameter_snapshot()["limits"] is None
+    fake_serial.writes.clear()
+    fake_serial.responses.update(_stopped_driver_responses())
+    serial_write = fake_serial.write
+
+    def command_arrives(data):
+        asyncio.get_running_loop().call_soon(backend._mark_command_priority)
+        return serial_write(data)
+
+    monkeypatch.setattr(fake_serial, "write", command_arrives)
+    deferred = asyncio.run(backend.refresh_parameter_snapshot())
+    assert deferred["status"] == "deferred" and deferred["snapshot"] is None
+    assert fake_serial.writes == [az_motion]
+    assert backend.get_parameter_snapshot()["limits"] is None
+
+
+def test_axis_driver_parameter_refresh_failure_never_returns_old_values_as_success():
+    responses = _stopped_driver_responses()
+    backend, fake_serial = _backend_and_serial_with_responses(responses)
+    backend.config.command_timeout_s = 0.02
+    asyncio.run(backend.connect())
+    assert asyncio.run(backend.refresh_parameter_snapshot())["snapshot"]["limits"] is not None
+    backend._axis_failure_counts["EL"] = backend._FAILURE_THRESHOLD - 1
+    previous_failures = dict(backend._axis_failure_counts)
+    previous_firmware = backend.get_parameter_snapshot()["axes"]["EL"]["firmware"]
+    del fake_serial.responses[build_fc03_request(20, CCW_LIMIT_REGISTER, 1)]
+
+    failed = asyncio.run(backend.refresh_parameter_snapshot())
+
+    assert failed["status"] == "failed" and failed["snapshot"] is None
+    assert backend.get_parameter_snapshot()["axes"]["EL"]["firmware"] == previous_firmware
+    snapshot = backend.get_parameter_snapshot()
+    assert snapshot["limits"] is None
+    for axis in ("AZ", "EL"):
+        assert snapshot["axes"][axis]["registers"][CW_LIMIT_REGISTER]["value"] is None
+        assert snapshot["axes"][axis]["registers"][CCW_LIMIT_REGISTER]["value"] is None
+    assert backend.get_connection_state() == AntennaConnectionState.CONNECTED
+    assert backend._axis_failure_counts == previous_failures
+
+
+def test_axis_driver_parameter_refresh_never_combines_samples_across_reconnection(monkeypatch):
+    backend, fake_serial = _backend_and_serial_with_responses(_stopped_driver_responses())
+
+    async def simulate():
+        await backend.connect()
+        assert (await backend.refresh_parameter_snapshot())["snapshot"]["limits"] is not None
+        reconnect_task = None
+        write = fake_serial.write
+
+        async def reconnect():
+            await backend.disconnect()
+            fake_serial.is_open = True
+            await backend.connect()
+
+        def write_with_reconnect(data):
+            nonlocal reconnect_task
+            response = write(data)
+            if data == build_fc03_request(10, CW_LIMIT_REGISTER, 1) and reconnect_task is None:
+                reconnect_task = asyncio.create_task(reconnect())
+            return response
+
+        monkeypatch.setattr(fake_serial, "write", write_with_reconnect)
+        result = await backend.refresh_parameter_snapshot()
+        assert reconnect_task is not None
+        await reconnect_task
+        assert result["status"] == "deferred"
+        assert result["snapshot"] is None
+        snapshot = backend.get_parameter_snapshot()
+        assert snapshot["connected"] and snapshot["limits"] is None
+
+    asyncio.run(simulate())
+
+
+def test_axis_driver_forced_return_defers_limit_reads_and_allows_explicit_stop():
+    responses = _stopped_driver_responses()
+    responses[build_fc03_request(10, ENDSTOP_REGISTER, 1)] = _fc03_response(10, 3)
+    backend, fake_serial = _backend_and_serial_with_responses(responses)
+    backend.config.stop_reinforce_enabled = False
+    asyncio.run(backend.connect())
+    fake_serial.writes.clear()
+
+    refresh = asyncio.run(backend.refresh_parameter_snapshot())
+    assert refresh["status"] == "deferred" and refresh["snapshot"] is None
+    assert all(request[1] == 3 and int.from_bytes(request[2:4], "big") < CW_LIMIT_REGISTER for request in fake_serial.writes)
+    fake_serial.writes.clear()
+
+    with pytest.raises(AxisDriverForcedReturnError):
+        asyncio.run(backend.move_cw())
+    with pytest.raises(AxisDriverForcedReturnError):
+        asyncio.run(backend.manual_jog("az", "CCW", 300))
+    with pytest.raises(AxisDriverForcedReturnError):
+        asyncio.run(backend.set_az_speed(25))
+    assert fake_serial.writes == []
+
+    assert asyncio.run(backend.stop_az()) == 10
+    assert build_fc06_request(10, COMMAND_REGISTER, 10) in fake_serial.writes
+
+
+def test_axis_driver_queued_move_rechecks_forced_return_under_the_io_lock():
+    backend, fake_serial = _backend_and_serial()
+
+    async def simulate():
+        await backend.connect()
+        fake_serial.writes.clear()
+        async with backend._io_lock:
+            move = asyncio.create_task(backend.move_cw())
+            await asyncio.sleep(0)
+            request = build_fc03_request(10, ENDSTOP_REGISTER, 1)
+            fake_serial.responses[request] = _fc03_response(10, 3)
+            assert backend._read_register_locked(10, ENDSTOP_REGISTER) == 3
+        with pytest.raises(AxisDriverForcedReturnError):
+            await move
+        assert fake_serial.writes == [request]
+
+    asyncio.run(simulate())
+
+
+def test_axis_driver_forced_return_observed_during_confirmation_prevents_a_retry():
+    responses = _driver_responses()
+    responses[build_fc03_request(10, MOTION_STATE_REGISTER, 7)] = _fc03_block_response(
+        10, [30, 1, 32768, 3, 150, 2, 0],
+    )
+    backend, fake_serial = _backend_and_serial_with_responses(responses)
+    asyncio.run(backend.connect())
+    fake_serial.writes.clear()
+
+    with pytest.raises(AxisDriverForcedReturnError):
+        asyncio.run(backend.move_cw())
+
+    assert backend.get_forced_return_axes() == ("AZ",)
+    assert backend.telemetry.endstop_az == 1
+    assert fake_serial.writes.count(build_fc06_request(10, COMMAND_REGISTER, 100)) == 1
+    assert fake_serial.writes.count(build_fc06_request(10, COMMAND_TRIGGER_REGISTER, 1)) == 1
+
+    fake_serial.responses.update(_driver_responses())
+    asyncio.run(backend.get_status())
+    assert backend.get_forced_return_axes() == ()
+    fake_serial.writes.clear()
+    asyncio.run(backend.set_az_speed(25))
+    assert fake_serial.writes[0] == build_fc16_request(10, COMMAND_REGISTER, [10, 25])
 
 
 def test_axis_driver_single_register_status_mode_issues_individual_fc03_reads():

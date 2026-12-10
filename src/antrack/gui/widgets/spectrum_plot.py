@@ -41,6 +41,7 @@ class SpectrumPlotWidget(QWidget):
         self._pending_visible_span = 0.0
         self._pending_plot_width = 0
         self._power_unit = "db_per_bin"
+        self._full_scale = False
         self._bin_width_hz = 1.0
         self._max_visible_span_hz = None
         self._data_xrange = None
@@ -59,7 +60,7 @@ class SpectrumPlotWidget(QWidget):
         self._set_inactive_pos_label()
         self.plot = self.graphics.addPlot(row=1, col=0)
         self.plot.showGrid(x=True, y=True)
-        self.plot.setLabel("left", "Power (dBm)")
+        self.plot.setLabel("left", f"Power ({self._power_unit_label()})")
         self.plot.setLabel("bottom", "Frequency", units="Hz")
         self.plot.setClipToView(True)
         self.plot.setDownsampling(auto=True, mode="subsample")
@@ -125,7 +126,7 @@ class SpectrumPlotWidget(QWidget):
             self._hide_cursor_overlay()
             return
         mouse_point = self.plot.vb.mapSceneToView(pos)
-        unit_label = "dBm/Hz" if self._power_unit == "db_per_hz" else "dBm"
+        unit_label = self._power_unit_label()
         self.pos_label.setText(
             f"<span style='font-size: 12pt'>f={mouse_point.x() / 1e6:0.3f} MHz, P={mouse_point.y():0.3f} {unit_label}</span>"
         )
@@ -148,8 +149,12 @@ class SpectrumPlotWidget(QWidget):
         self.v_line.hide()
         self.h_line.hide()
 
+    def _power_unit_label(self) -> str:
+        base = "dBFS" if self._full_scale else "dBm"
+        return f"{base}/Hz" if self._power_unit == "db_per_hz" else base
+
     def _set_inactive_pos_label(self) -> None:
-        unit_label = "dBm/Hz" if self._power_unit == "db_per_hz" else "dBm"
+        unit_label = self._power_unit_label()
         self.pos_label.setText(
             "<span style='font-size: 12pt; color: #5a6670'>"
             f"f=---.--- MHz, P=---.--- {unit_label}"
@@ -167,7 +172,16 @@ class SpectrumPlotWidget(QWidget):
         if normalized == self._power_unit:
             return
         self._power_unit = normalized
-        self.plot.setLabel("left", "Power (dBm/Hz)" if normalized == "db_per_hz" else "Power (dBm)")
+        self.plot.setLabel("left", f"Power ({self._power_unit_label()})")
+        self._hide_cursor_overlay()
+
+    def set_power_reference(self, full_scale: bool) -> None:
+        """Use full-scale power labels for a normalized IQ source."""
+        if bool(full_scale) == self._full_scale:
+            return
+        self._full_scale = bool(full_scale)
+        self.plot.setLabel("left", f"Power ({self._power_unit_label()})")
+        self.clear_plot()
 
     def set_bin_width_hz(self, bin_width_hz: float) -> None:
         width_hz = float(max(1e-12, abs(float(bin_width_hz))))
@@ -428,6 +442,7 @@ class SpectrumPlotWidget(QWidget):
         self.curve.clear()
         self._last_xrange = None
         self._data_xrange = None
+        self._hide_cursor_overlay()
 
     def consume_profile_metrics(self) -> dict[str, float]:
         calls = int(self._profile_calls)

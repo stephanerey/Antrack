@@ -7,7 +7,7 @@ import struct
 import time
 
 import pyqtgraph as pg
-from PyQt5.QtCore import QIODevice, QSettings, QTimer, Qt, pyqtSignal
+from PyQt5.QtCore import QIODevice, QSignalBlocker, QTimer, Qt, pyqtSignal
 from PyQt5.QtGui import QFont
 from PyQt5.QtWidgets import (
     QCheckBox,
@@ -22,6 +22,7 @@ from PyQt5.QtWidgets import (
 )
 
 from antrack.gui.noise_measurement_state import NoiseMeasurementState
+from antrack.utils.qt_settings import open_qt_preferences
 
 try:
     from PyQt5.QtMultimedia import QAudio, QAudioDeviceInfo, QAudioFormat, QAudioOutput
@@ -255,13 +256,14 @@ class NoiseMeasurementWidget(QWidget):
         super().__init__(parent)
         self.logger = logger
         self.status_callback = status_callback
-        self._settings = QSettings("Antrack", "Antrack")
+        self._settings = open_qt_preferences()
         self._state = NoiseMeasurementState()
         self._audio_controller: _QtAudioToneManager | None = None
         self._test_tone_controller: _QtAudioToneManager | None = None
         self._latest_absolute_db: float | None = None
         self._latest_timestamp_s: float | None = None
         self._has_pending_measurement = False
+        self._absolute_unit = "dB"
         self._audio_backend_available = _QtAudioToneManager.backend_available()
         self._audio_error_message = ""
         self._audio_devices: list[dict[str, object]] = []
@@ -324,6 +326,20 @@ class NoiseMeasurementWidget(QWidget):
         self._state.clear_current()
         self._update_display_labels()
         self._apply_sound_target(None)
+
+    def reset_source(self, *, absolute_unit: str = "dB") -> None:
+        """Discard measurements and the reference from the previous source."""
+        if absolute_unit not in {"dB", "dBFS", "dBm"}:
+            raise ValueError(f"Unsupported noise power unit: {absolute_unit}")
+        self._absolute_unit = absolute_unit
+        self._state.set_relative_mode(False)
+        self._state.reference_absolute_db = None
+        self._state.clear_history()
+        self._state.reset_statistics()
+        self.clear_measurement()
+        self._update_plot_axis_label(force=True)
+        self._update_button_text()
+        self._refresh_plot(force=True)
 
     def _build_ui(self) -> None:
         root_layout = QVBoxLayout(self)
@@ -549,10 +565,13 @@ class NoiseMeasurementWidget(QWidget):
         self._refresh_plot(force=True)
 
     def _on_auto_scale_y_toggled(self, checked: bool) -> None:
+        self._settings.setValue("noise_monitor/auto_scale_y", bool(checked))
+        self._apply_scale_mode(checked)
+
+    def _apply_scale_mode(self, checked: bool) -> None:
         self._auto_scale_y = bool(checked)
         self.y_min_spin.setEnabled(not checked)
         self.y_max_spin.setEnabled(not checked)
-        self._settings.setValue("noise_monitor/auto_scale_y", bool(checked))
         self.plot.enableAutoRange(y=bool(checked))
         if not checked:
             self._apply_manual_y_range()
@@ -578,12 +597,14 @@ class NoiseMeasurementWidget(QWidget):
         device_id = self.audio_output_combo.itemData(index)
         if device_id is None:
             return
-        new_device_id = str(device_id)
+        if self._apply_audio_output(str(device_id)):
+            self._settings.setValue("noise_monitor/audio_device_id", self._selected_audio_device_id)
+            self._settings.setValue("noise_monitor/audio_device_label", self._selected_audio_label())
+
+    def _apply_audio_output(self, new_device_id: str) -> bool:
         if new_device_id == self._selected_audio_device_id:
-            return
+            return False
         self._selected_audio_device_id = new_device_id
-        self._settings.setValue("noise_monitor/audio_device_id", new_device_id)
-        self._settings.setValue("noise_monitor/audio_device_label", self._selected_audio_label())
         self._audio_error_message = ""
         self._stop_test_tone()
         if self.logger is not None:
@@ -592,6 +613,31 @@ class NoiseMeasurementWidget(QWidget):
             self._restart_sound_for_selected_device()
         self._update_audio_status_label()
         self._update_button_text()
+        return True
+
+    def audio_output_choices(self) -> tuple[tuple[str, str], ...]:
+        return tuple((str(entry["id"]), str(entry["label"])) for entry in self._audio_devices)
+
+    def apply_saved_preferences(self, values: dict[str, object]) -> None:
+        self._settings.sync()
+        if any(key in values for key in ("noise_monitor/auto_scale_y", "noise_monitor/y_min", "noise_monitor/y_max")):
+            minimum, maximum = self._last_valid_y_range
+            minimum = float(values.get("noise_monitor/y_min", minimum))
+            maximum = float(values.get("noise_monitor/y_max", maximum))
+            self._last_valid_y_range = (minimum, maximum)
+            checked = bool(values.get("noise_monitor/auto_scale_y", self._auto_scale_y))
+            with QSignalBlocker(self.y_min_spin), QSignalBlocker(self.y_max_spin), QSignalBlocker(self.auto_scale_y_checkbox):
+                self.y_min_spin.setValue(minimum)
+                self.y_max_spin.setValue(maximum)
+                self.auto_scale_y_checkbox.setChecked(checked)
+            self._apply_scale_mode(checked)
+        if "noise_monitor/audio_device_id" in values:
+            device_id = str(values["noise_monitor/audio_device_id"])
+            index = self.audio_output_combo.findData(device_id)
+            if index >= 0:
+                with QSignalBlocker(self.audio_output_combo):
+                    self.audio_output_combo.setCurrentIndex(index)
+                self._apply_audio_output(device_id)
 
     def _on_refresh_audio_clicked(self) -> None:
         self._stop_test_tone()
@@ -728,11 +774,12 @@ class NoiseMeasurementWidget(QWidget):
 
     def _update_display_labels(self) -> None:
         absolute_db = self._state.current_absolute_db
-        self.absolute_value_label.setText("--" if absolute_db is None else f"{absolute_db:.2f} dB")
+        self.absolute_value_label.setText("--" if absolute_db is None else f"{absolute_db:.2f} {self._absolute_unit}")
         relative_db = self._state.relative_db
         self.relative_value_label.setText("--" if relative_db is None else f"{relative_db:+.2f} dB")
         reference_db = self._state.reference_absolute_db
-        self.reference_value_label.setText("Reference: --" if reference_db is None else f"Reference: {reference_db:.2f} dB")
+        reference_label = "Reference: --" if reference_db is None else f"Reference: {reference_db:.2f} {self._absolute_unit}"
+        self.reference_value_label.setText(reference_label)
 
     def _update_statistics_plot_items(self) -> None:
         statistics = self._state.statistics()
@@ -753,7 +800,10 @@ class NoiseMeasurementWidget(QWidget):
             self.statistics_max_marker.setData(
                 [float(statistics["max_timestamp"])], [maximum]
             )
-            self.statistics_text.setText(f"Min {minimum:.2f}   Mean {mean:.2f}   Max {maximum:.2f} dB")
+            unit = "dB" if self._state.relative_mode else self._absolute_unit
+            self.statistics_text.setText(
+                f"Min {minimum:.2f}   Mean {mean:.2f}   Max {maximum:.2f} {unit}"
+            )
         view_range = self.plot.getViewBox().viewRange()
         self.statistics_text.setPos(float(view_range[0][0]), float(view_range[1][1]))
 
@@ -795,12 +845,13 @@ class NoiseMeasurementWidget(QWidget):
         self.plot.setXRange(now_s - self._state.current_window_s, now_s, padding=0.0)
         self._update_statistics_plot_items()
 
-    def _update_plot_axis_label(self) -> None:
+    def _update_plot_axis_label(self, *, force: bool = False) -> None:
         new_mode = "relative" if self._state.relative_mode else "absolute"
-        if new_mode == self._axis_mode:
+        if new_mode == self._axis_mode and not force:
             return
         self._axis_mode = new_mode
-        self.plot.setLabel("left", "Relative Noise (dB)" if new_mode == "relative" else "Noise Power (dB)")
+        label = "Relative Noise (dB)" if new_mode == "relative" else f"Noise Power ({self._absolute_unit})"
+        self.plot.setLabel("left", label)
 
     def _sound_driver_value(self) -> float | None:
         if self._state.relative_mode:

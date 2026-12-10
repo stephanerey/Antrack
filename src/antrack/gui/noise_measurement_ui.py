@@ -40,6 +40,8 @@ class NoiseMeasurementUiMixin:
             logger=self.logger.getChild("NoiseMeasurement"),
             status_callback=lambda message, duration_ms=3000: self.status_bar.showMessage(message, duration_ms),
         )
+        if getattr(self, "_sdr_full_scale", False):
+            self.noise_measurement_widget.reset_source(absolute_unit="dBFS")
         self.noise_measurement_widget.monitorToggled.connect(self._set_noise_measurement_active)
         root_layout.addWidget(self.noise_measurement_widget)
         self._noise_measurement_update_timer = QTimer(self.tab_noise_measurement)
@@ -80,7 +82,10 @@ class NoiseMeasurementUiMixin:
         self._noise_measurement_measurement_dirty = False
         metrics = getattr(self, "_sdr_last_absolute_metrics", None)
         if not metrics:
-            if not bool(getattr(getattr(self, "sdr_client", None), "running", False)):
+            if (
+                not bool(getattr(getattr(self, "sdr_client", None), "running", False))
+                or (getattr(self, "_sdr_remote_rf", False) and not getattr(self, "_sdr_udp_receiving", False))
+            ):
                 widget.clear_measurement()
             return
         value_db = metrics.get("integrated_db")

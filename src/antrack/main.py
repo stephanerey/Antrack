@@ -2,6 +2,9 @@
 # Author : Stephane Rey
 # Date   : 07.07.2023
 
+import argparse
+import json
+import os
 from pathlib import Path
 import sys
 
@@ -14,65 +17,98 @@ from antrack.app_info import display_version
 import logging
 from logging.handlers import TimedRotatingFileHandler
 from PyQt5.QtWidgets import QApplication, QMessageBox
-from PyQt5.QtCore import QTimer
+from PyQt5.QtCore import QLocale
 
 from antrack.core.antenna.config import load_antenna_connection_config
 from antrack.threading_utils.thread_manager import ThreadManager
 from antrack.tracking.tracking_manager import TrackingManager
-from antrack.utils.paths import get_log_file, get_logs_dir
+from antrack.utils.paths import (
+    get_log_file,
+    get_logs_dir,
+    initialize_user_profile,
+    migrate_legacy_installation,
+)
 from antrack.utils.settings_loader import load_settings, resolve_settings_path
 from antrack.gui.main_ui import MainUi
-
-# Configuration du logging (console + fichier tournant quotidien, conservation 7 jours)
-log_dir = get_logs_dir()
-log_dir.mkdir(parents=True, exist_ok=True)
-log_file = get_log_file()
-
-root_logger = logging.getLogger()
-root_logger.setLevel(logging.INFO)
-
-# Nettoyer d'éventuels handlers déjà présents (si basicConfig a été appelé ailleurs)
-if root_logger.handlers:
-    for h in list(root_logger.handlers):
-        root_logger.removeHandler(h)
-
-console_handler = logging.StreamHandler(sys.stdout)
-console_handler.setLevel(logging.INFO)
-console_handler.setFormatter(logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
-
-file_handler = TimedRotatingFileHandler(
-    str(log_file),
-    when="D",
-    interval=1,
-    backupCount=7,
-    encoding="utf-8",
-    utc=False,
-)
-file_handler.setLevel(logging.INFO)
-file_handler.setFormatter(logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
-
-root_logger.addHandler(console_handler)
-root_logger.addHandler(file_handler)
+from antrack.gui.theme import apply_theme
 
 logger = logging.getLogger("main")
 
 
-def main() -> int:
-    app_version = display_version()
-    logger.info(
-        "\n"
-        "================================================\n"
-        f"Démarrage de l'application Antenna Noise Tracker {app_version}\n"
-        "================================================"
+def _configure_logging() -> None:
+    get_logs_dir().mkdir(parents=True, exist_ok=True)
+    root_logger = logging.getLogger()
+    root_logger.setLevel(logging.INFO)
+    formatter = logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+    file_handler = TimedRotatingFileHandler(
+        get_log_file(), when="D", interval=1, backupCount=7, encoding="utf-8",
     )
-    logger.info(f"Version application: {app_version}")
+    file_handler.setFormatter(formatter)
+    root_logger.addHandler(file_handler)
+    if sys.stdout is not None:
+        console = logging.StreamHandler(sys.stdout)
+        console.setFormatter(formatter)
+        root_logger.addHandler(console)
 
+
+def _report_operation(report_path: Path | None, payload: dict) -> None:
+    report = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    if report_path is not None:
+        report_path.write_text(report, encoding="utf-8")
+    elif sys.stdout is not None:
+        print(report, end="")
+
+
+def _import_legacy(source: Path, report_path: Path | None) -> int:
+    try:
+        result = migrate_legacy_installation(source)
+    except (OSError, ValueError, RuntimeError) as exc:
+        _report_operation(report_path, {"ok": False, "error": str(exc)})
+        return 1
+    _report_operation(report_path, {
+        "ok": True,
+        "profile": str(result.profile),
+        "copied": result.copied,
+        "preserved": result.preserved,
+    })
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Antenna Noise Tracker")
+    parser.add_argument("--settings", type=Path, help="Path to the Antrack configuration file")
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--import-legacy", type=Path, help="Import missing files from a previous Antrack installation")
+    operation.add_argument("--verify-install", action="store_true", help="Check the installed Qt and scientific runtime")
+    parser.add_argument("--report", type=Path, help="Write the maintenance result to a JSON file")
+    args, qt_args = parser.parse_known_args(sys.argv[1:])
+    if args.import_legacy is not None:
+        return _import_legacy(args.import_legacy, args.report)
+    if args.verify_install:
+        try:
+            from antrack.installation_check import check_installation
+
+            initialize_user_profile()
+            report = check_installation(qt_args)
+        except Exception as exc:
+            _report_operation(args.report, {"ok": False, "error": str(exc)})
+            return 1
+        _report_operation(args.report, report)
+        return 0
+    if args.report is not None:
+        parser.error("--report requires --import-legacy or --verify-install")
+
+    app_version = display_version()
     app = None
     thread_manager = None
 
     try:
-        # Settings
-        settings_path = resolve_settings_path()
+        initialize_user_profile()
+        _configure_logging()
+        logger.info("Starting Antenna Noise Tracker %s", app_version)
+        settings_path = resolve_settings_path(args.settings)
+        if args.settings is not None:
+            os.environ["ANTRACK_CONFIG_PATH"] = str(settings_path)
         logger.info(f"Chargement des paramètres depuis: {settings_path}")
         settings = load_settings(settings_path)
         logger.info("Paramètres chargés avec succès")
@@ -88,8 +124,10 @@ def main() -> int:
         )
 
         # Qt app
-        app = QApplication(sys.argv)
+        QLocale.setDefault(QLocale(QLocale.English, QLocale.UnitedStates))
+        app = QApplication([sys.argv[0], *qt_args])
         app.setApplicationName("Antenna Noise Tracker")
+        apply_theme(app)
 
         # Thread manager
         thread_manager = ThreadManager(max_workers=max_workers)
@@ -98,7 +136,10 @@ def main() -> int:
 
         # UI
         ui = MainUi(thread_manager=thread_manager, settings=settings)
-        ui.show()
+        if ui._application_settings.start_minimized:
+            ui.showMinimized()
+        else:
+            ui.show()
         logger.info("Interface graphique initialisée")
 
         exit_code = app.exec_()
@@ -117,9 +158,9 @@ def main() -> int:
 
         QMessageBox.critical(
             None,
-            "Erreur de démarrage",
-            f"L'application n'a pas pu démarrer correctement: {str(e)}\n\n"
-            "Veuillez consulter les logs pour plus de détails."
+            "Startup Error",
+            f"Antrack could not start: {e}\n\n"
+            "See the application log for details."
         )
 
         # Best-effort cleanup

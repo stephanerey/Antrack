@@ -46,23 +46,19 @@ def test_horizons_catalog_parser_excludes_simulations_and_debris():
     assert targets == {"voyager 1": ("Voyager 1", "-31")}
 
 
-def test_horizons_track_parser_and_ra_wrap_interpolation(tmp_path):
-    client = HorizonsSpacecraftClient(str(tmp_path))
+def test_horizons_track_parser_and_ra_wrap_interpolation(tmp_path, monkeypatch):
+    client = HorizonsSpacecraftClient(str(tmp_path), target_aliases={"Test Probe": "-999"})
     result = """
 $$SOE
 2460000.500000000, , ,   359.00000,   10.00000,
 2460000.500694444, , ,     1.00000,   12.00000,
 $$EOE
     """
-    rows = client._parse_track_result(result)
-    client._targets = {"test probe": ("Test Probe", "-999")}
-    client._tracks["-999"] = rows
-    client._track_path("-999").touch()
-
     midpoint = datetime.fromtimestamp(
         ((2460000.500347222 - 2440587.5) * 86400.0),
         tz=timezone.utc,
     )
+    monkeypatch.setattr(client, "_request", lambda _params: result)
     ra_hours, dec_degrees = client.radec_at("Test Probe", midpoint)
 
     assert ra_hours == pytest.approx(0.0, abs=1e-5)

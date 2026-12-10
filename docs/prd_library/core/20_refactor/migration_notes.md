@@ -12,9 +12,7 @@ Track breaking changes and how to migrate.
 
 ## Anticipated migration points
 - imports from old monolithic GUI code to extracted UI modules
-- gradual architecture naming cleanup from legacy powermeter wording toward instrument wording
 - possible move of some calibration orchestration out of `main_ui.py`
-- later replacement of the old powermeter path by the SDR path in the future feature phase
 
 ## Rules
 - record every non-trivial import move here once implementation starts
@@ -29,10 +27,9 @@ Track breaking changes and how to migrate.
   - `src/antrack/gui/instrument_ui.py`
   - `src/antrack/gui/diagnostics_ui.py`
   - `src/antrack/gui/ui_styles.py`
-- Transitional compatibility remains in the instrument path:
+- Transitional compatibility was introduced in the instrument path:
   - `InstrumentUiMixin` uses instrument-oriented entry points (`setup_instrument_ui`, `start_instrument_read`).
-  - A compatibility alias keeps the existing powermeter backend and widget names working for now.
-  - Removal condition: replace the powermeter backend/widgets during the future SDR phase.
+  - A compatibility alias kept the existing powermeter backend and widget names working until the serial integration was retired.
 - Shutdown handling was tightened in `MainUi.closeEvent` to stop polling/ephemeris work before GUI teardown.
 - No `.ui` redesign was required for this phase.
 
@@ -54,3 +51,8 @@ Track breaking changes and how to migrate.
   - jog buttons drive the antenna only while pressed
   - manual goto reuses the fixed-position controller
 - `main_3.ui` is now the active main-window layout loaded by `MainUi`.
+
+## Serial Powermeter retirement
+
+- The serial Powermeter client, Qt wrapper, controls and settings have been retired. Use the SDR and Noise Monitor measurement paths.
+- Settings hides any legacy `[POWERMETER]` section in external files. Saving another setting preserves the legacy section so existing personal configuration files can still be opened as-is.

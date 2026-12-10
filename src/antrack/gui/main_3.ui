@@ -6,7 +6,7 @@
    <rect>
     <x>0</x>
     <y>0</y>
-    <width>1398</width>
+    <width>1480</width>
     <height>1089</height>
    </rect>
   </property>
@@ -225,15 +225,18 @@
          <widget class="QLabel" name="label_date">
           <property name="geometry">
            <rect>
-            <x>90</x>
-            <y>20</y>
-            <width>111</width>
+            <x>68</x>
+            <y>19</y>
+            <width>160</width>
             <height>20</height>
            </rect>
           </property>
           <property name="font">
            <font>
-            <pointsize>10</pointsize>
+            <family>Arial</family>
+            <pointsize>12</pointsize>
+            <weight>75</weight>
+            <bold>true</bold>
            </font>
           </property>
           <property name="text">
@@ -246,15 +249,18 @@
          <widget class="QLabel" name="label_local_time">
           <property name="geometry">
            <rect>
-            <x>120</x>
-            <y>40</y>
-            <width>101</width>
-            <height>21</height>
+            <x>68</x>
+            <y>39</y>
+            <width>160</width>
+            <height>28</height>
            </rect>
           </property>
           <property name="font">
            <font>
-            <pointsize>12</pointsize>
+            <family>Arial</family>
+            <pointsize>15</pointsize>
+            <weight>75</weight>
+            <bold>true</bold>
            </font>
           </property>
           <property name="autoFillBackground">
@@ -270,7 +276,7 @@
            <string>00:00:00</string>
           </property>
           <property name="alignment">
-           <set>Qt::AlignCenter</set>
+           <set>Qt::AlignRight|Qt::AlignTrailing|Qt::AlignVCenter</set>
           </property>
          </widget>
         </widget>
@@ -801,6 +807,12 @@
              </item>
              <item>
               <widget class="QGroupBox" name="groupBox_AntennaControl">
+               <property name="minimumSize">
+                <size>
+                 <width>0</width>
+                 <height>187</height>
+                </size>
+               </property>
                <property name="font">
                 <font>
                  <pointsize>10</pointsize>
@@ -825,11 +837,18 @@
                <widget class="QPushButton" name="pushButton_antenna_manual">
                 <property name="geometry">
                  <rect>
-                  <x>110</x>
+                  <x>96</x>
                   <y>20</y>
-                  <width>121</width>
-                  <height>21</height>
+                  <width>145</width>
+                  <height>24</height>
                  </rect>
+                </property>
+                <property name="font">
+                 <font>
+                  <pointsize>10</pointsize>
+                  <weight>75</weight>
+                  <bold>true</bold>
+                 </font>
                 </property>
                 <property name="text">
                  <string>Emergency Stop</string>
@@ -839,16 +858,13 @@
                 <property name="geometry">
                  <rect>
                   <x>0</x>
-                  <y>40</y>
+                  <y>46</y>
                   <width>241</width>
                   <height>41</height>
                  </rect>
                 </property>
                 <property name="frameShape">
-                 <enum>QFrame::StyledPanel</enum>
-                </property>
-                <property name="frameShadow">
-                 <enum>QFrame::Raised</enum>
+                 <enum>QFrame::NoFrame</enum>
                 </property>
                 <widget class="QLineEdit" name="lineEdit_elevation_goto_pos">
                  <property name="geometry">
@@ -940,10 +956,7 @@
                  </rect>
                 </property>
                 <property name="frameShape">
-                 <enum>QFrame::StyledPanel</enum>
-                </property>
-                <property name="frameShadow">
-                 <enum>QFrame::Raised</enum>
+                 <enum>QFrame::NoFrame</enum>
                 </property>
                 <widget class="QLabel" name="label_LocalTime_15">
                  <property name="geometry">
@@ -979,7 +992,7 @@
                  </property>
                 <property name="font">
                   <font>
-                   <pointsize>7</pointsize>
+                   <pointsize>6</pointsize>
                   </font>
                  </property>
                  <property name="text">
@@ -997,7 +1010,7 @@
                  </property>
                 <property name="font">
                   <font>
-                   <pointsize>7</pointsize>
+                   <pointsize>6</pointsize>
                   </font>
                  </property>
                  <property name="text">
@@ -1012,6 +1025,9 @@
                    <width>41</width>
                    <height>20</height>
                   </rect>
+                 </property>
+                 <property name="alignment">
+                  <set>Qt::AlignCenter</set>
                  </property>
                 </widget>
                 <widget class="QPushButton" name="pushButton_antenna_manual_up">
@@ -1041,6 +1057,9 @@
                    <width>41</width>
                    <height>20</height>
                   </rect>
+                 </property>
+                 <property name="alignment">
+                  <set>Qt::AlignCenter</set>
                  </property>
                 </widget>
                 <widget class="QLabel" name="label_LocalTime_17">
@@ -1195,14 +1214,14 @@
                <widget class="QPushButton" name="pushButton_antenna_track">
                 <property name="geometry">
                  <rect>
-                  <x>160</x>
-                  <y>30</y>
-                  <width>71</width>
-                  <height>21</height>
+                  <x>43</x>
+                  <y>50</y>
+                  <width>154</width>
+                  <height>33</height>
                  </rect>
                 </property>
                 <property name="text">
-                 <string>Track</string>
+                 <string>Start Tracking</string>
                 </property>
                </widget>
                <widget class="QLabel" name="label_LocalTime_11">

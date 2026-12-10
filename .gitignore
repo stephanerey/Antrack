@@ -33,3 +33,6 @@ src/data/**/*.bsp
 src/data/**/*.bsp.*
 src/data/**/*.lbl
 src/data/spacecrafts/horizons_cache/
+# SR local authentication state
+.playwright/.auth/
+docs/codex/upgrade_backups/

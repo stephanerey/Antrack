@@ -1,0 +1,33 @@
+# Windows x64 build environment for CPython 3.12.10.
+# Install all entries together with --no-deps to keep the frozen inputs pinned.
+altgraph==0.17.5
+certifi==2026.11.20
+colorama==0.4.6
+contourpy==1.4.0
+cycler==0.12.1
+fonttools==4.69.1
+jplephem==2.24
+kiwisolver==1.5.1
+matplotlib==3.11.2
+numpy==2.5.5
+packaging==26.4
+pandas==2.3.3
+pefile==2024.8.26
+pillow==13.0.0
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.8
+pyparsing==3.3.3
+PyQt5==5.15.11
+PyQt5-Qt5==5.15.2
+PyQt5-sip==12.20.1
+pyqtgraph==0.14.0
+pyserial==3.5
+python-dateutil==4.0.0
+pytz==2026.6
+pywin32-ctypes==0.2.3
+qasync==0.28.0
+setuptools==84.0.0
+sgp4==2.27
+skyfield==1.55
+spiceypy==8.4.0
+tzdata==2026.6

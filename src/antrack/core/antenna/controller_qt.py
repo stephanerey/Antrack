@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import TimeoutError as FutureTimeoutError
 import logging
+from time import monotonic
 from types import SimpleNamespace
 
 from PyQt5.QtCore import QObject, pyqtSignal
@@ -21,6 +22,8 @@ from antrack.core.antenna.types import (
 from antrack.core.axis.axis_server_backend import AxisServerBackend
 from antrack.core.axis.axis_driver_backend import AxisDriverBackend
 from antrack.core.pstrotator.pstrotator_backend import PstRotatorBackend
+from antrack.core.telemetry import TelemetryJournal, publish_motion_command
+from antrack.tracking.axis_limits import effective_axis_limits
 
 
 class AntennaControllerQt(QObject):
@@ -44,10 +47,12 @@ class AntennaControllerQt(QObject):
         loop_name: str = "AntennaCoreLoop",
         polling_intervals: tuple[float, float] = (0.2, 1.0),
         position_offsets: tuple[float, float] = (0.0, 0.0),
+        telemetry: TelemetryJournal | None = None,
     ) -> None:
         super().__init__()
         self.backend = backend
         self.thread_manager = thread_manager
+        self._telemetry = telemetry
         self.loop_name = loop_name
         self.logger = logging.getLogger("AntennaController")
         self.polling_intervals = polling_intervals
@@ -93,6 +98,7 @@ class AntennaControllerQt(QObject):
         thread_manager,
         *,
         mode: str | AntennaConnectionMode | None = None,
+        telemetry: TelemetryJournal | None = None,
     ) -> "AntennaControllerQt":
         config = load_antenna_connection_config(settings)
         if mode is not None:
@@ -104,6 +110,7 @@ class AntennaControllerQt(QObject):
             thread_manager=thread_manager,
             polling_intervals=polling,
             position_offsets=load_position_offsets(settings),
+            telemetry=telemetry,
         )
 
     @property
@@ -167,6 +174,22 @@ class AntennaControllerQt(QObject):
         payload = self.backend.snapshot().to_dict()
         payload["antenna"] = self.get_antenna_telemetry()
         return payload
+
+    def get_axis_driver_parameters(self) -> dict | None:
+        """Return the current AxisDriver parameter cache without bus traffic."""
+        if isinstance(self.backend, AxisDriverBackend):
+            return self.backend.get_parameter_snapshot()
+        return None
+
+    def get_effective_axis_limits(self, settings):
+        """Return the selected travel and forbidden sectors without consulting the bus."""
+        return effective_axis_limits(settings, self.get_axis_driver_parameters())
+
+    def refresh_axis_driver_parameters(self):
+        """Queue a read-only AxisDriver parameter refresh on the antenna loop."""
+        if isinstance(self.backend, AxisDriverBackend):
+            return self.thread_manager.submit_coro(self.loop_name, self.backend.refresh_parameter_snapshot)
+        return None
 
     def get_antenna_telemetry(self) -> dict:
         self._refresh_from_backend()
@@ -333,6 +356,8 @@ class AntennaControllerQt(QObject):
         return self._submit_manual_command(
             f"jog_{axis_name}_{direction_name.lower()}",
             lambda: self.backend.manual_jog(axis_name, direction_name, speed),
+            axis=axis_name,
+            requested_speed=speed,
         )
 
     def stop_manual_axis_async(self, axis: str):
@@ -346,7 +371,7 @@ class AntennaControllerQt(QObject):
             self.axis_status["elevation"] = "STOP"
         else:
             raise ValueError(f"Unsupported manual axis: {axis!r}")
-        return self._submit_manual_command(f"stop_{axis_name}", coro_factory)
+        return self._submit_manual_command(f"stop_{axis_name}", coro_factory, axis=axis_name)
 
     def emergency_stop_async(self):
         """Queue an unconditional stop request for both antenna axes."""
@@ -355,10 +380,29 @@ class AntennaControllerQt(QObject):
         self.axis_status["elevation"] = "STOP"
         return self._submit_manual_command("emergency_stop", self.backend.stop_all)
 
-    def _submit_manual_command(self, command_name: str, coro_factory):
+    def _submit_manual_command(self, command_name: str, coro_factory, *, axis=None, requested_speed=None):
         if not getattr(self, "thread_manager", None):
             raise RuntimeError("ThreadManager is required for antenna controller operations")
-        future = self.thread_manager.submit_coro(self.loop_name, coro_factory)
+        journal = self._telemetry
+
+        async def record_command():
+            started = monotonic()
+            result = None
+            error_type = None
+            try:
+                result = await coro_factory()
+                return result
+            except BaseException as exc:
+                error_type = type(exc).__name__
+                raise
+            finally:
+                publish_motion_command(
+                    journal, "manual", command_name,
+                    backend=self.backend_name, started_monotonic_s=started,
+                    result=result, error_type=error_type, axis=axis, requested_speed=requested_speed,
+                )
+
+        future = self.thread_manager.submit_coro(self.loop_name, record_command if journal is not None else coro_factory)
 
         def command_done(completed_future) -> None:
             try:

@@ -1,9 +1,13 @@
 from antrack.core.antenna.operational_status import (
+    AxisEndstopState,
     AxisIndexState,
     AxisOperationalState,
+    decode_axis_endstop_state,
     decode_axis_index_state,
     decode_axis_operational_status,
     evaluate_tracking_permission,
+    is_axis_endstop_active,
+    is_axis_forced_return,
     status_stale_timeout,
 )
 from antrack.gui.connection_ui import ConnectionUiMixin
@@ -48,6 +52,27 @@ def test_axis_operational_status_decodes_normal_alarm_and_unknown():
     assert _status("AZ", modbus=2).state == AxisOperationalState.UNKNOWN
     assert _status("EL", updated=90.0).state == AxisOperationalState.UNKNOWN
     assert _status("EL", alarm=None).state == AxisOperationalState.UNKNOWN
+
+
+def test_endstop_codes_distinguish_normal_reached_and_firmware_recovery():
+    assert [decode_axis_endstop_state(code) for code in (0, 1, 2, 3, 4, True, None)] == [
+        AxisEndstopState.OFF, AxisEndstopState.MONITORING, AxisEndstopState.REACHED,
+        AxisEndstopState.FORCED_RETURN, AxisEndstopState.UNKNOWN, AxisEndstopState.UNKNOWN, AxisEndstopState.UNKNOWN,
+    ]
+    assert is_axis_endstop_active(2) and not is_axis_endstop_active(3)
+    assert is_axis_forced_return(3) and not is_axis_forced_return(2)
+    assert _status("AZ", endstop=4).state == AxisOperationalState.UNKNOWN
+    assert _status("AZ", endstop=3).state == AxisOperationalState.RECOVERING
+
+
+def test_recovery_does_not_hide_other_axis_alarm_and_is_preserved_on_stale_readback():
+    el_reached = _status("EL", endstop=2)
+    for az_recovering in (_status("AZ", endstop=3), _status("AZ", endstop=3, updated=90.0)):
+        permission = _permission(AxisIndexState.INDEXED, AxisIndexState.INDEXED, az_recovering, el_reached)
+        assert not permission.allowed
+        assert permission.forced_return_axes == ("AZ",)
+        assert any("AZ" in reason and "forced return" in reason for reason in permission.reasons)
+        assert "EL axis alarm: Endstop active (raw code 2)" in permission.reasons
 
 
 def test_axis_index_state_requires_fresh_status_and_session_reference():
@@ -146,7 +171,7 @@ def test_connection_ui_rejects_out_of_order_status_payloads():
 
 
 def test_central_start_gate_rejects_internal_tracking_start():
-    class Harness:
+    class Harness(TrackingUiMixin):
         _auto_restart_tracking = True
 
         def __init__(self):
@@ -159,7 +184,7 @@ def test_central_start_gate_rejects_internal_tracking_start():
 
     harness = Harness()
 
-    TrackingUiMixin._start_tracker_when_ready(harness)
+    harness._start_tracker_when_ready()
 
     assert harness.validations == 1
     assert harness._auto_restart_tracking is False

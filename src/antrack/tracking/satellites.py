@@ -10,6 +10,7 @@ from typing import Dict, Optional, Iterable, List, Tuple
 from urllib.request import urlopen
 
 from skyfield.api import Loader, EarthSatellite
+from skyfield.iokit import parse_tle_file
 try:
     import certifi
 except Exception:  # pragma: no cover - certifi is normally provided with skyfield
@@ -53,6 +54,8 @@ class TLERepository:
         self.by_group: Dict[str, List[EarthSatellite]] = {}  # ← NEW
         self._next_refresh = datetime.min
         self._lock = threading.Lock()
+        self._disk_cache_lock = threading.Lock()
+        self._disk_indexes = {}
 
     # ----- config -----
     def set_groups(self, groups: Iterable[str]):
@@ -148,13 +151,17 @@ class TLERepository:
     # ----- resolve -----
     def resolve(self, query: str) -> Optional[EarthSatellite]:
         self.refresh_if_due()
+        return self._resolve_in_indexes(query, self.by_norad, self.by_name)
+
+    @staticmethod
+    def _resolve_in_indexes(query: str, by_norad, by_name) -> Optional[EarthSatellite]:
         if not query:
             return None
 
         # NORAD ?
         try:
             norad = int(str(query).strip())
-            sat = self.by_norad.get(norad)
+            sat = by_norad.get(norad)
             if sat:
                 return sat
         except Exception:
@@ -163,20 +170,54 @@ class TLERepository:
         q = _norm_name(query)
 
         # exact first
-        sat = self.by_name.get(q)
+        sat = by_name.get(q)
         if sat:
             return sat
 
         # contains fallback
         pat = re.sub(r"\s+", " ", q)
-        for name, sat in self.by_name.items():
+        for name, sat in by_name.items():
             if pat in name:
                 return sat
 
         return None
 
+    def _file_indexes(self, group: str):
+        """Read a cached TLE file directly without taking the refresh lock."""
+        path = Path(self.tle_dir) / f"celestrak_{group}.tle"
+        try:
+            modified = path.stat().st_mtime_ns
+        except OSError:
+            return {}, {}
+        with self._disk_cache_lock:
+            previous = self._disk_indexes.get(group)
+            if previous is not None and previous[0] == modified:
+                return previous[1:]
+            try:
+                with path.open("rb") as handle:
+                    satellites = list(parse_tle_file(handle))
+            except (OSError, ValueError):
+                return {}, {}
+            by_norad = {int(satellite.model.satnum): satellite for satellite in satellites}
+            by_name = {_norm_name(satellite.name): satellite for satellite in satellites}
+            self._disk_indexes[group] = (modified, by_norad, by_name)
+            return by_norad, by_name
+
+    def resolve_cached(self, query: str) -> Optional[EarthSatellite]:
+        satellite = self._resolve_in_indexes(query, self.by_norad, self.by_name)
+        if satellite is not None:
+            return satellite
+        for group in self.groups:
+            if group not in self.by_group:
+                satellite = self._resolve_in_indexes(query, *self._file_indexes(group))
+                if satellite is not None:
+                    return satellite
+        return None
+
     # ----- listing -----
-    def list_groups(self) -> List[str]:
+    def list_groups(self, *, cached_only: bool = False) -> List[str]:
+        if cached_only:
+            return list(self.groups)
         self.refresh_if_due()
         # ne retourne que les groupes réellement chargés
         return list(self.by_group.keys())
@@ -184,15 +225,21 @@ class TLERepository:
     def list_satellites(
         self,
         group: Optional[str] = None,
-        sort_by: str = "name"
+        sort_by: str = "name",
+        *,
+        cached_only: bool = False,
     ) -> List[Tuple[str, int]]:
         """
         Retourne [(name, norad), ...] pour un groupe donné, ou toute la base si group=None.
         """
-        self.refresh_if_due()
+        if not cached_only:
+            self.refresh_if_due()
         sats: List[EarthSatellite] = []
         if group:
-            sats = list(self.by_group.get(group, []))
+            if group in self.by_group:
+                sats = self.by_group[group]
+            elif cached_only and group in self.groups:
+                sats = list(self._file_indexes(group)[0].values())
         else:
             # concat de tous les groupes (peut dupliquer des objets identiques selon flux → on déduplique par NORAD)
             seen = set()

@@ -6,11 +6,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional, Tuple
 import math
+import threading
 import time
 import logging
 
-from antrack.core.antenna.operational_status import is_axis_endstop_active
+from antrack.core.antenna.operational_status import antenna_forced_return_axes, is_axis_endstop_active
 from antrack.core.axis.axis_client import AxisStatus
+from antrack.tracking.axis_limits import guarded_axis_errors
+from antrack.tracking.pass_trackability import PreviewLimits
 from antrack.tracking.tracking_diagnostics import (
     TrackingDiagnosticsSession,
     compute_reaction_latency,
@@ -21,7 +24,6 @@ from antrack.tracking.tracking_diagnostics import (
 from antrack.tracking.motion_constraints import (
     constrained_azimuth_error,
     constrained_elevation_error,
-    parse_forbidden_ranges,
 )
 from antrack.tracking.motion_refresh import (
     configured_move_refresh_interval,
@@ -98,27 +100,44 @@ class TrackedObject:
         self.scan_offset_el_deg: float = 0.0
         self.scan_probe_offset_az_deg: float = 0.0
         self.scan_probe_offset_el_deg: float = 0.0
-        self.distance_km: float = 0.0
+        self.distance_km: float | None = None
         self.ra_set: Ra = Ra()
         self.dec_set: Dec = Dec()
         self.ra_error: Ra = Ra()
         self.dec_error: Dec = Dec()
-        self.distance_au: float = 0.0
+        self.distance_au: float | None = None
 
 
 # --- Tracking controller ---
+class _TrackingStepCancelled(BaseException):
+    """Unwind an obsolete step past the controller error handlers."""
+
+
 class Tracker:
     """
     Non-blocking tracking loop executed in a QThread (via ThreadManager).
     Interacts with the antenna controller facade from a QThread.
     """
-    def __init__(self, axis_client_qt, settings, thread_manager, tracked_object: Optional[TrackedObject] = None):
+    def __init__(
+        self,
+        axis_client_qt,
+        settings,
+        thread_manager,
+        tracked_object: Optional[TrackedObject] = None,
+        *,
+        telemetry=None,
+    ):
         self.axis_client_qt = axis_client_qt
         self.settings = settings or {}
         self.thread_manager = thread_manager
         self.tracking_manager = getattr(thread_manager, "tracking_manager", None) if thread_manager is not None else None
         self.tracked_object = tracked_object or TrackedObject()
+        self._telemetry = telemetry
         self._thread_name = "TrackingLoop"
+        self._lifecycle_lock = threading.Lock()
+        self._command_lock = threading.Lock()
+        self._motion_generation: object | None = object()
+        self._last_step_generation = self._motion_generation
         # Force speed re-application on next cycle (useful after reconnection)
         self._must_apply_speeds = True
         # Execute a STOP sequence + re-apply speeds on the first effective cycle
@@ -247,12 +266,44 @@ class Tracker:
                 count += 1
         return count
 
-    def _record_command(self, command_name: str, func):
-        if not self._tracking_diag_enabled:
+    def _record_command(self, command_name: str, func, *, requested_speed: float | None = None):
+        if not self._tracking_diag_enabled and self._telemetry is None:
             return func(), None
         record: dict[str, object] = {}
-        result = measure_command_latency(command_name, func, record.update)
-        return result, record
+        error_type = None
+        try:
+            result = measure_command_latency(command_name, func, record.update)
+        except Exception as exc:
+            error_type = type(exc).__name__
+            raise
+        finally:
+            if self._telemetry is not None:
+                self._publish_motion_command(record, requested_speed, error_type)
+        return result, record if self._tracking_diag_enabled else None
+
+    def _publish_motion_command(self, record, requested_speed, error_type) -> None:
+        try:
+            result = record["command_result"]
+            if type(result) not in (bool, int, float) or (isinstance(result, float) and not math.isfinite(result)):
+                result = None
+            self._telemetry.publish(
+                "motion_command",
+                "tracker",
+                {
+                    "backend": getattr(self.axis_client_qt, "backend_name", None),
+                    "command": record["command_name"],
+                    "started_monotonic_s": record["command_start_monotonic_s"],
+                    "latency_s": record["command_latency_s"],
+                    "requested_speed": requested_speed,
+                    "result": result,
+                    "error_type": error_type,
+                },
+                measured_monotonic=record["command_end_monotonic_s"],
+                valid=error_type is None,
+            )
+        except Exception:
+            # A diagnostic failure cannot replace a controller result or stop the next command.
+            pass
 
     @staticmethod
     def _safe_float(value):
@@ -408,6 +459,8 @@ class Tracker:
 
     def start(self):
         """Start the tracking loop in a QThread (idempotent and robust to stale workers)."""
+        if antenna_forced_return_axes(self.axis_client_qt):
+            return
         if getattr(self.axis_client_qt, "tracking_permission_allowed", True) is False:
             reasons = getattr(self.axis_client_qt, "tracking_permission_reasons", ())
             logging.getLogger("Tracker").warning(
@@ -415,44 +468,56 @@ class Tracker:
                 "; ".join(str(reason) for reason in reasons) or "unknown reason",
             )
             return
-        if self.tracking_manager is not None:
+        with self._lifecycle_lock:
+            if self.tracking_manager is None and not self.thread_manager:
+                return
+            if self._motion_generation is None:
+                self._motion_generation = object()
             self._must_apply_speeds = True
             self._kickstart_pending = True
-            self.tracking_manager.register_tracker(self)
-            return
-        if not self.thread_manager:
-            return
-        self._must_apply_speeds = True
-        self._kickstart_pending = True
-        # Purge a stale worker (aborted or QThread not running)
-        w = self.thread_manager.get_worker(self._thread_name)
-        t = getattr(self.thread_manager, "threads", {}).get(self._thread_name)
-        if w and (getattr(w, "abort", False) or not (t and getattr(t, "isRunning", lambda: False)())):
-            try:
-                self.thread_manager.stop_thread(self._thread_name)
-            except Exception:
-                pass
-        if self.is_running():
-            return
-        self.thread_manager.start_thread(self._thread_name, self._loop)
-
-    def stop(self):
-        """Stop the tracking loop and stop the motors."""
-        try:
             if self.tracking_manager is not None:
-                self.tracking_manager.unregister_tracker(self)
-            elif self.thread_manager is not None:
-                self.thread_manager.stop_thread(self._thread_name)
-        finally:
-            # Stop motors via the core
+                self.tracking_manager.register_tracker(self)
+                return
+            # Purge a stale worker (aborted or QThread not running)
+            w = self.thread_manager.get_worker(self._thread_name)
+            t = getattr(self.thread_manager, "threads", {}).get(self._thread_name)
+            if w and (getattr(w, "abort", False) or not (t and getattr(t, "isRunning", lambda: False)())):
+                try:
+                    self.thread_manager.stop_thread(self._thread_name)
+                except Exception:
+                    pass
+            if self.is_running():
+                return
+            self.thread_manager.start_thread(self._thread_name, self._loop)
+
+    def stop(self, *, preserve_axes: tuple[str, ...] = ()):
+        """Stop tracking and stop both motors unless protecting firmware recovery."""
+        self._stop_tracking(preserve_axes, from_step=False)
+
+    def _stop_tracking(self, preserve_axes: tuple[str, ...], *, from_step: bool) -> None:
+        with self._lifecycle_lock:
+            if from_step and self._motion_generation is None:
+                return
+            # Cancel later commands before waiting for the one already in flight.
+            self._motion_generation = None
             try:
-                self._stop_motors(force=True)
-            except Exception:
-                pass
-            try:
-                self._tracking_diag.close()
-            except Exception:
-                pass
+                if self.tracking_manager is not None:
+                    self.tracking_manager.unregister_tracker(self)
+            finally:
+                # Stop motors via the core
+                try:
+                    with self._command_lock:
+                        self._stop_motors(force=True, preserve_axes=preserve_axes)
+                except Exception:
+                    pass
+                try:
+                    if not from_step and self.tracking_manager is None and self.thread_manager is not None:
+                        self.thread_manager.stop_thread(self._thread_name)
+                finally:
+                    try:
+                        self._tracking_diag.close()
+                    except Exception:
+                        pass
 
     # --- Implémentation interne de la boucle ---
     def _loop(self, interval: Optional[float] = None):
@@ -462,7 +527,7 @@ class Tracker:
         """
         worker = self.thread_manager.get_worker(self._thread_name)
         try:
-            while worker and not worker.abort:
+            while worker and not worker.abort and self._motion_generation is not None:
                 self.step(interval=interval)
                 time.sleep(float(interval or self.get_loop_interval()))
                 worker = self.thread_manager.get_worker(self._thread_name)
@@ -473,8 +538,51 @@ class Tracker:
 
     def step(self, interval: Optional[float] = None) -> None:
         """Run one cooperative tracking iteration."""
+        if recovering := antenna_forced_return_axes(self.axis_client_qt):
+            self._stop_tracking(recovering, from_step=True)
+            return
         if getattr(self.axis_client_qt, "tracking_permission_allowed", True) is False:
             return
+        generation = self._motion_generation
+        if generation is None:
+            return
+        if generation is not self._last_step_generation:
+            self._last_step_generation = generation
+            self._last_target_command = None
+            self._kickstart_pending = True
+            self._must_apply_speeds = True
+        try:
+            self._step(interval, generation)
+        except _TrackingStepCancelled:
+            pass
+        finally:
+            if recovering := antenna_forced_return_axes(self.axis_client_qt):
+                self._stop_tracking(recovering, from_step=True)
+
+    def _run_step_command(self, generation: object, command, *, requires_permission=False):
+        with self._command_lock:
+            if generation is not self._motion_generation:
+                raise _TrackingStepCancelled
+            if antenna_forced_return_axes(self.axis_client_qt):
+                raise _TrackingStepCancelled
+            if requires_permission and getattr(self.axis_client_qt, "tracking_permission_allowed", True) is False:
+                raise _TrackingStepCancelled
+            result = command()
+            if generation is not self._motion_generation:
+                raise _TrackingStepCancelled
+            return result
+
+    def _step(self, interval: Optional[float], generation: object) -> None:
+        def record_command(name, callback, *, requested_speed=None):
+            return self._run_step_command(
+                generation,
+                lambda: self._record_command(name, callback, requested_speed=requested_speed),
+                requires_permission=not name.startswith("stop_"),
+            )
+
+        def stop_motors(*, force):
+            return self._run_step_command(generation, lambda: self._stop_motors(force=force))
+
         ant = self._antenna_settings()
         az_err_th = float(ant.get('az_tracking_error_threshold', ant.get('az_error_threshold', 0.05)))
         el_err_th = float(ant.get('el_tracking_error_threshold', ant.get('el_error_threshold', 0.05)))
@@ -488,14 +596,11 @@ class Tracker:
         el_speed_far = float(ant.get('el_speed_far_tracking', 500))
         el_speed_approach = float(ant.get('el_speed_approach_tracking', 100))
         el_speed_close = float(ant.get('el_speed_close_tracking', 20))
-        az_forbidden = parse_forbidden_ranges(
-            ant.get("az_forbidden_ranges"),
-            default=[(45.0, 90.0), (270.0, 300.0)],
-        )
-        el_forbidden = parse_forbidden_ranges(
-            ant.get("el_forbidden_ranges"),
-            default=[(-10.0, 0.0), (95.0, 100.0)],
-        )
+        read_limits = getattr(self.axis_client_qt, "get_effective_axis_limits", None)
+        if callable(read_limits):
+            limits, physical_envelope, _source = read_limits(self.settings)
+        else:
+            limits, physical_envelope = PreviewLimits.from_settings(self.settings), None
         self._refresh_runtime_tuning()
         log = logging.getLogger("Tracker")
         step_started = time.monotonic()
@@ -563,6 +668,9 @@ class Tracker:
         if isinstance(status_interval_s, (int, float)):
             stale_threshold_candidates.append(2.5 * float(status_interval_s))
         stale_threshold_s = max(stale_threshold_candidates)
+        if physical_envelope is not None and (telemetry_age_s is None or telemetry_age_s > stale_threshold_s):
+            stop_motors(force=False)
+            return
         if (
             axis_driver_mode
             and telemetry_age_s is not None
@@ -574,7 +682,7 @@ class Tracker:
                 telemetry_age_s,
                 stale_threshold_s,
             )
-            stop_events = self._stop_motors(force=False)
+            stop_events = stop_motors(force=False)
             az_events.extend(
                 stop_events["AZ"] or [{
                     "decision": "STALE_TELEMETRY_STOP",
@@ -706,7 +814,7 @@ class Tracker:
         if not automatic_tracking_elevation_allowed(self.tracked_object.el_set):
             now = time.monotonic()
             if not self._below_horizon_active:
-                self._stop_motors(force=True)
+                stop_motors(force=True)
             if not self._below_horizon_active or now - self._last_below_horizon_log_monotonic >= 30.0:
                 log.warning("Tracking unavailable: target elevation is below 0 degrees.")
                 self._last_below_horizon_log_monotonic = now
@@ -741,11 +849,15 @@ class Tracker:
             self._last_rate_target = current_rate_target
 
         if getattr(self.axis_client_qt, "supports_absolute_targets", lambda: False)():
+            if physical_envelope is not None:
+                stop_motors(force=False)
+                return
             if self._kickstart_pending or self._must_apply_speeds:
                 prime_events = self._prime_motion(
                     az_speed_far=az_speed_far,
                     el_speed_far=el_speed_far,
                     logger=log,
+                    record_command=record_command,
                 )
                 az_events.extend(prime_events["AZ"])
                 el_events.extend(prime_events["EL"])
@@ -759,20 +871,13 @@ class Tracker:
                 or (now_ts - self._last_target_command_ts) >= move_refresh_interval_s
             ):
                 try:
-                    if self._tracking_diag_enabled:
-                        _, target_record = self._record_command(
-                            "set_target_position",
-                            lambda: self.axis_client_qt.set_target_position(
-                                self.tracked_object.az_set,
-                                self.tracked_object.el_set,
-                            ),
-                        )
-                    else:
-                        target_record = None
-                        self.axis_client_qt.set_target_position(
+                    _, target_record = record_command(
+                        "set_target_position",
+                        lambda: self.axis_client_qt.set_target_position(
                             self.tracked_object.az_set,
                             self.tracked_object.el_set,
-                        )
+                        ),
+                    )
                     self._last_target_command = target
                     self._last_target_command_ts = now_ts
                     az_events.append(
@@ -854,6 +959,8 @@ class Tracker:
             return
 
         if az_cur is None or el_cur is None:
+            if physical_envelope is not None:
+                stop_motors(force=False)
             self._none_tel_streak += 1
             cur_tel_state = False
             if self._tel_state_prev is None or self._tel_state_prev != cur_tel_state:
@@ -921,22 +1028,26 @@ class Tracker:
         antenna_state = getattr(self.axis_client_qt, "antenna", None)
         mechanical_az = getattr(antenna_state, "az_uncorrected", az_cur)
         mechanical_el = getattr(antenna_state, "el_uncorrected", el_cur)
-        target_converter = getattr(self.axis_client_qt, "to_hardware_position", None)
-        if callable(target_converter):
-            mechanical_target_az, mechanical_target_el = target_converter(
-                self.tracked_object.az_set,
-                self.tracked_object.el_set,
+        if physical_envelope is not None:
+            az_route_error, el_route_error = guarded_axis_errors(
+                physical_envelope, actual_az_deg=getattr(antenna_state, "az_uncorrected", None),
+                actual_el_deg=getattr(antenna_state, "el_uncorrected", None),
+                target_az_deg=self.tracked_object.az_set, target_el_deg=self.tracked_object.el_set,
             )
         else:
-            mechanical_target_az = self.tracked_object.az_set
-            mechanical_target_el = self.tracked_object.el_set
-        az_route_error = constrained_azimuth_error(mechanical_az, mechanical_target_az, az_forbidden)
-        el_route_error = constrained_elevation_error(mechanical_el, mechanical_target_el, el_forbidden)
+            target = (self.tracked_object.az_set, self.tracked_object.el_set)
+            target_converter = getattr(self.axis_client_qt, "to_hardware_position", None)
+            mechanical_target_az, mechanical_target_el = target_converter(*target) if callable(target_converter) else target
+            az_route_error = constrained_azimuth_error(mechanical_az, mechanical_target_az, limits.az_forbidden)
+            el_route_error = constrained_elevation_error(mechanical_el, mechanical_target_el, limits.el_forbidden)
         az_blocked = az_route_error is None
         el_blocked = el_route_error is None
 
         self.tracked_object.az_error = float(az_route_error or 0.0)
         self.tracked_object.el_error = float(el_route_error or 0.0)
+        if physical_envelope is not None and (az_blocked or el_blocked):
+            stop_motors(force=False)
+            return
 
         try:
             ant_state = getattr(self.axis_client_qt, 'antenna', None)
@@ -958,7 +1069,7 @@ class Tracker:
         endstop_el = getattr(getattr(self.axis_client_qt, "antenna", None), "endstop_el", None)
         if axis_driver_mode and self._endstop_active(endstop_az) and self._axis_is_moving("azimuth"):
             log.warning("AxisDriver endstop active while moving: stopping AZ")
-            _result, command_record = self._record_command("stop_az", self.axis_client_qt.stop_az)
+            _result, command_record = record_command("stop_az", self.axis_client_qt.stop_az)
             self.axis_client_qt.axis_status['azimuth'] = AxisStatus.MOTION_AZ_STOP
             self._last_az_cmd = "STOP"
             self._last_az_cmd_ts = time.monotonic()
@@ -974,7 +1085,7 @@ class Tracker:
             need_az = False
         if axis_driver_mode and self._endstop_active(endstop_el) and self._axis_is_moving("elevation"):
             log.warning("AxisDriver endstop active while moving: stopping EL")
-            _result, command_record = self._record_command("stop_el", self.axis_client_qt.stop_el)
+            _result, command_record = record_command("stop_el", self.axis_client_qt.stop_el)
             self.axis_client_qt.axis_status['elevation'] = AxisStatus.MOTION_EL_STOP
             self._last_el_cmd = "STOP"
             self._last_el_cmd_ts = time.monotonic()
@@ -994,6 +1105,7 @@ class Tracker:
                 az_speed_far=az_speed_far,
                 el_speed_far=el_speed_far,
                 logger=log,
+                record_command=record_command,
             )
             az_events.extend(prime_events["AZ"])
             el_events.extend(prime_events["EL"])
@@ -1027,7 +1139,10 @@ class Tracker:
                     current_az_setrate = getattr(self.axis_client_qt.antenna, 'az_setrate', None)
                     if current_az_setrate != rate_az or self._last_az_speed_requested != rate_az:
                         log.debug("CMD set_az_speed -> %.1f", rate_az)
-                        ack, command_record = self._record_command("set_az_speed", lambda: self.axis_client_qt.set_az_speed(rate_az))
+                        ack, command_record = record_command(
+                            "set_az_speed", lambda: self.axis_client_qt.set_az_speed(rate_az),
+                            requested_speed=rate_az,
+                        )
                         if ack is not None:
                             self.axis_client_qt.antenna.az_setrate = rate_az
                             self._last_az_speed_requested = rate_az
@@ -1058,7 +1173,10 @@ class Tracker:
                 if need_el:
                     current_el_setrate = getattr(self.axis_client_qt.antenna, 'el_setrate', None)
                     if current_el_setrate != rate_el or self._last_el_speed_requested != rate_el:
-                        ack, command_record = self._record_command("set_el_speed", lambda: self.axis_client_qt.set_el_speed(rate_el))
+                        ack, command_record = record_command(
+                            "set_el_speed", lambda: self.axis_client_qt.set_el_speed(rate_el),
+                            requested_speed=rate_el,
+                        )
                         if ack is not None:
                             self.axis_client_qt.antenna.el_setrate = rate_el
                             self._last_el_speed_requested = rate_el
@@ -1098,7 +1216,7 @@ class Tracker:
                             default_refresh_interval_s=self._move_refresh_interval,
                         )
                         if emit_move:
-                            _result, command_record = self._record_command("move_ccw", self.axis_client_qt.move_ccw)
+                            _result, command_record = record_command("move_ccw", self.axis_client_qt.move_ccw)
                             self.axis_client_qt.axis_status['azimuth'] = AxisStatus.MOTION_AZ_CCW
                             self._last_az_cmd = "CCW"
                             self._last_az_cmd_ts = now_ts
@@ -1131,7 +1249,7 @@ class Tracker:
                             default_refresh_interval_s=self._move_refresh_interval,
                         )
                         if emit_move:
-                            _result, command_record = self._record_command("move_cw", self.axis_client_qt.move_cw)
+                            _result, command_record = record_command("move_cw", self.axis_client_qt.move_cw)
                             self.axis_client_qt.axis_status['azimuth'] = AxisStatus.MOTION_AZ_CW
                             self._last_az_cmd = "CW"
                             self._last_az_cmd_ts = now_ts
@@ -1163,7 +1281,7 @@ class Tracker:
                         default_refresh_interval_s=self._move_refresh_interval,
                     )
                     if emit_stop:
-                        _result, command_record = self._record_command("stop_az", self.axis_client_qt.stop_az)
+                        _result, command_record = record_command("stop_az", self.axis_client_qt.stop_az)
                         self.axis_client_qt.axis_status['azimuth'] = AxisStatus.MOTION_AZ_STOP
                         self._last_az_cmd = "STOP"
                         self._last_az_cmd_ts = now_ts
@@ -1213,7 +1331,7 @@ class Tracker:
                             default_refresh_interval_s=self._move_refresh_interval,
                         )
                         if emit_move:
-                            _result, command_record = self._record_command("move_down", self.axis_client_qt.move_down)
+                            _result, command_record = record_command("move_down", self.axis_client_qt.move_down)
                             self.axis_client_qt.axis_status['elevation'] = AxisStatus.MOTION_EL_DOWN
                             self._last_el_cmd = "DOWN"
                             self._last_el_cmd_ts = now_ts
@@ -1246,7 +1364,7 @@ class Tracker:
                             default_refresh_interval_s=self._move_refresh_interval,
                         )
                         if emit_move:
-                            _result, command_record = self._record_command("move_up", self.axis_client_qt.move_up)
+                            _result, command_record = record_command("move_up", self.axis_client_qt.move_up)
                             self.axis_client_qt.axis_status['elevation'] = AxisStatus.MOTION_EL_UP
                             self._last_el_cmd = "UP"
                             self._last_el_cmd_ts = now_ts
@@ -1278,7 +1396,7 @@ class Tracker:
                         default_refresh_interval_s=self._move_refresh_interval,
                     )
                     if emit_stop:
-                        _result, command_record = self._record_command("stop_el", self.axis_client_qt.stop_el)
+                        _result, command_record = record_command("stop_el", self.axis_client_qt.stop_el)
                         self.axis_client_qt.axis_status['elevation'] = AxisStatus.MOTION_EL_STOP
                         self._last_el_cmd = "STOP"
                         self._last_el_cmd_ts = now_ts
@@ -1316,7 +1434,7 @@ class Tracker:
                 )
         else:
             try:
-                stop_events = self._stop_motors(force=False)
+                stop_events = stop_motors(force=False)
                 az_events.extend(stop_events["AZ"] or [{
                     "decision": "STOP_ALL",
                     "command_to_send": "stop_az",
@@ -1474,13 +1592,15 @@ class Tracker:
                 )
             self._emit_diag_rows(rows)
 
-    def _prime_motion(self, *, az_speed_far: float, el_speed_far: float, logger) -> dict[str, list[dict]]:
+    def _prime_motion(
+        self, *, az_speed_far: float, el_speed_far: float, logger, record_command
+    ) -> dict[str, list[dict]]:
         """Prime the controller with a STOP and fresh rates before the first tracking move."""
         events = {"AZ": [], "EL": []}
         try:
             if self._kickstart_pending:
-                _result, az_record = self._record_command("stop_az", self.axis_client_qt.stop_az)
-                _result, el_record = self._record_command("stop_el", self.axis_client_qt.stop_el)
+                _result, az_record = record_command("stop_az", self.axis_client_qt.stop_az)
+                _result, el_record = record_command("stop_el", self.axis_client_qt.stop_el)
                 self.axis_client_qt.axis_status["azimuth"] = AxisStatus.MOTION_AZ_STOP
                 self.axis_client_qt.axis_status["elevation"] = AxisStatus.MOTION_EL_STOP
                 self._last_az_cmd = "STOP"
@@ -1508,11 +1628,17 @@ class Tracker:
                     }
                 )
             if self._must_apply_speeds:
-                ack, az_record = self._record_command("set_az_speed", lambda: self.axis_client_qt.set_az_speed(az_speed_far))
+                ack, az_record = record_command(
+                    "set_az_speed", lambda: self.axis_client_qt.set_az_speed(az_speed_far),
+                    requested_speed=az_speed_far,
+                )
                 if ack is not None:
                     self.axis_client_qt.antenna.az_setrate = az_speed_far
                     self._last_az_speed_requested = az_speed_far
-                ack, el_record = self._record_command("set_el_speed", lambda: self.axis_client_qt.set_el_speed(el_speed_far))
+                ack, el_record = record_command(
+                    "set_el_speed", lambda: self.axis_client_qt.set_el_speed(el_speed_far),
+                    requested_speed=el_speed_far,
+                )
                 if ack is not None:
                     self.axis_client_qt.antenna.el_setrate = el_speed_far
                     self._last_el_speed_requested = el_speed_far
@@ -1539,11 +1665,12 @@ class Tracker:
             logger.warning("Tracker prime motion failed: %s", exc)
         return events
 
-    def _stop_motors(self, *, force: bool = True):
+    def _stop_motors(self, *, force: bool = True, preserve_axes: tuple[str, ...] | None = None):
         """Arrête AZ et EL proprement via le core."""
         events = {"AZ": [], "EL": []}
+        logger = logging.getLogger("Tracker")
         try:
-            logging.getLogger("Tracker").debug("FORCE STOP motors (Tracker._stop_motors)")
+            logger.debug("FORCE STOP motors (Tracker._stop_motors)")
             now_ts = time.monotonic()
             emit_az = force
             emit_el = force
@@ -1564,7 +1691,16 @@ class Tracker:
                     elapsed_s=max(0.0, now_ts - self._last_el_cmd_ts),
                     default_refresh_interval_s=self._move_refresh_interval,
                 )
-            if emit_az:
+        except Exception as exc:
+            logger.debug("Cannot compute stop policy: %s", exc)
+            return events
+        def may_stop(axis: str) -> bool:
+            if preserve_axes == ():
+                return True  # Explicit operator Stop.
+            return axis not in (preserve_axes or ()) and axis not in antenna_forced_return_axes(self.axis_client_qt)
+
+        if emit_az and may_stop("AZ"):
+            try:
                 _result, az_record = self._record_command("stop_az", self.axis_client_qt.stop_az)
                 self.axis_client_qt.axis_status['azimuth'] = AxisStatus.MOTION_AZ_STOP
                 self._last_az_cmd = "STOP"
@@ -1578,7 +1714,10 @@ class Tracker:
                         "command_record": az_record,
                     }
                 )
-            if emit_el:
+            except Exception as exc:
+                logger.debug("STOP AZ failed: %s", exc)
+        if emit_el and may_stop("EL"):
+            try:
                 _result, el_record = self._record_command("stop_el", self.axis_client_qt.stop_el)
                 self.axis_client_qt.axis_status['elevation'] = AxisStatus.MOTION_EL_STOP
                 self._last_el_cmd = "STOP"
@@ -1592,6 +1731,6 @@ class Tracker:
                         "command_record": el_record,
                     }
                 )
-        except Exception as e:
-            logging.getLogger("Tracker").debug(f"FORCE STOP motors error: {e}")
+            except Exception as exc:
+                logger.debug("STOP EL failed: %s", exc)
         return events

@@ -5,16 +5,21 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from dataclasses import asdict, dataclass
 from datetime import datetime
+from threading import Lock
 from typing import Callable
 
 from antrack.core.antenna.backend import BaseAntennaBackend
 from antrack.core.antenna.config import AxisDriverConnectionConfig
+from antrack.core.antenna.operational_status import is_axis_forced_return
 from antrack.core.antenna.rate_estimator import PositionRateEstimator
 from antrack.core.antenna.types import AntennaConnectionState, AntennaVersions
 from antrack.core.axis.axis_driver_constants import (
+    CCW_LIMIT_REGISTER,
     COMMAND_REGISTER,
     COMMAND_TRIGGER_REGISTER,
+    CW_LIMIT_REGISTER,
     ENDSTOP_REGISTER,
     INDEX_REGISTER,
     MODBUS_FAIL,
@@ -29,6 +34,8 @@ from antrack.core.axis.axis_driver_constants import (
     RAW_POSITION_REGISTER,
     RELEASE_REGISTER,
     SPEED_REGISTER,
+    STOPPED_MOTION_STATES,
+    decode_axis_limit_degrees,
     format_release,
 )
 from antrack.core.axis.axis_protocol import raw_az_to_deg, raw_el_to_deg
@@ -57,6 +64,42 @@ except Exception:  # pragma: no cover - import is validated in real runtime
 
 class _BackgroundPollDeferred(RuntimeError):
     """Internal signal used to yield background polling to foreground motion commands."""
+
+
+class AxisDriverForcedReturnError(RuntimeError):
+    """A host command was withheld while the firmware owns the axis."""
+
+
+@dataclass(frozen=True, slots=True)
+class _AxisLimitReading:
+    cw_raw: int
+    ccw_raw: int
+    endstop_raw: int
+
+    def to_dict(self) -> dict:
+        return {
+            "cw_deg": decode_axis_limit_degrees(self.cw_raw, signed=False),
+            "ccw_deg": decode_axis_limit_degrees(self.ccw_raw, signed=True),
+            "cw_raw": self.cw_raw,
+            "ccw_raw": self.ccw_raw,
+            "endstop_raw": self.endstop_raw,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class _LimitReadBatch:
+    az: _AxisLimitReading
+    el: _AxisLimitReading
+    measured_at: float
+    measured_monotonic: float
+
+
+_PARAMETER_READ_REGISTERS = (
+    MOTION_STATE_REGISTER, MOTION_DIRECTION_REGISTER, RAW_POSITION_REGISTER, ENDSTOP_REGISTER,
+    RELEASE_REGISTER, INDEX_REGISTER, MOTOR_ALARM_REGISTER,
+)
+_OBSERVED_PARAMETER_REGISTERS = (*_PARAMETER_READ_REGISTERS, SPEED_REGISTER)
+_LIMIT_READ_REGISTERS = (CW_LIMIT_REGISTER, CCW_LIMIT_REGISTER)
 
 
 class AxisDriverBackend(BaseAntennaBackend):
@@ -91,6 +134,11 @@ class AxisDriverBackend(BaseAntennaBackend):
         }
         self._async_loop = None
         self._io_lock = None
+        self._parameter_register_lock = Lock()
+        self._parameter_registers: dict[int, dict[int, tuple[int, float, float]]] = {}
+        self._parameter_limit_batch: _LimitReadBatch | None = None
+        self._parameter_connection_epoch = 0
+        self._parameter_refresh_active = False
         self._last_status_payload = self._empty_status_payload()
         self._consecutive_failures = 0
         self._communication_loss_notified = False
@@ -181,6 +229,8 @@ class AxisDriverBackend(BaseAntennaBackend):
         await self._ensure_async_primitives()
         if self.is_connected():
             return
+        self._reset_parameter_session()
+        self.telemetry.stamp_position_sample(None, None)
         self.telemetry.index_az = None
         self.telemetry.index_el = None
         self.telemetry.endstop_az = None
@@ -252,6 +302,7 @@ class AxisDriverBackend(BaseAntennaBackend):
 
     async def disconnect(self) -> None:
         await self._ensure_async_primitives()
+        self._reset_parameter_session()
         self.state = AntennaConnectionState.DISCONNECTING
         try:
             self._cancel_all_stop_reinforcements()
@@ -364,6 +415,7 @@ class AxisDriverBackend(BaseAntennaBackend):
         self._update_rate_estimate(now_monotonic)
         self._record_update_interval(kind="position", previous_monotonic=self._position_last_update_monotonic, now_monotonic=now_monotonic)
         self.telemetry.last_update_monotonic = now_monotonic
+        self.telemetry.stamp_position_sample(now_monotonic, time.time())
         self._position_last_update_monotonic = now_monotonic
         self._position_poll_finished_monotonic = now_monotonic
         self._background_position_skip_reason = None
@@ -457,6 +509,7 @@ class AxisDriverBackend(BaseAntennaBackend):
         if include_position:
             self._update_rate_estimate(now_monotonic)
             self.telemetry.last_update_monotonic = now_monotonic
+            self.telemetry.stamp_position_sample(now_monotonic, time.time())
         self._status_last_update_monotonic = now_monotonic
         self.telemetry.status_update_monotonic = now_monotonic
         self.telemetry.status_update_timestamp = time.time()
@@ -492,6 +545,132 @@ class AxisDriverBackend(BaseAntennaBackend):
         self.versions.driver_version_el = format_release(el_release)
         return self.versions
 
+    def get_parameter_snapshot(self) -> dict:
+        """Read host settings and recent validated FC03 results without polling the bus."""
+        connected = self.is_connected()
+        with self._parameter_register_lock:
+            observed = {slave: dict(registers) for slave, registers in self._parameter_registers.items()} if connected else {}
+            limit_batch = self._parameter_limit_batch if connected else None
+        now = time.monotonic()
+        limits = None
+        if limit_batch is not None:
+            limits = {
+                "AZ": limit_batch.az.to_dict(), "EL": limit_batch.el.to_dict(),
+                "measured_at": limit_batch.measured_at,
+                "age_s": max(0.0, now - limit_batch.measured_monotonic),
+            }
+        axes = {}
+        for axis, slave in (("AZ", self.config.az_slave_address), ("EL", self.config.el_slave_address)):
+            registers = {}
+            samples = observed.get(slave, {})
+            for register in _OBSERVED_PARAMETER_REGISTERS:
+                value, measured_at, measured_monotonic = samples.get(register, (None, None, None))
+                age_s = None if measured_monotonic is None else max(0.0, now - measured_monotonic)
+                registers[register] = {"value": value, "measured_at": measured_at, "age_s": age_s}
+            for register, key in ((CW_LIMIT_REGISTER, "cw_raw"), (CCW_LIMIT_REGISTER, "ccw_raw")):
+                registers[register] = {
+                    "value": limits[axis][key] if limits is not None else None,
+                    "measured_at": limits["measured_at"] if limits is not None else None,
+                    "age_s": limits["age_s"] if limits is not None else None,
+                }
+            axes[axis] = {
+                "slave_address": slave,
+                "firmware": format_release(registers[RELEASE_REGISTER]["value"]),
+                "registers": registers,
+            }
+        return {
+            "backend": "AxisDriver",
+            "connected": connected,
+            "configured": asdict(self.config),
+            "axes": axes,
+            "limits": limits,
+            "unavailable": {
+                "endstop_enable_203": "No verified readback path for controller endstop configuration.",
+                "firmware_offset_303": "No verified readback path for the controller offset.",
+                "other_firmware_parameters": "No verified readback for the remaining controller parameters.",
+            },
+        }
+
+    async def refresh_parameter_snapshot(self) -> dict:
+        """Read documented status registers while stopped, yielding to antenna commands."""
+        failure = {"snapshot": None}
+        with self._parameter_register_lock:
+            epoch = self._parameter_connection_epoch
+        if not self.is_connected():
+            return {**failure, "status": "unavailable", "detail": "AxisDriver is disconnected."}
+        if self._parameter_refresh_active:
+            return {**failure, "status": "deferred", "detail": "An AxisDriver refresh is already in progress."}
+        self._parameter_refresh_active = True
+        completed = False
+        try:
+            await self._ensure_async_primitives()
+            # The connection handshake may just have issued STOP and speed commands.
+            if not await self._await_background_slot(
+                "parameters", timeout_s=self._COMMAND_PRIORITY_WINDOW_S + self._BACKGROUND_DEFER_MAX_S
+            ):
+                raise _BackgroundPollDeferred("Parameter reading deferred while an antenna command is active.")
+            slaves = (self.config.az_slave_address, self.config.el_slave_address)
+            if slaves[0] == slaves[1]:
+                raise ValueError("AxisDriver limit readings require distinct AZ and EL slave addresses.")
+            measured_at = time.time()
+            measured_monotonic = time.monotonic()
+            for slave in slaves:
+                motion = await self._read_parameter_for_refresh(slave, MOTION_STATE_REGISTER, epoch)
+                if motion not in STOPPED_MOTION_STATES:
+                    raise _BackgroundPollDeferred("Both axes must report a stopped state before reading parameters.")
+            readings = {slave: {} for slave in slaves}
+            for register in (*_PARAMETER_READ_REGISTERS[1:], *_LIMIT_READ_REGISTERS):
+                for slave in slaves:
+                    value = await self._read_parameter_for_refresh(slave, register, epoch)
+                    if register == ENDSTOP_REGISTER:
+                        if is_axis_forced_return(value):
+                            raise _BackgroundPollDeferred("AxisDriver firmware is returning an axis from its endstop.")
+                        if value not in {0, 1, 2}:
+                            raise ValueError(f"Unrecognized AxisDriver endstop code {value}.")
+                    readings[slave][register] = value
+            az, el = (
+                _AxisLimitReading(
+                    readings[slave][CW_LIMIT_REGISTER],
+                    readings[slave][CCW_LIMIT_REGISTER],
+                    readings[slave][ENDSTOP_REGISTER],
+                )
+                for slave in slaves
+            )
+            with self._parameter_register_lock:
+                if epoch != self._parameter_connection_epoch or not self.is_connected():
+                    raise _BackgroundPollDeferred("AxisDriver connection changed during the parameter read.")
+                self._parameter_limit_batch = _LimitReadBatch(az, el, measured_at, measured_monotonic)
+                completed = True
+        except _BackgroundPollDeferred as exc:
+            return {**failure, "status": "deferred", "detail": str(exc)}
+        except Exception as exc:
+            self.logger.warning("AxisDriver parameter refresh failed: %s", exc)
+            return {**failure, "status": "failed", "detail": f"AxisDriver parameter read failed: {exc}"}
+        finally:
+            if not completed:
+                with self._parameter_register_lock:
+                    if epoch == self._parameter_connection_epoch:
+                        self._parameter_limit_batch = None
+            self._parameter_refresh_active = False
+        return {"status": "refreshed", "detail": "", "snapshot": self.get_parameter_snapshot()}
+
+    async def _read_parameter_for_refresh(self, slave: int, register: int, epoch: int) -> int:
+        await asyncio.sleep(0)
+        async with self._io_lock:
+            if epoch != self._parameter_connection_epoch or not self.is_connected():
+                raise _BackgroundPollDeferred("AxisDriver connection changed during the parameter read.")
+            if self._motion_active() or self._should_defer_background_poll("parameters"):
+                raise _BackgroundPollDeferred("Parameter reading deferred while an antenna command is active.")
+            return self._read_register_locked(
+                slave, register, background=True, context=f"parameter_snapshot_slave_{slave}", update_health=False,
+            )
+
+    def _reset_parameter_session(self) -> None:
+        with self._parameter_register_lock:
+            self._parameter_connection_epoch += 1
+            self._parameter_registers.clear()
+            self._parameter_limit_batch = None
+
     async def _read_register(
         self,
         slave: int,
@@ -515,17 +694,10 @@ class AxisDriverBackend(BaseAntennaBackend):
         *,
         background: bool = False,
         context: str = "fc03_read",
+        update_health: bool = True,
     ) -> int:
-        self._ensure_serial_open()
-        request = build_fc03_request(slave, register, 1)
-        values = self._exchange_and_parse(
-            request,
-            candidate_lengths=(7,),
-            parser=lambda frame: parse_fc03_response(frame, slave=slave, length=1),
-            func_code=0x03,
-            timeout_s=self._request_timeout(background=background),
-            background=background,
-            context=context,
+        values = self._read_registers_locked(
+            slave, register, 1, background=background, context=context, update_health=update_health,
         )
         return values[0]
 
@@ -537,10 +709,11 @@ class AxisDriverBackend(BaseAntennaBackend):
         *,
         background: bool = False,
         context: str = "fc03_block_read",
+        update_health: bool = True,
     ) -> list[int]:
         self._ensure_serial_open()
         request = build_fc03_request(slave, register, length)
-        return self._exchange_and_parse(
+        values = self._exchange_and_parse(
             request,
             candidate_lengths=(5 + (2 * int(length)),),
             parser=lambda frame: parse_fc03_response(frame, slave=slave, length=length),
@@ -548,7 +721,23 @@ class AxisDriverBackend(BaseAntennaBackend):
             timeout_s=self._request_timeout(background=background),
             background=background,
             context=context,
+            update_health=update_health,
         )
+        measured_at = time.time()
+        measured_monotonic = time.monotonic()
+        observed = {
+            address: (value, measured_at, measured_monotonic)
+            for address, value in enumerate(values, register)
+            if address in _OBSERVED_PARAMETER_REGISTERS
+        }
+        if observed:
+            with self._parameter_register_lock:
+                self._parameter_registers.setdefault(slave, {}).update(observed)
+            endstop = observed.get(ENDSTOP_REGISTER)
+            if endstop is not None and is_axis_forced_return(endstop[0]):
+                # A subsequent speed write must not replay the direction that preceded firmware recovery.
+                self._axis_requested_motion_state[slave] = MOTION_STOP
+        return values
 
     def _read_status_block_locked(self, slave: int, *, background: bool = False) -> dict[str, int]:
         values = self._read_registers_locked(
@@ -767,20 +956,41 @@ class AxisDriverBackend(BaseAntennaBackend):
         force_speed_write: bool = False,
     ) -> None:
         await self._ensure_async_primitives()
-        if motion is not None and cancel_reinforce:
-            self._cancel_stop_reinforcement(slave)
         self._mark_command_priority()
         try:
             async with self._io_lock:
+                forced_return = self._guard_axis_command(slave, motion)
+                if motion is not None and cancel_reinforce:
+                    self._cancel_stop_reinforcement(slave)
                 self._apply_axis_state_locked(
                     slave,
                     motion=motion,
                     speed=speed,
-                    force_trigger=force_trigger,
+                    force_trigger=force_trigger or forced_return,
                     force_speed_write=force_speed_write,
                 )
         finally:
             self._release_command_priority()
+
+    def _guard_axis_command(self, slave: int, motion: int | None) -> bool:
+        with self._parameter_register_lock:
+            endstop = self._parameter_registers.get(slave, {}).get(ENDSTOP_REGISTER)
+        forced_return = endstop is not None and is_axis_forced_return(endstop[0])
+        if forced_return and motion != MOTION_STOP:
+            raise AxisDriverForcedReturnError(f"AxisDriver {self._axis_name(slave)} is in forced endstop return.")
+        return forced_return
+
+    def get_forced_return_axes(self) -> tuple[str, ...]:
+        """Read the latest validated 104 words even before facade telemetry updates."""
+        if not self.is_connected():
+            return ()
+        with self._parameter_register_lock:
+            return tuple(
+                axis
+                for axis, slave in (("AZ", self.config.az_slave_address), ("EL", self.config.el_slave_address))
+                if (endstop := self._parameter_registers.get(slave, {}).get(ENDSTOP_REGISTER)) is not None
+                and is_axis_forced_return(endstop[0])
+            )
 
     def _apply_axis_state_locked(
         self,
@@ -823,6 +1033,7 @@ class AxisDriverBackend(BaseAntennaBackend):
         final_diag: dict[str, object] = {}
         confirmed = False
         for attempt in range(1, max_attempts + 1):
+            self._guard_axis_command(slave, motion)
             modbus_write_ack = False
             retry_reason = ""
             try:
@@ -845,6 +1056,8 @@ class AxisDriverBackend(BaseAntennaBackend):
                 final_diag = diag
                 confirmed = bool(diag["command_final_status"] in {"confirmed", "accepted_pending_stop_effect"})
                 retry_reason = str(diag.get("command_retry_reason") or "")
+            except AxisDriverForcedReturnError:
+                raise
             except Exception as exc:
                 retry_reason = str(exc)
                 final_diag = self._command_diag(
@@ -987,6 +1200,8 @@ class AxisDriverBackend(BaseAntennaBackend):
                 context=f"confirm_update1_slave_{slave}",
             )
             status = self._read_confirmation_status_locked(slave, command_name=command_name)
+            if is_axis_forced_return(status.get("endstop")) and command_name != "stop":
+                raise AxisDriverForcedReturnError(f"AxisDriver {self._axis_name(slave)} is in forced endstop return.")
             update1_consumed = int(update1) == 0 or not bool(getattr(self.config, "confirm_update1_reset", True))
             motion_state_confirmed = self._motion_confirmation_matches(command_name, motion, status)
             final_status = "confirmed" if update1_consumed and motion_state_confirmed else "retry"
@@ -1088,7 +1303,7 @@ class AxisDriverBackend(BaseAntennaBackend):
         if command_name == "stop":
             if not bool(getattr(self.config, "confirm_stop_by_motion_state", True)):
                 return True
-            return int(motion_state) in {0, 1, 10}
+            return int(motion_state) in STOPPED_MOTION_STATES
         if not bool(getattr(self.config, "confirm_move_by_motion_state", True)):
             return True
         expected_direction = self._direction_for_motion(motion)
@@ -1200,6 +1415,7 @@ class AxisDriverBackend(BaseAntennaBackend):
         timeout_s: float,
         background: bool,
         context: str,
+        update_health: bool = True,
     ):
         started = time.monotonic()
         transaction_id = RS485_DIAGNOSTICS.next_transaction_id()
@@ -1294,6 +1510,7 @@ class AxisDriverBackend(BaseAntennaBackend):
                         func_code,
                         axis=str(details["axis"]),
                         latency_s=max(0.0, time.monotonic() - started),
+                        update_health=update_health,
                     )
                     return parsed
                 if not chunk:
@@ -1338,6 +1555,7 @@ class AxisDriverBackend(BaseAntennaBackend):
                 context=context,
                 axis=str(details["axis"]),
                 latency_s=max(0.0, time.monotonic() - started),
+                update_health=update_health,
             )
             raise
 
@@ -1412,8 +1630,8 @@ class AxisDriverBackend(BaseAntennaBackend):
             return True
         return False
 
-    async def _await_background_slot(self, kind: str) -> bool:
-        deadline = time.monotonic() + self._BACKGROUND_DEFER_MAX_S
+    async def _await_background_slot(self, kind: str, *, timeout_s: float | None = None) -> bool:
+        deadline = time.monotonic() + (self._BACKGROUND_DEFER_MAX_S if timeout_s is None else timeout_s)
         while self._should_defer_background_poll(kind):
             if time.monotonic() >= deadline:
                 return False
@@ -1443,6 +1661,7 @@ class AxisDriverBackend(BaseAntennaBackend):
         *,
         latency_s: float,
         axis: str | None = None,
+        update_health: bool = True,
     ) -> None:
         self._diag_requests += 1
         self._diag_total_requests += 1
@@ -1453,6 +1672,9 @@ class AxisDriverBackend(BaseAntennaBackend):
             self._diag_fc06 += 1
             self._diag_total_fc06 += 1
         self._record_latency(latency_s)
+        if not update_health:
+            self._maybe_log_diagnostics()
+            return
         normalized_axis = self._normalized_axis(axis)
         recovered_count = self._consecutive_failures
         if normalized_axis is None:
@@ -1483,6 +1705,7 @@ class AxisDriverBackend(BaseAntennaBackend):
         context: str,
         latency_s: float,
         axis: str | None = None,
+        update_health: bool = True,
     ) -> None:
         self._diag_requests += 1
         self._diag_total_requests += 1
@@ -1499,6 +1722,9 @@ class AxisDriverBackend(BaseAntennaBackend):
             self._diag_total_timeouts += 1
         self._record_latency(latency_s)
         self._diag_last_error = str(exc)
+        if not update_health:
+            self._maybe_log_diagnostics()
+            return
         self.last_error = str(exc)
         normalized_axis = self._normalized_axis(axis)
         affected_axes = (normalized_axis,) if normalized_axis is not None else ("AZ", "EL")

@@ -1,0 +1,45 @@
+schema_version: 1
+task_id: 2026-12-09_an_publish_001
+status: user_testing
+objective: Mettre le facteur Doppler descendant et la télémétrie de pointage à disposition des logiciels SDR.
+scope:
+  allowed:
+  - Calcul, affichage et journalisation du Doppler
+  - Serveur TCP en lecture seule, réglages et client de référence
+  excluded:
+  - Correction de fréquence dans le client SDR et mouvement physique
+  - Écriture dans les réglages et données utilisateur pendant les essais
+requirements:
+- AN-PUBLISH
+decisions:
+- Le facteur descendant de premier ordre utilise la vitesse radiale topocentrique en km/s, positive à l’éloignement. Seules des données cohérentes permettent d’exposer les termes planète et sonde.
+- Horizons fournit le facteur total avec une fenêtre topocentrique à 10 s. Les noyaux SPICE locaux peuvent fournir les deux contributions projetées sur la même ligne de visée à l’époque d’émission.
+- Le serveur est désactivé par défaut et l’adresse de configuration par défaut est locale. La diffusion utilise le dernier état du journal mémoire hors du thread Qt. Le rejeu reste isolé.
+- Les positions de cible, les retours d’antenne et les consignes ont des horodatages, références de journal et contrôles de fraîcheur distincts. L’erreur AZ diffusée est circulaire.
+evidence:
+- 486 tests passent sous Python 3.12.10.
+- Doppler vérifié avec SGP4, un survol de BepiColombo comparé à une référence à 1 s et un noyau SPICE synthétique.
+- TCP testé sur boucle locale avec trames fragmentées ou regroupées, client ralenti, reconnexion, conflit de port et sortie du client de référence. Un essai couvre la boucle locale IPv6.
+- Qt Windows. Le facteur de la Lune s’affiche à l’arrêt. Le client reçoit le facteur et les instantanés, y compris pendant un rejeu qui conserve sa cible distincte. Les retours simulés sont identifiés et disparaissent à la déconnexion. Le serveur s’arrête avec la fenêtre.
+- L’empreinte SHA-256 de settings.txt est identique avant et après les essais locaux.
+changed_files:
+- src/antrack/core/pointing_feed.py
+- src/antrack/core/pointing_server.py
+- src/antrack/core/telemetry.py
+- src/antrack/gui/main_ui.py
+- src/antrack/gui/tracking_ui.py
+- src/antrack/tracking/doppler.py
+- src/antrack/tracking/ephemeris_service.py
+- src/antrack/tracking/horizons_precision.py
+- src/antrack/tracking/spacecrafts.py
+- src/antrack/utils/settings_schema.py
+- scripts/pointing_client.py
+- docs/POINTING_PROTOCOL.md
+verification:
+  status: pass
+  checks:
+  - pytest 3.12
+  - Recette Qt Windows et client TCP de référence
+  - Contrats SR
+next_action: Valider la consommation des données dans le futur logiciel SDR et avec une antenne connectée. AN-TIME peut avancer indépendamment.
+stop_reason: null

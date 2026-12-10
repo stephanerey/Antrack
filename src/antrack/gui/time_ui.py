@@ -96,7 +96,7 @@ class TimeUiMixin:
                 return hhmm
             if -2 <= d_days <= 2:
                 sign = "+" if d_days > 0 else "-"
-                return f"{sign}{abs(d_days)}j {hhmm}"
+                return f"{sign}{abs(d_days)}d {hhmm}"
             return dt_display.strftime("%m-%d %H:%M")
         return dt_display.strftime("%Y-%m-%d %H:%M:%S")
 

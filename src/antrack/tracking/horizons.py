@@ -4,17 +4,25 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import os
 import re
 import ssl
 import tempfile
 import threading
 import time
+from bisect import bisect_left
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from itertools import islice
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+from urllib.error import HTTPError
 from urllib.parse import urlencode
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
+
+from antrack.app_info import version
 
 try:
     import certifi
@@ -24,10 +32,31 @@ except Exception:  # pragma: no cover - certifi is normally installed with skyfi
 
 HORIZONS_API_URL = "https://ssd.jpl.nasa.gov/api/horizons.api"
 HORIZONS_SOURCE_URL = "https://ssd.jpl.nasa.gov/horizons/"
+HORIZONS_USER_AGENT = f"Antrack/{version.lstrip('v')} (+https://github.com/stephanerey/Antrack/issues)"
+_REQUEST_LOCK = threading.Lock()
+_REQUEST_GAP_S = 1.0
+_NEXT_REQUEST = 0.0
+_MAX_PENDING_TRACKS = 12
+_MAX_TRACK_CANDIDATES = 64
+_FORECAST_STEPS = (60, 15, 5)
 
 
 class HorizonsEphemerisUnavailable(ValueError):
     """The target exists, but Horizons has no trajectory for the requested date."""
+
+
+@dataclass(slots=True)
+class _DatedTrajectory:
+    angles: list[tuple[float, float, float]]
+    ranges_au: list[float | None] | None = None
+
+
+def _positive_range_au(value: str | None) -> float | None:
+    try:
+        distance = float(value)
+    except (TypeError, ValueError):
+        return None
+    return distance if math.isfinite(distance) and distance > 0.0 else None
 
 
 def _utc_now() -> datetime:
@@ -77,8 +106,15 @@ class HorizonsSpacecraftClient:
             if str(name).strip() and str(target_id).strip()
         }
         self._targets: Dict[str, Tuple[str, str]] = {}
-        self._tracks: Dict[str, List[Tuple[float, float, float]]] = {}
+        self._tracks: dict[str, _DatedTrajectory] = {}
         self._track_failures: Dict[str, Tuple[float, str, float]] = {}
+        self._forecast_retry: dict[tuple[str, int], float] = {}
+        self._forecast_active: set[tuple[str, int]] = set()
+        self._track_queue: dict[str, int] = {}
+        self._track_checks: dict[str, float] = {}
+        self._track_in_flight: str | None = None
+        self._track_worker_running = False
+        self._track_worker_closed = False
         self._availability: Dict[str, Tuple[str, float, str]] = {}
         self._lock = threading.RLock()
         self._load_catalog_cache()
@@ -90,13 +126,37 @@ class HorizonsSpacecraftClient:
         return ssl.create_default_context(cafile=certifi.where())
 
     def _request(self, params: Dict[str, str]) -> str:
-        query = urlencode(params)
-        with urlopen(
-            f"{HORIZONS_API_URL}?{query}",
-            timeout=self.timeout_s,
-            context=self._ssl_context(),
-        ) as response:
-            payload = response.read()
+        global _NEXT_REQUEST
+        request = Request(
+            f"{HORIZONS_API_URL}?{urlencode(params)}",
+            headers={"User-Agent": HORIZONS_USER_AGENT, "Accept": "application/json"},
+        )
+        with _REQUEST_LOCK:
+            with self._lock:
+                if self._track_worker_closed:
+                    raise RuntimeError("Horizons client is closed")
+            delay = _NEXT_REQUEST - time.monotonic()
+            if delay > _REQUEST_GAP_S:
+                raise TimeoutError("JPL Horizons requests are temporarily deferred after a server response")
+            if delay > 0:
+                time.sleep(delay)
+            try:
+                with urlopen(request, timeout=self.timeout_s, context=self._ssl_context()) as response:
+                    payload = response.read()
+            except HTTPError as exc:
+                if exc.code in (429, 503):
+                    retry_after = exc.headers.get("Retry-After", "60") if exc.headers is not None else "60"
+                    try:
+                        retry = int(retry_after)
+                    except (TypeError, ValueError):
+                        try:
+                            retry = (parsedate_to_datetime(retry_after) - _utc_now()).total_seconds()
+                        except (TypeError, ValueError, OverflowError):
+                            retry = 60
+                    _NEXT_REQUEST = time.monotonic() + max(60, retry)
+                raise
+            finally:
+                _NEXT_REQUEST = max(_NEXT_REQUEST, time.monotonic() + _REQUEST_GAP_S)
         data = json.loads(payload.decode("utf-8"))
         result = str(data.get("result") or "")
         if not result:
@@ -262,7 +322,7 @@ class HorizonsSpacecraftClient:
             record = self._availability.get(str(target_id))
         if record is not None:
             return record[0]
-        rows = self._load_track_cache(str(target_id))
+        rows = self._load_track_cache(str(target_id)).angles
         current_jd = _datetime_to_jd(_utc_now())
         if rows and rows[0][0] <= current_jd <= rows[-1][0]:
             return "active"
@@ -280,10 +340,14 @@ class HorizonsSpacecraftClient:
         safe_id = re.sub(r"[^0-9-]+", "_", str(target_id))
         return self.cache_dir / f"track_{safe_id}.csv"
 
+    def _forecast_path(self, target_id: str, step_minutes: int) -> Path:
+        safe_id = re.sub(r"[^0-9-]+", "_", str(target_id))
+        return self.cache_dir / f"forecast_{safe_id}_{step_minutes}m.csv"
+
     @staticmethod
-    def _parse_track_result(result: str) -> List[Tuple[float, float, float]]:
+    def _parse_track_result(result: str, *, include_range: bool = False) -> _DatedTrajectory:
         in_rows = False
-        rows: List[Tuple[float, float, float]] = []
+        rows = {}
         for line in result.splitlines():
             stripped = line.strip()
             if stripped == "$$SOE":
@@ -295,30 +359,59 @@ class HorizonsSpacecraftClient:
                 continue
             fields = next(csv.reader([line]))
             try:
-                rows.append((float(fields[0]), float(fields[3]), float(fields[4])))
+                angles = (float(fields[0]), float(fields[3]), float(fields[4]))
             except (IndexError, TypeError, ValueError):
                 continue
-        return rows
+            if all(map(math.isfinite, angles)):
+                # Observer quantity 20 appends delta (AU), then deldot (km/s).
+                distance = _positive_range_au(fields[5]) if include_range and len(fields) > 5 else None
+                rows[angles[0]] = angles, distance
+        ordered = [rows[jd] for jd in sorted(rows)]
+        return _DatedTrajectory(
+            [angles for angles, _ in ordered],
+            [distance for _, distance in ordered] if include_range else None,
+        )
 
-    def _load_track_cache(self, target_id: str) -> List[Tuple[float, float, float]]:
-        path = self._track_path(target_id)
-        if not path.exists():
-            return []
-        rows: List[Tuple[float, float, float]] = []
+    def _load_track_cache(self, target_id: str) -> _DatedTrajectory:
+        with self._lock:
+            trajectory = self._tracks.get(target_id)
+        if trajectory is not None:
+            return trajectory
+        trajectory = self._read_trajectory(self._track_path(target_id))
+        if trajectory.angles:
+            with self._lock:
+                return self._tracks.setdefault(target_id, trajectory)
+        return trajectory
+
+    def _read_trajectory(self, path: Path) -> _DatedTrajectory:
+        rows = []
+        has_range = False
         try:
             with path.open("r", newline="", encoding="utf-8-sig") as handle:
-                for row in csv.DictReader(handle):
-                    rows.append((float(row["JD_UTC"]), float(row["RA_deg"]), float(row["DEC_deg"])))
+                reader = csv.DictReader(handle)
+                has_range = "Delta_AU" in (reader.fieldnames or ())
+                for row in reader:
+                    angles = (float(row["JD_UTC"]), float(row["RA_deg"]), float(row["DEC_deg"]))
+                    if all(map(math.isfinite, angles)):
+                        rows.append((angles, _positive_range_au(row.get("Delta_AU"))))
+        except FileNotFoundError:
+            return _DatedTrajectory([])
         except Exception as exc:
             if self.logger:
-                self.logger.warning(f"[Horizons] track cache read failed for {target_id}: {exc}")
-            return []
-        rows.sort(key=lambda item: item[0])
-        return rows
+                self.logger.warning(f"[Horizons] trajectory cache read failed for {path.name}: {exc}")
+            return _DatedTrajectory([])
+        rows.sort(key=lambda item: item[0][0])
+        return _DatedTrajectory(
+            [angles for angles, _ in rows],
+            [distance for _, distance in rows] if has_range else None,
+        )
 
-    def _download_track(self, target_id: str, center_time: datetime) -> List[Tuple[float, float, float]]:
-        start = center_time.astimezone(timezone.utc) - timedelta(hours=12)
-        stop = center_time.astimezone(timezone.utc) + timedelta(hours=36)
+    def _request_trajectory(self, target_id: str, start: datetime, stop: datetime, step_minutes: int):
+        return self._request_observer_trajectory(target_id, start, stop, step_minutes).angles
+
+    def _request_observer_trajectory(
+        self, target_id: str, start: datetime, stop: datetime, step_minutes: int, *, include_range: bool = False
+    ) -> _DatedTrajectory:
         result = self._request(
             {
                 "format": "json",
@@ -328,47 +421,187 @@ class HorizonsSpacecraftClient:
                 "CENTER": "500@399",
                 "START_TIME": start.strftime("%Y-%m-%d %H:%M"),
                 "STOP_TIME": stop.strftime("%Y-%m-%d %H:%M"),
-                # Five-minute samples keep API responses small; interpolation is
-                # sufficient for deep-space targets. Fast Earth orbiters belong
-                # in the CelesTrak/TLE target type.
-                "STEP_SIZE": "5 m",
-                "QUANTITIES": "1",
+                "STEP_SIZE": f"{step_minutes} m",
+                "QUANTITIES": "1,20" if include_range else "1",
                 "CSV_FORMAT": "YES",
                 "ANG_FORMAT": "DEG",
                 "CAL_FORMAT": "JD",
                 "OBJ_DATA": "NO",
             }
         )
-        rows = self._parse_track_result(result)
-        if len(rows) < 2:
+        trajectory = self._parse_track_result(result, include_range=include_range)
+        if len(trajectory.angles) < 2:
             match = re.search(r"No ephemeris for target[^\r\n]*", result, flags=re.IGNORECASE)
             if match:
                 raise HorizonsEphemerisUnavailable(match.group(0).strip())
             raise ValueError(f"no usable observer ephemeris returned for Horizons ID {target_id}")
-        self._atomic_write_rows(self._track_path(target_id), ["JD_UTC", "RA_deg", "DEC_deg"], rows)
+        return trajectory
+
+    def _download_track(self, target_id: str, center_time: datetime) -> List[Tuple[float, float, float]]:
+        start = center_time.astimezone(timezone.utc).replace(second=0, microsecond=0) - timedelta(hours=24)
+        stop = start + timedelta(days=4, minutes=5)
+        trajectory = self._request_observer_trajectory(target_id, start, stop, 5, include_range=True)
+        rows = trajectory.angles
+        assert trajectory.ranges_au is not None
+        self._atomic_write_rows(
+            self._track_path(target_id),
+            ["JD_UTC", "RA_deg", "DEC_deg", "Delta_AU"],
+            [(*angles, distance) for angles, distance in zip(rows, trajectory.ranges_au, strict=True)],
+        )
         with self._lock:
-            self._tracks[target_id] = rows
+            self._tracks[target_id] = trajectory
             self._track_failures.pop(target_id, None)
-        self._record_availability(target_id, "active")
+        if rows[0][0] <= _datetime_to_jd(center_time) <= rows[-1][0]:
+            self._record_availability(target_id, "active")
         if self.logger:
             self.logger.info(f"[Horizons] cached {len(rows)} ephemeris rows for target {target_id}")
         return rows
 
-    def _track_for_time(self, target_id: str, when: datetime) -> List[Tuple[float, float, float]]:
-        requested_jd = _datetime_to_jd(when)
+    def cached_forecasts(self, name: str):
+        """Read independent persisted series, coarse first so a later overlay is finer."""
+        target_id = self.target_id(name)
+        if target_id is None:
+            return []
+        return [
+            rows for step in _FORECAST_STEPS
+            if (rows := self._read_trajectory(self._forecast_path(target_id, step)).angles)
+        ]
+
+    def ensure_forecast(self, name: str, start: datetime, stop: datetime) -> bool:
+        """Fetch an explicit forecast away from the tracking worker and its high-rate cache."""
+        target_id = self.target_id(name)
+        if target_id is None:
+            return False
+        start = start.astimezone(timezone.utc)
+        stop = stop.astimezone(timezone.utc)
+        span = stop - start
+        if not timedelta(0) < span <= timedelta(days=367):
+            raise ValueError("The Horizons forecast must span between zero and 367 days")
+        step = 5 if span <= timedelta(days=8) else 15 if span <= timedelta(days=31) else 60
+        first, last = _datetime_to_jd(start), _datetime_to_jd(stop)
+        suitable = (
+            self._read_trajectory(self._forecast_path(target_id, resolution)).angles
+            for resolution in _FORECAST_STEPS if resolution <= step
+        )
+        for rows in (self.cached_track(name), *suitable):
+            if rows and rows[0][0] <= first and rows[-1][0] >= last:
+                return True
+
+        key = (target_id, step)
         with self._lock:
-            rows = self._tracks.get(target_id) or []
-        if not rows:
-            rows = self._load_track_cache(target_id)
-            if rows:
+            if key in self._forecast_active or time.monotonic() < self._forecast_retry.get(key, 0):
+                return False
+            self._forecast_active.add(key)
+        try:
+            start_minute = (start - timedelta(days=1)).replace(second=0, microsecond=0)
+            padded_stop = stop + timedelta(hours=12)
+            samples = math.ceil((padded_stop - start_minute).total_seconds() / (60 * step))
+            stop_minute = start_minute + timedelta(minutes=samples * step)
+            rows = self._request_trajectory(target_id, start_minute, stop_minute, step)
+            self._atomic_write_rows(
+                self._forecast_path(target_id, step), ["JD_UTC", "RA_deg", "DEC_deg"], rows,
+            )
+            if rows[0][0] <= first and rows[-1][0] >= last:
+                return True
+            with self._lock:
+                self._forecast_retry[key] = time.monotonic() + 900.0
+            return False
+        except Exception as exc:
+            retry = 86400.0 if isinstance(exc, HorizonsEphemerisUnavailable) else 900.0
+            with self._lock:
+                self._forecast_retry[key] = time.monotonic() + retry
+            if self.logger:
+                self.logger.warning(f"[Horizons] forecast unavailable for {target_id}: {exc}")
+            return False
+        finally:
+            with self._lock:
+                self._forecast_active.discard(key)
+
+    def queue_tracks(self, names, submit_task, *, priority: int = 0) -> None:
+        """Coalesce visible and selected targets into one bounded background queue."""
+        with self._lock:
+            if self._track_worker_closed:
+                return
+            now = time.monotonic()
+            for name in islice(names, _MAX_TRACK_CANDIDATES):
+                target_id = self.target_id(name)
+                if target_id is None or target_id == self._track_in_flight:
+                    continue
+                failure = self._track_failures.get(target_id)
+                if now < self._track_checks.get(target_id, 0) or (failure and now < failure[0]):
+                    continue
+                if target_id in self._track_queue:
+                    self._track_queue[target_id] = max(priority, self._track_queue[target_id])
+                    continue
+                if len(self._track_queue) >= _MAX_PENDING_TRACKS:
+                    displaced = min(self._track_queue, key=self._track_queue.__getitem__)
+                    if self._track_queue[displaced] >= priority:
+                        continue
+                    self._track_queue.pop(displaced)
+                self._track_queue[target_id] = priority
+            if not self._track_queue or self._track_worker_running:
+                return
+            self._track_worker_running = True
+        try:
+            submit_task(self._drain_tracks)
+        except RuntimeError:
+            with self._lock:
+                self._track_worker_running = False
+
+    def _drain_tracks(self):
+        while True:
+            with self._lock:
+                if self._track_worker_closed or not self._track_queue:
+                    self._track_worker_running = False
+                    return
+                target_id = max(self._track_queue, key=self._track_queue.__getitem__)
+                self._track_queue.pop(target_id)
+                self._track_in_flight = target_id
+            try:
+                self._track_for_time(target_id, _utc_now(), upgrade_range=True)
+            except Exception as exc:
+                if self.logger:
+                    self.logger.warning(f"[Horizons] track warmup failed for {target_id}: {exc}")
+            finally:
                 with self._lock:
-                    self._tracks[target_id] = rows
+                    self._track_in_flight = None
+                    self._track_checks[target_id] = time.monotonic() + 60.0
+
+    def track_refresh_status(self, name: str) -> str:
+        target_id = self.target_id(name)
+        if target_id is None:
+            return "unavailable"
+        with self._lock:
+            if target_id == self._track_in_flight:
+                return "fetching"
+            if target_id in self._track_queue:
+                return "queued"
+            trajectory = self._tracks.get(target_id)
+            rows = trajectory.angles if trajectory else []
+            jd = _datetime_to_jd(_utc_now())
+            if rows and rows[0][0] <= jd <= rows[-1][0]:
+                return "ready"
+            failure = self._track_failures.get(target_id)
+            if failure and time.monotonic() < failure[0]:
+                status = self._availability.get(target_id)
+                return "unavailable" if status and status[0] == "archived" else "cooldown"
+            return "idle"
+
+    def close_track_queue(self) -> None:
+        with self._lock:
+            self._track_worker_closed = True
+            self._track_queue.clear()
+
+    def _track_for_time(self, target_id: str, when: datetime, *, upgrade_range: bool = False) -> List[Tuple[float, float, float]]:
+        requested_jd = _datetime_to_jd(when)
+        trajectory = self._load_track_cache(target_id)
+        rows = trajectory.angles
 
         path = self._track_path(target_id)
         age_hours = _file_age_hours(path)
         fresh = age_hours is not None and age_hours < self.track_refresh_hours
         covered = bool(rows and rows[0][0] <= requested_jd <= rows[-1][0])
-        if fresh and covered:
+        if fresh and covered and (not upgrade_range or trajectory.ranges_au is not None):
             return rows
 
         with self._lock:
@@ -391,7 +624,7 @@ class HorizonsSpacecraftClient:
                     message,
                     time.time(),
                 )
-            if isinstance(exc, HorizonsEphemerisUnavailable):
+            if isinstance(exc, HorizonsEphemerisUnavailable) and not covered:
                 self._record_availability(target_id, "archived", message)
             if self.logger:
                 self.logger.warning(f"[Horizons] track update failed for {target_id}: {message}")
@@ -405,15 +638,53 @@ class HorizonsSpacecraftClient:
             failure = self._track_failures.get(target_id)
         return failure[1] if failure is not None else None
 
+    def cached_track(self, name: str) -> List[Tuple[float, float, float]]:
+        """Read a dated trajectory already in memory or on disk, without refreshing it."""
+        target_id = self.target_id(name)
+        if target_id is None:
+            return []
+        return self._load_track_cache(target_id).angles
+
+    def cached_range_au_at(self, name: str, when: datetime) -> float | None:
+        """Interpolate the geocentric range in AU from a cached live trajectory."""
+        target_id = self.target_id(name)
+        if target_id is None:
+            return None
+        trajectory = self._load_track_cache(target_id)
+        if not trajectory.ranges_au:
+            return None
+
+        jd = _datetime_to_jd(when)
+        rows = trajectory.angles
+        index = bisect_left(rows, jd, key=lambda row: row[0])
+        if index == len(rows):
+            return None
+        if rows[index][0] == jd:
+            return trajectory.ranges_au[index]
+        if index == 0:
+            return None
+        previous = trajectory.ranges_au[index - 1]
+        current = trajectory.ranges_au[index]
+        if previous is None or current is None:
+            return None
+        fraction = (jd - rows[index - 1][0]) / (rows[index][0] - rows[index - 1][0])
+        return previous + (current - previous) * fraction
+
     def radec_at(self, name: str, when: datetime) -> Optional[Tuple[float, float]]:
         """Return interpolated ``(RA hours, DEC degrees)`` for a Horizons spacecraft."""
         target_id = self.target_id(name)
         if target_id is None:
             return None
-        rows = self._track_for_time(target_id, when)
-        if not rows:
-            return None
+        return self._interpolate_radec(self._track_for_time(target_id, when), when)
+
+    def cached_radec_at(self, name: str, when: datetime) -> Optional[Tuple[float, float]]:
+        return self._interpolate_radec(self.cached_track(name), when)
+
+    @staticmethod
+    def _interpolate_radec(rows, when: datetime) -> Optional[Tuple[float, float]]:
         jd = _datetime_to_jd(when)
+        if not rows or not rows[0][0] <= jd <= rows[-1][0]:
+            return None
         low = 0
         high = len(rows)
         while low < high:

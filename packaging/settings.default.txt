@@ -1,0 +1,24 @@
+# Antrack first-launch settings. Set your observing site and antenna connection in Tools > Settings.
+
+[OBSERVER]
+NAME = Greenwich
+LATITUDE = 51.4779
+LONGITUDE = -0.0015
+ALTITUDE = 46
+
+[ANTENNA_CONNECTION]
+MODE = axis_driver
+
+[SDR]
+SOURCE_MODE = simulation
+
+[APPLICATION]
+START_WITH_WINDOWS = false
+START_MINIMIZED = false
+
+[TIME_SYNC]
+ENABLED = false
+LAN_ENABLED = false
+
+[POINTING_SERVER]
+ENABLED = false

@@ -5,18 +5,29 @@ from __future__ import annotations
 import csv
 import inspect
 import logging
+import math
 import threading
 import time
+from copy import deepcopy
 from pathlib import Path
 from typing import Callable, Optional
 
-from PyQt5.QtCore import QObject, pyqtSignal
+from PyQt5.QtCore import QObject, pyqtSignal, pyqtSlot
 
-from antrack.tracking.scan_cross import estimate_cross_offset, generate_cross_points
-from antrack.tracking.scan_grid import generate_grid_points
-from antrack.tracking.scan_peak import estimate_four_point_divergence_peak, estimate_separable_parabolic_peak
+from antrack.tracking.scan_cross import generate_cross_points, generate_elevation_cut
+from antrack.tracking.scan_grid import generate_grid_elevation_refinement, generate_grid_points
+from antrack.tracking.scan_peak import (
+    build_raster_heatmap,
+    estimate_cross_peak,
+    estimate_cut_peak,
+    estimate_grid_peak,
+)
 from antrack.tracking.scan_results import make_scan_result, make_scan_sample
 from antrack.tracking.scan_spiral import generate_spiral_points, spiral_samples_to_grid
+
+
+class _ScanPointError(RuntimeError):
+    code = "invalid_measurement"
 
 
 class ScanSession(QObject):
@@ -27,14 +38,15 @@ class ScanSession(QObject):
     completed = pyqtSignal(dict)
     state_changed = pyqtSignal(str)
     error = pyqtSignal(str)
+    _run_event = pyqtSignal(int, str, object)
 
     def __init__(
         self,
         *,
         thread_manager=None,
         move_to: Optional[Callable[[float, float], None]] = None,
-        measure: Optional[Callable[[dict], float]] = None,
-        wait_for_settle: Optional[Callable[[float, float, float], None]] = None,
+        measure: Optional[Callable[[dict], float | dict]] = None,
+        wait_for_settle: Optional[Callable[..., dict | None]] = None,
         center_provider: Optional[Callable[[], object]] = None,
         telemetry_provider: Optional[Callable[[], object]] = None,
         logger: Optional[logging.Logger] = None,
@@ -54,39 +66,90 @@ class ScanSession(QObject):
         self._pause_event = threading.Event()
         self._pause_event.set()
         self._stop_event = threading.Event()
+        self._run_generation = 0
+        self._active = False
         self._latest_result = None
+        self.latest_failure: dict | None = None
+        self._run_event.connect(self._deliver_run_event)
 
     @property
     def latest_result(self):
         return self._latest_result
 
     def start(self, config: dict) -> None:
+        # Private values can bind this run to live controllers and an SDR stream.
+        config = {key: value if key.startswith("_scan_") else deepcopy(value) for key, value in config.items()}
+        self._run_generation += 1
+        run_id = self._run_generation
+        config["_scan_run_id"] = run_id
+        config["_scan_cancelled"] = lambda: not self.accepts_run(run_id)
+        self.latest_failure = None
+        self._active = True
         self._pause_event.set()
         self._stop_event.clear()
         self.state_changed.emit("running")
-        if self.thread_manager is not None:
-            self.thread_manager.start_thread(self._thread_name, self._run, config)
-        else:
-            thread = threading.Thread(target=self._run, args=(config,), name=self._thread_name, daemon=True)
-            thread.start()
+        thread_name = f"{self._thread_name}-{run_id}"
+        try:
+            if self.thread_manager is not None:
+                self.thread_manager.start_thread(thread_name, self._run, config)
+            else:
+                thread = threading.Thread(target=self._run, args=(config,), name=thread_name, daemon=True)
+                thread.start()
+        except Exception as exc:
+            self._report_failure(run_id, exc)
 
     def pause(self) -> None:
-        self._pause_event.clear()
-        self.state_changed.emit("paused")
+        if self._active:
+            self._pause_event.clear()
+            self.state_changed.emit("paused")
 
     def resume(self) -> None:
-        self._pause_event.set()
-        self.state_changed.emit("running")
+        if self._active:
+            self._pause_event.set()
+            self.state_changed.emit("running")
 
     def stop(self) -> None:
+        self._run_generation += 1
+        self._active = False
         self._stop_event.set()
         self._pause_event.set()
-        if self.thread_manager is not None:
-            try:
-                self.thread_manager.stop_thread(self._thread_name)
-            except Exception:
-                pass
+        # The worker can be waiting for a queued motion request on this thread.
+        # Invalidate it without blocking the UI or letting it reuse a new run's thread.
         self.state_changed.emit("stopped")
+
+    def is_running(self) -> bool:
+        return self._active
+
+    def accepts_run(self, run_id: int | None) -> bool:
+        """Check whether a worker or queued UI request still belongs to this run."""
+        return not self._stop_event.is_set() and (run_id is None or run_id == self._run_generation)
+
+    @pyqtSlot(int, str, object)
+    def _deliver_run_event(self, run_id: int, kind: str, payload: object) -> None:
+        # A worker can enqueue a valid event immediately before Stop or a new scan.
+        # Check again on the owning thread before that event can affect the UI.
+        if not self.accepts_run(run_id):
+            return
+        if kind == "progress":
+            self.progress_updated.emit(payload)
+        elif kind == "point":
+            self.point_measured.emit(payload)
+        elif kind == "completed":
+            self._latest_result = payload
+            self.completed.emit(payload)
+        elif kind == "error":
+            self.latest_failure = payload
+            self.error.emit(payload["message"])
+        elif kind == "state":
+            self._active = False
+            self.state_changed.emit(payload)
+
+    def _report_failure(self, run_id: int, exc: Exception) -> None:
+        if self.accepts_run(run_id):
+            self.logger.exception("Scan session failed: %s", exc)
+            code = getattr(exc, "code", "timeout" if isinstance(exc, TimeoutError) else "error")
+            self._run_event.emit(run_id, "error", {"code": str(code), "message": str(exc)})
+            self._run_event.emit(run_id, "state", "error")
 
     def export_csv(self, samples: list[dict], path: Path) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -122,13 +185,14 @@ class ScanSession(QObject):
                 )
         return path
 
-    def _wait_if_paused_or_stopped(self) -> None:
-        while not self._pause_event.is_set():
-            if self._stop_event.is_set():
-                raise InterruptedError("Scan stop requested.")
-            time.sleep(0.05)
-        if self._stop_event.is_set():
+    def _require_current_run(self, run_id: int) -> None:
+        if not self.accepts_run(run_id):
             raise InterruptedError("Scan stop requested.")
+
+    def _wait_if_paused_or_stopped(self, run_id: int) -> None:
+        while not self._pause_event.wait(timeout=0.05):
+            self._require_current_run(run_id)
+        self._require_current_run(run_id)
 
     @staticmethod
     def _uses_dynamic_center(config: dict) -> bool:
@@ -189,29 +253,19 @@ class ScanSession(QObject):
     def _signed_az_delta_deg(value_deg: float, reference_deg: float) -> float:
         return float(((float(value_deg) - float(reference_deg) + 180.0) % 360.0) - 180.0)
 
-    @staticmethod
-    def _estimate_peak(samples: list[dict], config: dict) -> dict | None:
-        estimator = str(config.get("peak_estimator", "best_sample")).strip().lower()
-        if estimator in {"4point", "four_point", "four_point_divergence", "divergence"}:
-            peak = estimate_four_point_divergence_peak(samples)
-            if peak is not None:
-                return peak
-        best_sample = max(samples, key=lambda point: float(point.get("value", float("-inf"))))
-        return estimate_separable_parabolic_peak(
-            samples,
-            center_az_deg=float(best_sample.get("theoretical_az", config.get("center_az_deg", 0.0))),
-            center_el_deg=float(best_sample.get("theoretical_el", config.get("center_el_deg", 0.0))),
-        )
-
     def _measure_point(self, point: dict, config: dict) -> dict:
-        self._wait_if_paused_or_stopped()
+        run_id = int(config.get("_scan_run_id", self._run_generation))
+        self._wait_if_paused_or_stopped(run_id)
         point = self._materialize_point(point, config)
         az = float(point["az"])
         el = float(point["el"])
-        progress_snapshot = dict(point)
         current = int(config.get("_progress_current", 0))
         total = int(config.get("_progress_total", 0))
-        self.progress_updated.emit({"current": current, "total": total, "point": progress_snapshot, "stage": "move"})
+        progress = {"current": current, "total": total, "point": dict(point), "_scan_run_id": run_id}
+        move_progress = {**progress, "stage": "move"}
+        if planned_segment := config.get("_progress_plan"):
+            move_progress["planned_segment"] = planned_segment
+        self._run_event.emit(run_id, "progress", move_progress)
         self.logger.debug(
             "[ScanPoint] idx=%d/%d target_az=%.3f target_el=%.3f theo_az=%.3f theo_el=%.3f offset_az=%.3f offset_el=%.3f phase=move",
             current,
@@ -224,6 +278,7 @@ class ScanSession(QObject):
             float(point.get("relative_el_deg", point.get("offset_el", 0.0))),
         )
         if self.move_to is not None:
+            self._require_current_run(run_id)
             try:
                 self.move_to(point=point, config=config)
             except TypeError as exc:
@@ -234,24 +289,32 @@ class ScanSession(QObject):
                     self.move_to(az, el)
                 else:
                     raise exc
+        self._require_current_run(run_id)
         settle_s = float(config.get("settle_s", 0.2))
+        pose_evidence = None
         if self.wait_for_settle is not None:
-            self.progress_updated.emit({"current": current, "total": total, "point": progress_snapshot, "stage": "settle"})
+            self._run_event.emit(run_id, "progress", {**progress, "stage": "settle"})
+            self._require_current_run(run_id)
             try:
-                self.wait_for_settle(point=point, config=config, settle_s=settle_s)
+                pose_evidence = self.wait_for_settle(point=point, config=config, settle_s=settle_s)
             except TypeError as exc:
                 try:
                     signature = inspect.signature(self.wait_for_settle)
                     signature.bind_partial(point=point, config=config, settle_s=settle_s)
                 except Exception:
-                    self.wait_for_settle(az, el, settle_s)
+                    pose_evidence = self.wait_for_settle(az, el, settle_s)
                 else:
                     raise exc
         else:
             time.sleep(settle_s)
+        settled_monotonic_s = time.monotonic()
+        self._require_current_run(run_id)
         if self.measure is None:
             raise RuntimeError("No measure callback configured for ScanSession.")
-        self.progress_updated.emit({"current": current, "total": total, "point": progress_snapshot, "stage": "measure"})
+        config["_scan_settled_monotonic_s"] = settled_monotonic_s
+        config["_scan_pose_evidence"] = pose_evidence
+        self._run_event.emit(run_id, "progress", {**progress, "stage": "measure"})
+        self._require_current_run(run_id)
         telemetry = self._telemetry_snapshot()
         requested_offset_az = float(point.get("relative_az_deg", point.get("offset_az", 0.0)))
         requested_offset_el = float(point.get("relative_el_deg", point.get("offset_el", 0.0)))
@@ -288,7 +351,21 @@ class ScanSession(QObject):
             offset_error_az,
             offset_error_el,
         )
-        value = float(self.measure(config))
+        self._require_current_run(run_id)
+        measurement = self.measure(config)
+        self._require_current_run(run_id)
+        iq_evidence = None
+        if isinstance(measurement, dict):
+            iq_evidence = dict(measurement)
+            value = float(iq_evidence.pop("value"))
+            if iq_evidence.get("started_monotonic") is not None:
+                iq_start = float(iq_evidence["started_monotonic"])
+                if not math.isfinite(iq_start) or iq_start < settled_monotonic_s:
+                    raise _ScanPointError("The IQ measurement started before the antenna settled.")
+        else:
+            value = float(measurement)
+        if not math.isfinite(value):
+            raise _ScanPointError("The SDR did not return a finite measurement.")
         sample = make_scan_sample(
             point,
             value,
@@ -302,7 +379,14 @@ class ScanSession(QObject):
         sample["actual_offset_el"] = actual_offset_el
         sample["offset_error_az"] = offset_error_az
         sample["offset_error_el"] = offset_error_el
-        self.point_measured.emit(sample)
+        sample["_scan_run_id"] = run_id
+        sample["settled_monotonic_s"] = settled_monotonic_s
+        if isinstance(pose_evidence, dict):
+            sample["pose_evidence"] = dict(pose_evidence)
+        if iq_evidence is not None:
+            sample["iq_evidence"] = iq_evidence
+        self._require_current_run(run_id)
+        self._run_event.emit(run_id, "point", sample)
         self.logger.debug(
             "[ScanPoint] idx=%d/%d value=%.3f target_az=%.3f target_el=%.3f theo_az=%.3f theo_el=%.3f offset_az=%.3f offset_el=%.3f actual_az=%s actual_el=%s actual_offset_az=%s actual_offset_el=%s offset_error_az=%s offset_error_el=%s",
             current,
@@ -321,139 +405,222 @@ class ScanSession(QObject):
             offset_error_az,
             offset_error_el,
         )
-        self.progress_updated.emit({"current": current, "total": total, "point": sample, "stage": "done"})
+        self._run_event.emit(run_id, "progress", {**progress, "point": sample, "stage": "done"})
         return sample
 
+    def _measure_scan_points(
+        self,
+        points: list[dict],
+        config: dict,
+        samples: list[dict],
+        *,
+        total: int,
+        announce_plan: bool = False,
+    ) -> None:
+        for index, point in enumerate(points, start=1):
+            point_config = {
+                **config,
+                "_progress_current": len(samples) + 1,
+                "_progress_total": total,
+            }
+            if index == 1 and announce_plan:
+                point_config["_progress_plan"] = points
+            samples.append(self._measure_point(point, point_config))
+        self._require_current_run(int(config.get("_scan_run_id", self._run_generation)))
+
+    def _run_grid(self, config: dict, center_az: float, center_el: float) -> dict:
+        span_az = float(config.get("span_az_deg", config.get("span_deg", 2.0)))
+        span_el = float(config.get("span_el_deg", config.get("span_deg", 2.0)))
+        step = float(config.get("step_deg", 0.5))
+        order = str(config.get("order", "zigzag"))
+        relative = self._uses_dynamic_center(config)
+        method = str(config.get("peak_estimator", "auto")).strip().lower()
+        points = generate_grid_points(center_az, center_el, span_az, span_el, step, order=order)
+        nominal_refinement = generate_grid_elevation_refinement(
+            center_az, center_el, span_el, step, peak_az_offset_deg=0.0, peak_el_offset_deg=0.0,
+        )
+        samples: list[dict] = []
+        self._measure_scan_points(points, config, samples, total=len(points) + len(nominal_refinement))
+        raster_samples = list(samples)
+
+        coarse_peak = estimate_grid_peak(raster_samples, relative=relative, method=method)
+        refinement_points: list[dict] = []
+        if coarse_peak is not None:
+            peak_az_offset = coarse_peak["az_error_deg"] if relative else coarse_peak["az"] - center_az
+            peak_el_offset = coarse_peak["el_error_deg"] if relative else coarse_peak["el"] - center_el
+            refinement_points = generate_grid_elevation_refinement(
+                center_az,
+                center_el,
+                span_el,
+                step,
+                peak_az_offset_deg=peak_az_offset,
+                peak_el_offset_deg=peak_el_offset,
+            )
+        self._measure_scan_points(
+            refinement_points,
+            config,
+            samples,
+            total=len(raster_samples) + len(refinement_points),
+            announce_plan=True,
+        )
+        elevation_samples = samples[len(raster_samples):]
+        result = make_scan_result(
+            strategy="grid",
+            samples=samples,
+            center_az_deg=center_az,
+            center_el_deg=center_el,
+            peak_estimate=(
+                estimate_grid_peak(raster_samples, elevation_samples, relative=relative, method=method)
+                if elevation_samples else coarse_peak
+            ),
+        )
+        result.update(
+            raster_samples=raster_samples,
+            elevation_samples=elevation_samples,
+            heatmap=build_raster_heatmap(raster_samples, relative=relative),
+            refinement_az_deg=(
+                refinement_points[0]["relative_az_deg" if relative else "az"] if refinement_points else None
+            ),
+        )
+        return result
+
+    def _run_cross(self, config: dict, center_az: float, center_el: float) -> dict:
+        curves = generate_cross_points(
+            center_az, center_el, float(config.get("span_deg", 2.0)), float(config.get("step_deg", 0.5)),
+        )
+        total = len(curves["azimuth"]) + len(curves["elevation"])
+        samples: list[dict] = []
+        self._measure_scan_points(curves["azimuth"], config, samples, total=total)
+        az_samples = list(samples)
+        relative = self._uses_dynamic_center(config)
+        measured_only = str(config.get("peak_estimator", "auto")).strip().lower() == "best_sample"
+        best_az_point = max(az_samples, key=lambda point: point["value"])
+        az_peak = estimate_cut_peak(az_samples, "az", relative=relative)
+        if az_peak is None or measured_only:
+            refinement_az = best_az_point["relative_az_deg" if relative else "az"]
+        else:
+            refinement_az = az_peak["interpolated_position"]
+        elevation_points = generate_elevation_cut(
+            center_az,
+            center_el,
+            refinement_az if relative else refinement_az - center_az,
+            [point["relative_el_deg"] for point in curves["elevation"]],
+            phase="cross_el",
+        )
+        self._measure_scan_points(elevation_points, config, samples, total=total, announce_plan=True)
+        el_samples = samples[len(az_samples):]
+        result = make_scan_result(
+            strategy="cross",
+            samples=samples,
+            center_az_deg=center_az,
+            center_el_deg=center_el,
+            peak_estimate=None if measured_only else estimate_cross_peak(az_samples, el_samples, relative=relative),
+        )
+        result.update(
+            best_az_point=best_az_point,
+            best_el_point=max(el_samples, key=lambda point: point["value"]),
+            refinement_az_deg=refinement_az,
+        )
+        return result
+
+    def _run_adaptive(self, config: dict, center_az: float, center_el: float) -> dict:
+        coarse_span = float(config.get("coarse_span_deg", config.get("span_deg", 2.0)))
+        order = str(config.get("order", "zigzag"))
+        coarse_points = generate_grid_points(
+            center_az, center_el, coarse_span, coarse_span,
+            float(config.get("coarse_step_deg", config.get("step_deg", 0.5))), order=order, phase="coarse",
+        )
+        samples: list[dict] = []
+        self._measure_scan_points(coarse_points, config, samples, total=len(coarse_points))
+        coarse_best = max(samples, key=lambda point: point["value"])
+        fine_span = float(config.get("fine_span_deg", max(0.2, float(config.get("span_deg", 2.0)) / 5.0)))
+        fine_center_az = center_az + float(coarse_best["relative_az_deg"])
+        fine_center_el = center_el + float(coarse_best["relative_el_deg"])
+        fine_points = generate_grid_points(
+            fine_center_az, fine_center_el, fine_span, fine_span,
+            float(config.get("fine_step_deg", max(0.05, float(config.get("step_deg", 0.5)) / 5.0))),
+            order=order, phase="fine",
+        )
+        for point in fine_points:
+            relative_az = float(point["az"]) - center_az
+            relative_el = float(point["el"]) - center_el
+            point.update(
+                relative_az_deg=relative_az,
+                relative_el_deg=relative_el,
+                scan_offset_az_deg=relative_az,
+                scan_offset_el_deg=relative_el,
+            )
+        self._measure_scan_points(
+            fine_points, config, samples, total=len(coarse_points) + len(fine_points), announce_plan=True,
+        )
+        relative = self._uses_dynamic_center(config)
+        method = str(config.get("peak_estimator", "auto")).strip().lower()
+        peak = estimate_grid_peak(samples[len(coarse_points):], relative=relative, method=method)
+        best_sample = max(samples, key=lambda point: point["value"])
+        result = make_scan_result(
+            strategy="adaptive",
+            samples=samples,
+            center_az_deg=center_az,
+            center_el_deg=center_el,
+            best_point=best_sample,
+            peak_estimate=peak if peak is not None and peak["value"] >= best_sample["value"] else None,
+        )
+        result["raster_samples"] = samples[:len(coarse_points)]
+        result["heatmap"] = build_raster_heatmap(result["raster_samples"], relative=relative)
+        return result
+
+    def _run_spiral(self, config: dict, center_az: float, center_el: float) -> dict:
+        points = generate_spiral_points(
+            center_az,
+            center_el,
+            float(config.get("span_deg", 2.0)),
+            float(config.get("radial_step_deg", config.get("step_deg", 0.25))),
+            turns=int(config.get("turns", 0) or 0) or None,
+        )
+        samples: list[dict] = []
+        self._measure_scan_points(points, config, samples, total=len(points))
+        result = make_scan_result(
+            strategy="spiral", samples=samples, center_az_deg=center_az, center_el_deg=center_el,
+        )
+        heatmap_samples = samples
+        if self._uses_dynamic_center(config):
+            heatmap_samples = [
+                {"az": sample["relative_az_deg"], "el": sample["relative_el_deg"], "value": sample["value"]}
+                for sample in samples
+            ]
+        result["heatmap"] = spiral_samples_to_grid(
+            heatmap_samples, float(config.get("grid_step_deg", config.get("step_deg", 0.25))),
+        )
+        return result
+
     def _run(self, config: dict) -> None:
+        run_id = int(config.get("_scan_run_id", self._run_generation))
         try:
+            self._require_current_run(run_id)
             strategy = str(config.get("strategy", "grid")).strip().lower()
             center_az = float(config.get("center_az_deg", 0.0))
             center_el = float(config.get("center_el_deg", 0.0))
-            samples: list[dict] = []
-
-            if strategy == "cross":
-                curves = generate_cross_points(
-                    center_az,
-                    center_el,
-                    float(config.get("span_deg", 2.0)),
-                    float(config.get("step_deg", 0.5)),
-                )
-                total = len(curves["azimuth"]) + len(curves["elevation"])
-                for index, point in enumerate(curves["azimuth"] + curves["elevation"], start=1):
-                    point_config = dict(config)
-                    point_config["_progress_current"] = index
-                    point_config["_progress_total"] = total
-                    sample = self._measure_point(point, point_config)
-                    samples.append(sample)
-                az_curve = [sample for sample in samples if sample.get("axis") == "az"]
-                el_curve = [sample for sample in samples if sample.get("axis") == "el"]
-                cross_result = estimate_cross_offset(az_curve, el_curve, center_az, center_el)
-                best_point = max(samples, key=lambda point: point["value"])
-                result = make_scan_result(
-                    strategy=strategy,
-                    samples=samples,
-                    center_az_deg=center_az,
-                    center_el_deg=center_el,
-                    best_point=best_point,
-                    peak_estimate=self._estimate_peak(samples, config),
-                )
-                result.update(
-                    {
-                        "best_az_point": cross_result.get("best_az_point"),
-                        "best_el_point": cross_result.get("best_el_point"),
-                    }
-                )
+            if strategy == "grid":
+                result = self._run_grid(config, center_az, center_el)
+            elif strategy == "cross":
+                result = self._run_cross(config, center_az, center_el)
+            elif strategy == "adaptive":
+                result = self._run_adaptive(config, center_az, center_el)
+            elif strategy == "spiral":
+                result = self._run_spiral(config, center_az, center_el)
             else:
-                if strategy == "spiral":
-                    points = generate_spiral_points(
-                        center_az,
-                        center_el,
-                        float(config.get("span_deg", 2.0)),
-                        float(config.get("radial_step_deg", config.get("step_deg", 0.25))),
-                        turns=int(config.get("turns", 0) or 0) or None,
-                    )
-                elif strategy == "adaptive":
-                    coarse_points = generate_grid_points(
-                        center_az,
-                        center_el,
-                        float(config.get("coarse_span_deg", config.get("span_deg", 2.0))),
-                        float(config.get("coarse_span_deg", config.get("span_deg", 2.0))),
-                        float(config.get("coarse_step_deg", config.get("step_deg", 0.5))),
-                        order=str(config.get("order", "zigzag")),
-                        phase="coarse",
-                    )
-                    total = len(coarse_points)
-                    for index, point in enumerate(coarse_points, start=1):
-                        point_config = dict(config)
-                        point_config["_progress_current"] = index
-                        point_config["_progress_total"] = total
-                        sample = self._measure_point(point, point_config)
-                        samples.append(sample)
-                    coarse_best = max(samples, key=lambda point: point["value"])
-                    fine_points = generate_grid_points(
-                        float(coarse_best["az"]),
-                        float(coarse_best["el"]),
-                        float(config.get("fine_span_deg", max(0.2, float(config.get("span_deg", 2.0)) / 5.0))),
-                        float(config.get("fine_span_deg", max(0.2, float(config.get("span_deg", 2.0)) / 5.0))),
-                        float(config.get("fine_step_deg", max(0.05, float(config.get("step_deg", 0.5)) / 5.0))),
-                        order=str(config.get("order", "zigzag")),
-                        phase="fine",
-                    )
-                    for point in fine_points:
-                        relative_az = float(point["az"]) - center_az
-                        relative_el = float(point["el"]) - center_el
-                        point["relative_az_deg"] = relative_az
-                        point["relative_el_deg"] = relative_el
-                        point["scan_offset_az_deg"] = relative_az
-                        point["scan_offset_el_deg"] = relative_el
-                    start_index = len(samples)
-                    total = start_index + len(fine_points)
-                    for offset, point in enumerate(fine_points, start=1):
-                        point_config = dict(config)
-                        point_config["_progress_current"] = start_index + offset
-                        point_config["_progress_total"] = total
-                        sample = self._measure_point(point, point_config)
-                        samples.append(sample)
-                    points = []
-                else:
-                    points = generate_grid_points(
-                        center_az,
-                        center_el,
-                        float(config.get("span_az_deg", config.get("span_deg", 2.0))),
-                        float(config.get("span_el_deg", config.get("span_deg", 2.0))),
-                        float(config.get("step_deg", 0.5)),
-                        order=str(config.get("order", "zigzag")),
-                    )
+                raise ValueError(f"Unsupported scan strategy: {strategy}")
 
-                if strategy in {"grid", "spiral"}:
-                    total = len(points)
-                    for index, point in enumerate(points, start=1):
-                        point_config = dict(config)
-                        point_config["_progress_current"] = index
-                        point_config["_progress_total"] = total
-                        sample = self._measure_point(point, point_config)
-                        samples.append(sample)
-
-                result = make_scan_result(
-                    strategy=strategy,
-                    samples=samples,
-                    center_az_deg=center_az,
-                    center_el_deg=center_el,
-                    peak_estimate=self._estimate_peak(samples, config),
-                )
-                if strategy == "spiral":
-                    result["heatmap"] = spiral_samples_to_grid(samples, float(config.get("grid_step_deg", config.get("step_deg", 0.25))))
-
+            self._require_current_run(run_id)
             if self.export_dir is not None and config.get("export_name"):
-                export_path = self.export_csv(samples, Path(self.export_dir) / str(config["export_name"]))
+                export_path = self.export_csv(result["samples"], Path(self.export_dir) / str(config["export_name"]))
                 result["export_path"] = str(export_path)
 
-            self._latest_result = result
-            self.completed.emit(result)
-            self.state_changed.emit("completed")
+            self._require_current_run(run_id)
+            result["_scan_run_id"] = run_id
+            self._run_event.emit(run_id, "completed", result)
+            self._run_event.emit(run_id, "state", "completed")
         except InterruptedError:
-            self.state_changed.emit("stopped")
+            self._run_event.emit(run_id, "state", "stopped")
         except Exception as exc:
-            self.logger.exception("Scan session failed: %s", exc)
-            self.error.emit(str(exc))
-            self.state_changed.emit("error")
+            self._report_failure(run_id, exc)

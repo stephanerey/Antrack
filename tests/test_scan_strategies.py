@@ -1,3 +1,4 @@
+from itertools import count
 from types import SimpleNamespace
 
 import pytest
@@ -184,7 +185,7 @@ def test_scan_session_recovers_synthetic_offset():
     assert result is not None
     assert abs(result["az_offset_deg"] - 1.0) <= 0.5
     assert abs(result["el_offset_deg"] + 0.5) <= 0.5
-    assert result["peak_estimate"]["method"] in {"grid_peak", "separable_parabolic"}
+    assert result["peak_estimate"]["method"] == "quadratic_2d_el_refined"
     assert result["error_trace"]
     assert all("theoretical_az" in sample for sample in result["samples"])
     assert all("offset_az" in sample for sample in result["samples"])
@@ -301,6 +302,51 @@ def test_repeat_wait_and_pre_measure_stages_do_not_refresh_previous_heatmap():
     assert ui._scan_current_stage == "move"
 
 
+def test_scan_callbacks_journal_the_point_and_state_without_changing_the_export():
+    events = []
+    exported = []
+    ui = ScanUiMixin()
+    ui.telemetry = SimpleNamespace(publish=lambda *event, **timing: events.append((event, timing)))
+    ui._scan_telemetry_id = "active-scan"
+    ui._scan_visual_reset_pending = False
+    ui._scan_samples = []
+    ui._scan_progress_total = 1
+    ui._scan_active_config = {"metric": "snr_relative"}
+    ui._scan_eta = SimpleNamespace(point_completed=lambda **_kwargs: {})
+    ui._update_scan_eta_label = lambda **_kwargs: None
+    ui._write_scan_auto_export_sample = exported.append
+    ui._refresh_scan_path_visuals = lambda: None
+    ui._scan_plot_coordinates = lambda _sample: None
+    ui._sync_scan_profile_metric_ranges = lambda *_args: None
+    ui._update_scan_postprocess_summary = lambda: None
+    ui.scan_horizontal_curve = SimpleNamespace(setData=lambda *_args: None)
+    ui.scan_vertical_curve = SimpleNamespace(setData=lambda *_args: None)
+    ui.status_bar = SimpleNamespace(showMessage=lambda *_args: None)
+
+    sample = make_scan_sample(
+        {"az": 10.0, "el": 20.0, "actual_az": 10.1, "actual_el": 19.9},
+        -75.0,
+        theoretical_az_deg=10.0,
+        theoretical_el_deg=20.0,
+        timestamp=1_700_000_000.0,
+    )
+    ui._on_scan_state_changed("running")
+    ui._on_scan_point_measured(sample)
+    ui._on_scan_state_changed("completed")
+
+    assert exported == ui._scan_samples == [sample]
+    assert [event[:2] for event, _ in events] == [
+        ("scan_state", "scan"), ("scan_measurement", "scan"), ("scan_state", "scan"),
+    ]
+    assert [event[2]["scan_id"] for event, _ in events] == ["active-scan"] * 3
+    measurement, timing = events[1]
+    assert measurement[2]["unit"] == "dB"
+    assert measurement[2]["pre_measurement_actual_az_deg"] == 10.1
+    assert measurement[2]["value"] == -75.0
+    assert timing["measured_at"].timestamp() == sample["timestamp"]
+    assert events[2][0][2]["state"] == "completed"
+
+
 def test_scan_session_emits_progress_stages_during_point_measurement():
     progress = []
 
@@ -380,11 +426,12 @@ def test_scan_session_can_use_four_point_peak_estimator():
 
 
 def test_scan_session_can_materialize_points_around_dynamic_center():
-    centers = iter([(100.0, 30.0), (100.5, 30.25), (101.0, 30.5), (101.5, 30.75)])
+    updates = count()
     moves = []
 
     def center_provider():
-        return next(centers)
+        index = next(updates)
+        return 100.0 + 0.5 * index, 30.0 + 0.25 * index
 
     def move_to(az_deg: float, el_deg: float) -> None:
         moves.append((az_deg, el_deg))
@@ -410,6 +457,7 @@ def test_scan_session_can_materialize_points_around_dynamic_center():
 
     result = session.latest_result
     assert result is not None
+    assert len(moves) == len(result["raster_samples"]) + len(result["elevation_samples"])
     assert moves[0] == (99.0, 29.0)
     assert result["samples"][0]["theoretical_az"] == 100.0
     assert result["samples"][0]["theoretical_el"] == 30.0

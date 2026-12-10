@@ -1,0 +1,55 @@
+schema_version: 1
+task_id: 2026-12-10_an_setup_001
+status: user_testing
+objective: Construire et vérifier l’installateur Antrack Windows x64 et l’import des données d’une version 2.1.1.
+scope:
+  allowed:
+  - Build Windows, installation et désinstallation de validation dans un profil temporaire
+  - Runtime Python, Qt et Soapy privé et données initiales sélectionnées
+  - Import explicite et sans écrasement depuis une copie d’Antrack 2.1.1
+  excluded:
+  - Installation dans le profil de travail de l’utilisateur
+  - Redistribution du programme d’installation ou de la DLL propriétaire de l’API SDRplay
+  - Qualification sur une machine vierge ou mouvement de l’antenne pendant ce lot
+requirements:
+- AN-SETUP
+decisions:
+- Les binaires s’installent sous LocalAppData Programs Antrack. Le profil Antrack reste dans LocalAppData séparément.
+- Le premier lancement initialise les fichiers manquants avec des valeurs neutres et des données de démarrage identifiées.
+- Le runtime Soapy privé utilise le cœur 0.8.1 avec l’ABI 0.8 et le module SoapySDRPlay3. L’API SDRplay 3.15 s’installe séparément pour le mode direct.
+- Le build fixe Python 3.12.10, les roues Python, le cœur Soapy, le module SDRplay et les empreintes de ressources.
+- Le contrôle de la version installée charge Qt, les catalogues, CSPICE et le cœur Soapy sans ouvrir les périphériques.
+evidence:
+- 638 tests passent sous Python 3.12.10.
+- Le binaire final démarre et se ferme proprement depuis un répertoire sans code source avec un PATH système.
+- Le test du runtime privé charge le cœur et le module SDRplay avec l’API officielle disponible sur ce poste.
+- La version de validation confirme le cycle à partir d’une copie 2.1.1 avec import de trois fichiers, remplacement par un exécutable différent puis désinstallation. Le profil, les réglages, les caches et les sessions sont conservés.
+- L’installateur de production est disponible dans dist/Antrack-2.1.1-win-x64 avec son manifeste et sa somme SHA-256.
+- Deux compilations Inno du même paquet gelé dans des répertoires distincts produisent la même empreinte.
+- SHA-256 du Setup.exe livré, fe9be9aaedcc45d9bb0117ccd01801134e30dde60b745cb33dfc3e1c893d3b60.
+changed_files:
+- packaging/
+- src/antrack/main.py
+- src/antrack/app_info.py
+- src/antrack/installation_check.py
+- src/antrack/utils/paths.py
+- src/antrack/utils/qt_settings.py
+- src/antrack/core/instruments/_soapy_c.py
+- src/antrack/core/instruments/soapy_runtime.py
+- src/antrack/core/instruments/sdr_client.py
+- src/antrack/gui/favorites.py
+- src/antrack/gui/settings_ui.py
+- src/antrack/gui/widgets/noise_measurement.py
+- tests/test_installed_paths.py
+- tests/test_soapy_runtime.py
+- pyproject.toml
+- README.md
+verification:
+  status: pass
+  checks:
+  - pytest sous Python 3.12
+  - Chargement et fermeture du binaire Windows x64
+  - Installation, migration, mise à jour et désinstallation isolées
+  - Contrats SR 4.1.0
+next_action: Poursuivre avec AN-RELEASE sur Windows x64 vierge et qualifier les sources physiques.
+stop_reason: null

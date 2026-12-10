@@ -6,6 +6,7 @@ from antrack.core.antenna.backend import BaseAntennaBackend
 from antrack.core.antenna.controller_qt import AntennaControllerQt, _polling_intervals_for_config
 from antrack.core.axis.axis_driver_backend import AxisDriverBackend
 from antrack.core.antenna.types import AntennaConnectionMode, AntennaConnectionState
+from antrack.core.telemetry import TelemetryJournal
 
 
 class DummyThreadManager:
@@ -118,6 +119,23 @@ def test_controller_emits_connection_state_changes():
     assert states[-1] == "DISCONNECTED"
 
 
+def test_controller_exposes_axis_driver_parameter_snapshot_and_async_refresh_only_for_axis_driver():
+    manager = SubmittingThreadManager()
+    generic = AntennaControllerQt(FakeBackend(), thread_manager=manager)
+    assert generic.get_axis_driver_parameters() is None
+    assert generic.refresh_axis_driver_parameters() is None
+
+    backend = AxisDriverBackend(AxisDriverConnectionConfig())
+    controller = AntennaControllerQt(backend, thread_manager=manager)
+    snapshot = controller.get_axis_driver_parameters()
+    assert snapshot["backend"] == "AxisDriver"
+    assert snapshot["connected"] is False
+    refresh = controller.refresh_axis_driver_parameters()
+    assert isinstance(refresh, Future)
+    assert refresh.result()["status"] == "unavailable"
+    assert refresh.result()["snapshot"] is None
+
+
 def test_controller_emits_telemetry_and_status_payloads():
     backend = FakeBackend()
     controller = AntennaControllerQt(backend, thread_manager=DummyThreadManager())
@@ -225,6 +243,27 @@ def test_controller_emergency_stop_submits_both_axis_stops():
         "azimuth": "STOP",
         "elevation": "STOP",
     }
+
+
+def test_manual_motion_is_journaled_with_host_dispatch_time(tmp_path):
+    backend = FakeBackend()
+    backend.state = AntennaConnectionState.CONNECTED
+    journal = TelemetryJournal(tmp_path)
+    controller = AntennaControllerQt(backend, thread_manager=SubmittingThreadManager(), telemetry=journal)
+    try:
+        controller.manual_jog_async("az", "CCW", 42).result()
+        controller.stop_manual_axis_async("az").result()
+        jog, stop = journal.recent_events()
+        assert jog.kind == stop.kind == "motion_command"
+        assert jog.source == stop.source == "manual"
+        assert jog.payload["command"] == "jog_az_ccw"
+        assert jog.payload["axis"] == "az"
+        assert jog.payload["requested_speed"] == 42
+        assert jog.payload["started_monotonic_s"] <= jog.measured_monotonic <= jog.received_monotonic
+        assert stop.payload["command"] == "stop_az"
+        assert stop.valid
+    finally:
+        journal.close()
 
 
 def test_axis_driver_controller_uses_extended_poll_timeouts():

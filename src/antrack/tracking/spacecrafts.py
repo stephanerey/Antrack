@@ -1,13 +1,47 @@
 # tracking/spacecrafts.py
 import csv
+import math
 import os
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime
+from functools import cache
+from threading import RLock
 from typing import List, Optional, Tuple
 
 import spiceypy as sp
+from skyfield.api import load
+from skyfield.constants import DAY_S, T0
+from skyfield.timelib import Timescale
+from spiceypy.utils.exceptions import SpiceyError
 
+from antrack.tracking.doppler import LIGHT_SPEED_KM_S, projected_range_rate
 from antrack.tracking.horizons import HorizonsSpacecraftClient
+from antrack.tracking.occultation import (
+    SitePosition,
+    SpacecraftVisibility,
+    primary_occulting_body,
+    spice_site_occultation,
+    spice_site_position,
+)
 from antrack.tracking.radiosources import RaDecCatalog
+
+
+_SPICE_LOCK = RLock()
+
+
+@cache
+def _builtin_timescale() -> Timescale:
+    return load.timescale(builtin=True)
+
+
+def _spice_ephemeris_seconds(when: datetime) -> float | None:
+    if when.utcoffset() is None:
+        return None
+    time = _builtin_timescale().from_datetime(when)
+    # Preserve the fractional day without subtracting two full Julian dates.
+    return (time.whole - T0) * DAY_S + time.tdb_fraction * DAY_S
+
 
 _DEFAULT_NAMES = [
     # Liste générique (sera filtrée par presence des kernels)
@@ -21,6 +55,15 @@ _DEFAULT_NAMES = [
 
 SPACECRAFT_GROUP_ACTIVE = "Active"
 SPACECRAFT_GROUP_ARCHIVED = "Archived"
+
+
+@dataclass(frozen=True, slots=True)
+class SpacecraftRangeRate:
+    total_km_s: float
+    primary_name: str | None = None
+    planet_km_s: float | None = None
+    spacecraft_km_s: float | None = None
+
 
 class SpacecraftRepo:
     """
@@ -178,6 +221,11 @@ class SpacecraftRepo:
         coordinates = self.horizons.radec_at(name, when)
         return coordinates if coordinates is not None else self.catalog_radec(name)
 
+    def cached_radec_at(self, name: str, when: datetime) -> Optional[Tuple[float, float]]:
+        if self.horizons.target_id(name) is not None:
+            return self.horizons.cached_radec_at(name, when)
+        return self.catalog_radec(name)
+
     def last_error(self, name: str) -> Optional[str]:
         return self.horizons.last_error(name)
 
@@ -204,22 +252,138 @@ class SpacecraftRepo:
         """Résout un nom en NAIF ID (retourne None si inconnu)."""
         if not name:
             return None
-        self._load_kernels_once()
-        try:
-            return sp.bodn2c(name)
-        except Exception:
-            return None
+        with _SPICE_LOCK:
+            self._load_kernels_once()
+            try:
+                return sp.bodn2c(name)
+            except Exception:
+                return None
 
     def position_earth_centered(self, target: str, et: float) -> Tuple[Optional[float], Optional[float], Optional[float]]:
         """
         Retourne la position (x,y,z) km du target par rapport au centre de la Terre, cadre J2000.
         """
-        self._load_kernels_once()
-        try:
-            # STATE of target relative to EARTH in J2000, no aberration correction
-            state, _ = sp.spkezr(target, et, "J2000", "NONE", "EARTH")
-            return float(state[0]), float(state[1]), float(state[2])
-        except Exception as e:
-            if self.logger:
-                self.logger.error(f"[Spacecraft] position error '{target}': {e}")
-            return (None, None, None)
+        with _SPICE_LOCK:
+            self._load_kernels_once()
+            try:
+                # STATE of target relative to EARTH in J2000, no aberration correction
+                state, _ = sp.spkezr(target, et, "J2000", "NONE", "EARTH")
+                return float(state[0]), float(state[1]), float(state[2])
+            except Exception as e:
+                if self.logger:
+                    self.logger.error(f"[Spacecraft] position error '{target}': {e}")
+                return (None, None, None)
+
+    def cached_spice_positions(self, target: str, utc_dates):
+        """Read local SPICE vectors at the requested epochs, one short lock at a time."""
+        with _SPICE_LOCK:
+            self._load_kernels_once()
+            if sp.ktotal("SPK") == 0:
+                return [None] * len(utc_dates)
+        positions = []
+        for when in utc_dates:
+            with _SPICE_LOCK:
+                try:
+                    et = sp.utc2et(when.strftime("%Y-%m-%dT%H:%M:%S.%f"))
+                    state, _ = sp.spkezr(target, et, "J2000", "NONE", "EARTH")
+                    positions.append(state[:3])
+                except Exception:
+                    positions.append(None)
+        return positions
+
+    def has_spice_kernels(self) -> bool:
+        """Report whether the shared SPICE pool has any local SPK data loaded."""
+        with _SPICE_LOCK:
+            self._load_kernels_once()
+            return sp.ktotal("SPK") > 0
+
+    def cached_spice_site_positions(
+        self, target: str, utc_dates: Sequence[datetime], offsets_km: Sequence[Sequence[float]],
+    ) -> list[SitePosition | None]:
+        """Return topocentric astrometric J2000-km vectors, one per receiving epoch."""
+        if len(utc_dates) != len(offsets_km):
+            raise ValueError("Every spacecraft epoch requires a matching Earth-centered site offset.")
+        target_id = self.horizons.target_id(target) or str(target).strip()
+        if len(utc_dates) == 0 or not target_id or not self.has_spice_kernels():
+            return [None] * len(utc_dates)
+
+        positions: list[SitePosition | None] = []
+        for when, offset in zip(utc_dates, offsets_km):
+            et = _spice_ephemeris_seconds(when)
+            if et is None:
+                positions.append(None)
+                continue
+            with _SPICE_LOCK:
+                positions.append(spice_site_position(sp.spkcpo, target_id, et, offset))
+        return positions
+
+    def cached_spice_site_occultation(
+        self, target: str, utc: datetime, offset_km: Sequence[float],
+    ) -> SpacecraftVisibility | None:
+        """Check a known primary with local kernels for this receiving site and epoch."""
+        et = _spice_ephemeris_seconds(utc)
+        target_name = self.horizons.target_id(target) or str(target).strip()
+        if et is None or not target_name:
+            return None
+        with _SPICE_LOCK:
+            self._load_kernels_once()
+            if sp.ktotal("SPK") == 0:
+                return None
+            try:
+                target_id = str(sp.bods2c(target_name))
+            except SpiceyError:
+                return None
+            body = primary_occulting_body(target_id)
+            if body is None:
+                return None
+            return spice_site_occultation(
+                sp.spkcpo, target_id, body, et=et, observed_at=utc,
+                observer="configured site", site_offset_km=offset_km,
+            )
+
+    def cached_spice_site_range_rate(
+        self, target: str, utc: datetime, site_position_km: Sequence[float], site_velocity_km_s: Sequence[float],
+    ) -> SpacecraftRangeRate | None:
+        """Use the retarded spacecraft sightline and the site state in inertial J2000."""
+        et = _spice_ephemeris_seconds(utc)
+        target_name = self.horizons.target_id(target) or target.strip()
+        if et is None or not target_name or not self.has_spice_kernels():
+            return None
+        site_state = (*site_position_km, *site_velocity_km_s)
+        with _SPICE_LOCK:
+            try:
+                state, light_time = sp.spkcvo(target_name, et, "J2000", "OBSERVER", "CN", site_state, et, "EARTH", "J2000")
+            except SpiceyError:
+                return None
+            total = projected_range_rate(state[:3], state[3:])
+            if total is None:
+                return None
+
+            try:
+                primary = primary_occulting_body(sp.bods2c(target_name))
+                if primary is None:
+                    return SpacecraftRangeRate(total)
+                emission = et - light_time
+                planet, _ = sp.spkezr(primary.id, emission, "J2000", "NONE", "0")
+                relative, _ = sp.spkezr(target_name, emission, "J2000", "NONE", primary.id)
+                earth, _ = sp.spkezr("EARTH", et, "J2000", "NONE", "0")
+            except SpiceyError:
+                return SpacecraftRangeRate(total)
+
+        # Both emitted velocity terms use dt_emit/dt_receive and the probe's sightline.
+        emission_rate = 1.0 - total / LIGHT_SPEED_KM_S
+        planet_velocity = planet[3:] * emission_rate - earth[3:] - site_velocity_km_s
+        spacecraft_velocity = relative[3:] * emission_rate
+        planet_rate = projected_range_rate(state[:3], planet_velocity)
+        spacecraft_rate = projected_range_rate(state[:3], spacecraft_velocity)
+        if (planet_rate is None or spacecraft_rate is None
+                or not math.isclose(planet_rate + spacecraft_rate, total, abs_tol=1e-3)):
+            return SpacecraftRangeRate(total, primary.name)
+        return SpacecraftRangeRate(total, primary.name, planet_rate, spacecraft_rate)
+
+    def position_earth_centered_at(self, target: str, when: datetime):
+        """Resolve a UTC instant and position using the common SPICE lock."""
+        with _SPICE_LOCK:
+            self._load_kernels_once()
+            et = sp.utc2et(when.strftime("%Y-%m-%dT%H:%M:%S"))
+            return self.position_earth_centered(target, et)

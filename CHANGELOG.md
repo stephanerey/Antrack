@@ -1,0 +1,42 @@
+# Antrack changelog
+
+## [2.2.0] — 2026-12-10
+
+### Targets and pointing
+
+- Selected target ephemerides, target angles and pointing error refresh while tracking is stopped. Stop cancels the tracking command flow and keeps the selected target available for preview.
+- Redesigned the target browser with visibility and pass events, sorting, faster background refresh, and favorites. The full Solar System keeps its own tiles. The compact view shows the target, live AZ and EL gauges side by side, and axis status.
+- Pass Preview shows time and polar plots, an upcoming-pass table with ranges from 1 to 365 days, ephemeris coverage, and a pre-tracking view of mechanical limits. The elevation plot has its own scale.
+- An observing site can have an artificial horizon entered as azimuth/elevation pairs or imported, including from Lady Heather. Pass Preview draws the profile and uses it for visibility and AOS/LOS. Other Site supports a separate prediction.
+- Spacecraft have their own tiles, range and visibility data, and occultation predictions where geometry is available. A configured flyby window can use cached topocentric ephemerides sampled every 10 seconds. The selected target shows a downlink Doppler factor, with planet and spacecraft contributions when the required geometry is available.
+- Axis Parameters reads RS485 registers 101–109. Valid Axis limits take precedence over configured defaults. Before Tracking previews the waiting position and the anticipated resumption across a forbidden zone.
+
+### SDR, scans and diagnostics
+
+- Added SDRBridge UDP (SDBU v2) and Simulation alongside Soapy direct. The Noise Monitor replaces the former power-meter integration and supports an instantaneous display with averaging set to 0 seconds.
+- Precision scans start a fresh measurement window once the antenna has settled. GRID adds an elevation cut at the measured azimuth peak. Optional interpolation makes the scan map denser and preserves the measured points. Fit quality and fallback are visible.
+- Gauges distinguish the target reference, scan offset, antenna position and errors. Motion Diagnostics plots positions, rates, commands and pointing errors, supports replay, and can save solar pointing evidence for later analysis.
+
+### Logging, settings and installation
+
+- Added versioned JSONL session logging and read-only replay. The optional TCP/JSON Lines pointing server publishes live target and antenna positions, pointing error, visibility, occultation and Doppler for external clients.
+- Tools → Settings exposes the application configuration. Tools → Time Sync adds configurable NTP/SNTP, offset measurement and history, and optional Windows clock correction. Time sync can be disabled.
+- The Windows x64 installer bundles Python 3.12, Qt, initial astronomy data and a private Soapy runtime. Direct SDRplay reception uses the separately installed official SDRplay Hardware API. Windows updates and uninstallation preserve the per-user data directory, and the importer can copy data from a 2.1.1 installation.
+- The [user manual](src/antrack/USER_MANUAL.md) is available on GitHub and offline from **Help → User Manual**.
+
+### Validation status
+
+- Precision scans are qualified in Simulation. Soapy direct and SDRBridge UDP require a qualified acquisition timestamp for precision scans. Both can provide spectrum and Noise Monitor displays.
+- Physical Axis limits, automatic motion to the waiting position, SDRplay hardware reception, and live Windows clock correction remain bench or isolated-system validation items. The Windows installer was tested in an isolated profile on the development host.
+
+## [2.1.1]
+
+- Previous Windows release of antenna control, target tracking, SDR noise monitoring and scan workflows.
+
+## [2.1.0]
+
+- First phase of the Python application refactor, covering paths, logging and threads.
+
+[2.2.0]: https://github.com/stephanerey/Antrack/compare/2.1.1...2.2.0
+[2.1.1]: https://github.com/stephanerey/Antrack/compare/2.1.0...2.1.1
+[2.1.0]: https://github.com/stephanerey/Antrack/tree/2.1.0

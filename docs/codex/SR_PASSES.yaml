@@ -1,0 +1,151 @@
+version: '0.2'
+project: Antrack
+project_key: AN
+updated_at: '2026-12-09'
+pass_naming:
+  pattern: AN-PASS-<SEQ>
+  sequence_digits: 3
+pass_policy:
+  enabled: true
+  max_lots_per_pass: 5
+  require_pass_planning_gate: true
+  require_preflight_before_pass: true
+  allow_grouped_e2e: true
+  require_pass_contract: false
+  pass_runtime_goal:
+    enabled: true
+    builder_script: scripts/codex/build_pass_runtime_goal.py
+    template_file: docs/codex/tasks/_TEMPLATE/pass_runtime_goal.md
+    max_goal_command_chars: 1000
+    hard_limit: 4000
+    allow_planned_dry_run: true
+    executable_statuses:
+    - validated
+    - in_progress
+    - repair
+    - reopened
+    forbid_silent_next_pass_chain: true
+    done_requires_user_validation_when_e2e_required: true
+  dependency_rules:
+  - Une dependance vers un lot inclus dans une passe strictement anterieure est valide
+    pour une passe proposed/planned.
+  - Une passe validated/in_progress/repair/reopened exige que les dependances des
+    passes anterieures soient done ou user_testing.
+  - Une dependance vers une passe posterieure est interdite.
+  - Un lot ne doit apparaitre que dans une seule passe.
+  - dependency_overrides doit nommer explicitement le lot et sa dependance; il ne
+    desactive pas les controles globalement.
+  stop_on:
+  - gate_failure
+  - human_validation_required
+  - missing_secret
+  - migration_failure
+  - dependency_unresolved
+  - context_budget_risk
+status_values:
+- proposed
+- planned
+- validated
+- in_progress
+- done
+- user_testing
+- repair
+- reopened
+- blocked
+- superseded
+passes:
+- pass_id: AN-PASS-001
+  title: État partagé, télémétrie et interface
+  status: in_progress
+  lots:
+  - AN-STATE-001
+  - AN-LOG-001
+  - AN-REPLAY-001
+  - AN-UI-001
+  - AN-CONFIG-001
+  shared_sources:
+  - docs/prd/CODEX_PROMPT_NEXT_RELEASE_SR41.md
+  - AGENTS.md
+  preflight:
+    required_before_start:
+    - Pack SR 4.1.0 vérifié
+    - Parcours moteur simulé
+    - Fichiers utilisateur protégés
+  e2e_strategy:
+    mode: grouped_at_pass_end
+    items:
+    - Sélection puis Track et Stop
+    - Rejeu isolé et réglages
+    - Smoke Qt natif
+  stop_on:
+  - Changement de portée
+  - Décision matérielle
+  - Risque pour les données
+- pass_id: AN-PASS-002
+  title: Prévisions, trajectoires, heure et serveur de pointage
+  status: in_progress
+  lots:
+  - AN-VIS-001
+  - AN-EPH-001
+  - AN-AXIS-001
+  - AN-PUBLISH-001
+  - AN-TIME-001
+  shared_sources:
+  - docs/prd/CODEX_PROMPT_NEXT_RELEASE_SR41.md
+  - AGENTS.md
+  preflight:
+    required_before_start:
+    - Pack SR 4.1.0 vérifié
+    - Masque et limites testés sur trajectoires isolées
+  e2e_strategy:
+    mode: grouped_at_pass_end
+    items:
+    - Visibilité, aperçu indépendant et géométrie des sondes
+    - Calculs et diffusion en simulation
+  stop_on:
+  - Mouvement réel non autorisé
+  - Risque pour les données
+- pass_id: AN-PASS-003
+  title: SDR, scan et diagnostic du mouvement
+  status: in_progress
+  lots:
+  - AN-IQ-001
+  - AN-SCAN-001
+  - AN-PEAK-001
+  - AN-MOTION-001
+  shared_sources:
+  - docs/prd/CODEX_PROMPT_NEXT_RELEASE_SR41.md
+  - AGENTS.md
+  preflight:
+    required_before_start:
+    - Pack SR 4.1.0 vérifié
+    - Format SDBU v2 qualifié avec l’encodeur SDRBridge
+  e2e_strategy:
+    mode: grouped_at_pass_end
+    items:
+    - Acquisition locale ou UDP, continuité des échantillons et mesure de scan
+    - Rejeu de la session de référence et diagnostic
+  stop_on:
+  - Mouvement réel non autorisé
+  - Risque pour les données
+- pass_id: AN-PASS-004
+  title: Distribution Windows et recette de version
+  status: in_progress
+  lots:
+  - AN-SETUP-001
+  shared_sources:
+  - docs/prd/CODEX_PROMPT_NEXT_RELEASE_SR41.md
+  - AGENTS.md
+  preflight:
+    required_before_start:
+    - Pack SR 4.1.0 vérifié
+    - Sources et données de démarrage identifiées
+  e2e_strategy:
+    mode: grouped_at_pass_end
+    items:
+    - Cycle d’installation, de migration et de désinstallation
+    - Lancement, simulation et SDRBridge depuis l’application installée
+    - Qualification du pilote SDRplay et de l’antenne sur banc
+  stop_on:
+  - Risque pour un profil utilisateur
+  - Mouvement matériel non autorisé

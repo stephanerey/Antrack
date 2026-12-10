@@ -7,11 +7,12 @@ import math
 import re
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
-import numpy as np
 import pyqtgraph as pg
-from PyQt5.QtCore import QEvent, QObject, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QEvent, QObject, QSignalBlocker, Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -31,20 +32,41 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from antrack.core.dsp.snr import compute_snr
+from antrack.gui.replay_ui import block_live_command_during_replay
 from antrack.gui.widgets.heatmap_widget import HeatmapWidget
+from antrack.tracking.axis_limits import guarded_axis_errors
 from antrack.tracking.motion_constraints import (
     constrained_azimuth_error,
     constrained_elevation_error,
     parse_forbidden_ranges,
 )
 from antrack.tracking.scan_cross import generate_cross_points
-from antrack.tracking.scan_grid import generate_grid_points, generate_two_pass_grid_points
-from antrack.tracking.scan_peak import beam_width_at_minus_db
+from antrack.tracking.scan_evidence import (
+    point_approach,
+    pointing_context,
+    scan_point_record,
+    scan_result_record,
+    write_solar_result,
+)
+from antrack.tracking.scan_grid import generate_grid_points
+from antrack.tracking.scan_peak import beam_width_at_minus_db, interpolate_heatmap
 from antrack.tracking.scan_results import ScanEtaEstimator
 from antrack.tracking.scan_session import ScanSession
 from antrack.tracking.scan_spiral import generate_spiral_points
 from antrack.utils.paths import get_logs_dir
+
+
+_POSE_POLL_S = 0.02
+_MOVE_DISPATCH_TIMEOUT_S = 10.0
+_SETTLE_TIMEOUT_MARGIN_S = 20.0
+_TARGET_MAX_AGE_S = 1.0
+_SCAN_REFINEMENT_PHASES = {"grid_el", "fine"}
+
+
+class _ScanPoseError(RuntimeError):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class _ScanMoveBridge(QObject):
@@ -73,10 +95,10 @@ class ScanUiMixin:
         config_group = QGroupBox("Scan Configuration", container)
         config_layout = QGridLayout(config_group)
         self.scan_strategy_combo = QComboBox(config_group)
-        self.scan_strategy_combo.addItem("grid", "grid")
-        self.scan_strategy_combo.addItem("cross (experimental)", "cross")
-        self.scan_strategy_combo.addItem("spiral (experimental)", "spiral")
-        self.scan_strategy_combo.addItem("adaptive (experimental)", "adaptive")
+        self.scan_strategy_combo.addItem("GRID", "grid")
+        self.scan_strategy_combo.addItem("Cross (experimental)", "cross")
+        self.scan_strategy_combo.addItem("Spiral (experimental)", "spiral")
+        self.scan_strategy_combo.addItem("Adaptive (experimental)", "adaptive")
         self.scan_span_spin = QDoubleSpinBox(config_group)
         self.scan_span_spin.setRange(0.1, 20.0)
         self.scan_span_spin.setValue(2.0)
@@ -89,16 +111,26 @@ class ScanUiMixin:
         self.scan_settle_spin.setRange(0.0, 10.0)
         self.scan_settle_spin.setValue(0.2)
         self.scan_settle_spin.setSuffix(" s")
+        self.scan_integration_spin = QDoubleSpinBox(config_group)
+        self.scan_integration_spin.setRange(0.01, 30.0)
+        self.scan_integration_spin.setValue(0.25)
+        self.scan_integration_spin.setSuffix(" s")
+        self.scan_integration_spin.setToolTip("Time to collect new IQ at each scan point after the antenna settles.")
         self.scan_metric_combo = QComboBox(config_group)
-        self.scan_metric_combo.addItem("band_power", "band_power")
-        self.scan_metric_combo.addItem("snr_relative (experimental)", "snr_relative")
-        self.scan_metric_combo.addItem("snr_absolute (experimental)", "snr_absolute")
+        self.scan_metric_combo.addItem("Band power", "band_power")
+        self.scan_metric_combo.addItem("Relative SNR (experimental)", "snr_relative")
+        self.scan_metric_combo.addItem("Absolute SNR (experimental)", "snr_absolute")
         self.scan_center_mode_combo = QComboBox(config_group)
-        self.scan_center_mode_combo.addItem("tracking_relative", "tracking_relative")
-        self.scan_center_mode_combo.addItem("current_position", "current_position")
+        self.scan_center_mode_combo.addItem("Tracking relative", "tracking_relative")
+        self.scan_center_mode_combo.addItem("Current position", "current_position")
         self.scan_peak_estimator_combo = QComboBox(config_group)
-        self.scan_peak_estimator_combo.addItem("best_sample", "best_sample")
-        self.scan_peak_estimator_combo.addItem("four_point_divergence (experimental)", "four_point_divergence")
+        self.scan_peak_estimator_combo.addItem("Auto fit", "auto")
+        self.scan_peak_estimator_combo.addItem("Best measured sample", "best_sample")
+        self.scan_peak_estimator_combo.addItem("Four-point fit (experimental)", "four_point_divergence")
+        self.scan_peak_estimator_combo.setToolTip(
+            "Auto fit uses an interior 2D fit on GRID or Adaptive and separate 1D fits on Cross. "
+            "If the peak cannot be resolved, the best sample is retained."
+        )
         self.scan_strategy_info_button = QToolButton(config_group)
         self.scan_strategy_info_button.setText("i")
         self.scan_strategy_info_button.setFixedSize(18, 18)
@@ -113,6 +145,9 @@ class ScanUiMixin:
         self.scan_save_button = QPushButton("Save scan", config_group)
         self.scan_save_button.setEnabled(False)
         self.scan_auto_export_checkbox = QCheckBox("Auto export CSV", config_group)
+        self.scan_interpolate_checkbox = QCheckBox("Interpolate map", config_group)
+        self.scan_interpolate_checkbox.setEnabled(False)
+        self.scan_interpolate_checkbox.setToolTip("Available after a completed 2D scan.")
         self.scan_repeat_checkbox = QCheckBox("Repeat While Tracking", config_group)
         self.scan_repeat_interval_spin = QDoubleSpinBox(config_group)
         self.scan_repeat_interval_spin.setRange(1.0, 3600.0)
@@ -158,8 +193,8 @@ class ScanUiMixin:
         config_layout.addWidget(self.scan_resume_button, 1, 5)
         config_layout.addWidget(QLabel("Settle (s)"), 2, 0)
         config_layout.addWidget(self.scan_settle_spin, 2, 1)
-        config_layout.addWidget(QLabel("Repeat"), 2, 2)
-        config_layout.addLayout(repeat_row, 2, 3)
+        config_layout.addWidget(QLabel("Integration (s)"), 2, 2)
+        config_layout.addWidget(self.scan_integration_spin, 2, 3)
         config_layout.addWidget(self.scan_save_button, 2, 4, 1, 2)
         config_layout.addWidget(QLabel("Metric"), 3, 0)
         config_layout.addWidget(self.scan_metric_combo, 3, 1)
@@ -172,7 +207,9 @@ class ScanUiMixin:
         config_layout.addWidget(self.scan_orbit_scan_label, 4, 3)
         config_layout.addWidget(QLabel("Next"), 4, 4)
         config_layout.addLayout(next_wait_row, 4, 5)
-        config_layout.addWidget(self.scan_eta_label, 5, 0, 1, 6)
+        config_layout.addLayout(repeat_row, 5, 0, 1, 3)
+        config_layout.addWidget(self.scan_interpolate_checkbox, 5, 3, 1, 3)
+        config_layout.addWidget(self.scan_eta_label, 6, 0, 1, 6)
         config_layout.setColumnStretch(1, 1)
         config_layout.setColumnStretch(3, 1)
 
@@ -188,7 +225,9 @@ class ScanUiMixin:
         self.scan_vertical_plot.showGrid(x=True, y=True)
         self.scan_vertical_plot.setLabel("bottom", "Metric")
         self.scan_vertical_plot.setLabel("left", "Elevation", units="deg")
-        self.scan_vertical_curve = self.scan_vertical_plot.plot(name="Elevation", pen=pg.mkPen("c"))
+        self.scan_vertical_curve = self.scan_vertical_plot.plot(
+            name="Elevation", pen=pg.mkPen("c"), symbol="o", symbolSize=4, symbolBrush="c", symbolPen=None,
+        )
         self.scan_vertical_theoretical_marker = pg.ScatterPlotItem(
             name="Theoretical",
             symbol="t",
@@ -197,7 +236,7 @@ class ScanUiMixin:
             pen=pg.mkPen("k"),
         )
         self.scan_vertical_real_marker = pg.ScatterPlotItem(
-            name="Measured Peak",
+            name="Peak Position",
             symbol="o",
             size=11,
             brush=pg.mkBrush(255, 255, 255, 220),
@@ -225,7 +264,9 @@ class ScanUiMixin:
         self.scan_horizontal_plot.showGrid(x=True, y=True)
         self.scan_horizontal_plot.setLabel("bottom", "Azimuth", units="deg")
         self.scan_horizontal_plot.setLabel("left", "Metric")
-        self.scan_horizontal_curve = self.scan_horizontal_plot.plot(name="Azimuth", pen=pg.mkPen("c"))
+        self.scan_horizontal_curve = self.scan_horizontal_plot.plot(
+            name="Azimuth", pen=pg.mkPen("c"), symbol="o", symbolSize=4, symbolBrush="c", symbolPen=None,
+        )
         self.scan_horizontal_theoretical_marker = pg.ScatterPlotItem(
             name="Theoretical",
             symbol="t",
@@ -234,7 +275,7 @@ class ScanUiMixin:
             pen=pg.mkPen("k"),
         )
         self.scan_horizontal_real_marker = pg.ScatterPlotItem(
-            name="Measured Peak",
+            name="Peak Position",
             symbol="o",
             size=11,
             brush=pg.mkBrush(255, 255, 255, 220),
@@ -267,6 +308,8 @@ class ScanUiMixin:
         self.scan_post_samples_value = QLabel("-", post_process_panel)
         self.scan_post_grid_value = QLabel("-", post_process_panel)
         self.scan_post_peak_detected_value = QLabel("-", post_process_panel)
+        self.scan_post_fit_quality_value = QLabel("-", post_process_panel)
+        self.scan_post_el_cut_value = QLabel("-", post_process_panel)
         self.scan_post_peak_value_value = QLabel("-", post_process_panel)
         self.scan_post_az_error_value = QLabel("-", post_process_panel)
         self.scan_post_el_error_value = QLabel("-", post_process_panel)
@@ -282,6 +325,8 @@ class ScanUiMixin:
             self.scan_post_samples_value,
             self.scan_post_grid_value,
             self.scan_post_peak_detected_value,
+            self.scan_post_fit_quality_value,
+            self.scan_post_el_cut_value,
             self.scan_post_peak_value_value,
             self.scan_post_az_error_value,
             self.scan_post_el_error_value,
@@ -303,26 +348,30 @@ class ScanUiMixin:
         post_process_layout.addWidget(self.scan_post_grid_value, 3, 1)
         post_process_layout.addWidget(QLabel("Peak Detected"), 4, 0)
         post_process_layout.addWidget(self.scan_post_peak_detected_value, 4, 1)
-        post_process_layout.addWidget(QLabel("Peak Value"), 5, 0)
-        post_process_layout.addWidget(self.scan_post_peak_value_value, 5, 1)
-        post_process_layout.addWidget(QLabel("AZ error"), 6, 0)
-        post_process_layout.addWidget(self.scan_post_az_error_value, 6, 1)
-        post_process_layout.addWidget(QLabel("EL error"), 7, 0)
-        post_process_layout.addWidget(self.scan_post_el_error_value, 7, 1)
-        post_process_layout.addWidget(QLabel("Total pointing error"), 8, 0)
-        post_process_layout.addWidget(self.scan_post_total_error_value, 8, 1)
-        post_process_layout.addWidget(QLabel("Min Value"), 9, 0)
-        post_process_layout.addWidget(self.scan_post_min_value, 9, 1)
-        post_process_layout.addWidget(QLabel("Max Value"), 10, 0)
-        post_process_layout.addWidget(self.scan_post_max_value, 10, 1)
-        post_process_layout.addWidget(QLabel("Dynamic Range"), 11, 0)
-        post_process_layout.addWidget(self.scan_post_dynamic_range_value, 11, 1)
-        post_process_layout.addWidget(QLabel("Az Width (-3 dB)"), 12, 0)
-        post_process_layout.addWidget(self.scan_post_az_width_value, 12, 1)
-        post_process_layout.addWidget(QLabel("El Width (-3 dB)"), 13, 0)
-        post_process_layout.addWidget(self.scan_post_el_width_value, 13, 1)
+        post_process_layout.addWidget(QLabel("Fit Quality"), 5, 0)
+        post_process_layout.addWidget(self.scan_post_fit_quality_value, 5, 1)
+        post_process_layout.addWidget(QLabel("EL cut at AZ"), 6, 0)
+        post_process_layout.addWidget(self.scan_post_el_cut_value, 6, 1)
+        post_process_layout.addWidget(QLabel("Peak Value"), 7, 0)
+        post_process_layout.addWidget(self.scan_post_peak_value_value, 7, 1)
+        post_process_layout.addWidget(QLabel("AZ error"), 8, 0)
+        post_process_layout.addWidget(self.scan_post_az_error_value, 8, 1)
+        post_process_layout.addWidget(QLabel("EL error"), 9, 0)
+        post_process_layout.addWidget(self.scan_post_el_error_value, 9, 1)
+        post_process_layout.addWidget(QLabel("Total pointing error"), 10, 0)
+        post_process_layout.addWidget(self.scan_post_total_error_value, 10, 1)
+        post_process_layout.addWidget(QLabel("Min Value"), 11, 0)
+        post_process_layout.addWidget(self.scan_post_min_value, 11, 1)
+        post_process_layout.addWidget(QLabel("Max Value"), 12, 0)
+        post_process_layout.addWidget(self.scan_post_max_value, 12, 1)
+        post_process_layout.addWidget(QLabel("Dynamic Range"), 13, 0)
+        post_process_layout.addWidget(self.scan_post_dynamic_range_value, 13, 1)
+        post_process_layout.addWidget(QLabel("Az Width (-3 dB)"), 14, 0)
+        post_process_layout.addWidget(self.scan_post_az_width_value, 14, 1)
+        post_process_layout.addWidget(QLabel("El Width (-3 dB)"), 15, 0)
+        post_process_layout.addWidget(self.scan_post_el_width_value, 15, 1)
         post_process_layout.setColumnStretch(1, 1)
-        post_process_layout.setRowStretch(14, 1)
+        post_process_layout.setRowStretch(16, 1)
         self.scan_detail_tabs.addTab(post_process_panel, "Post Process")
 
         history_panel = QWidget(self.scan_detail_tabs)
@@ -395,8 +444,10 @@ class ScanUiMixin:
         self._scan_samples = []
         self._scan_current_result = None
         self._scan_last_completed_result = None
+        self._scan_saving_result = None
         self._scan_last_saved_path: Path | None = None
         self._scan_visual_reset_pending = False
+        self._scan_interpolated_heatmap = None
         self._scan_eta = ScanEtaEstimator()
         self._scan_plan_points = []
         self._scan_current_point = None
@@ -431,6 +482,7 @@ class ScanUiMixin:
         self.scan_center_mode_combo.currentIndexChanged.connect(self._on_scan_preview_controls_changed)
         self.scan_metric_combo.currentIndexChanged.connect(self._on_scan_preview_controls_changed)
         self.scan_auto_export_checkbox.toggled.connect(self._on_scan_auto_export_toggled)
+        self.scan_interpolate_checkbox.toggled.connect(self._on_scan_interpolate_toggled)
 
     def _build_scan_config(self) -> dict:
         center_mode = self._scan_combo_value(self.scan_center_mode_combo, "tracking_relative")
@@ -447,11 +499,11 @@ class ScanUiMixin:
             "step_deg": self.scan_step_spin.value(),
             "radial_step_deg": self.scan_step_spin.value(),
             "settle_s": self.scan_settle_spin.value(),
-            "integration_s": sdr_settings["integration_s"],
+            "integration_s": self.scan_integration_spin.value(),
             "bandwidth_hz": sdr_settings["bandwidth_hz"],
             "band_offset_hz": sdr_settings["band_offset_hz"],
             "metric": self._scan_combo_value(self.scan_metric_combo, "band_power"),
-            "peak_estimator": self._scan_combo_value(self.scan_peak_estimator_combo, "best_sample"),
+            "peak_estimator": self._scan_combo_value(self.scan_peak_estimator_combo, "auto"),
             "coarse_span_deg": self.scan_span_spin.value(),
             "coarse_step_deg": self.scan_step_spin.value(),
             "fine_span_deg": max(0.2, self.scan_span_spin.value() / 4.0),
@@ -474,7 +526,8 @@ class ScanUiMixin:
         return """
         <div style="min-width: 520px;">
           <b>Scan strategies</b>
-          <p><b>grid</b> - Stable/recommended. Measures every point on a regular AZ/EL offset grid.</p>
+          <p><b>GRID</b> - Measures a full AZ/EL grid, then refines the peak with an EL cut at its AZ.
+          The 2D grid is retained for the map and peak fit.</p>
           <pre style="font-family: Consolas, monospace;">
 EL +1  o--o--o--o--o
    +0.5 o--o--o--o--o
@@ -483,8 +536,8 @@ EL +1  o--o--o--o--o
    -1   o--o--o--o--o
         -1 -.5 0 +.5 +1 AZ
           </pre>
-          <p><b>cross (experimental)</b> - Measures one horizontal and one vertical cut through the center.
-          Faster, but can miss a peak that is off the two axes.</p>
+          <p><b>Cross (experimental)</b> - Measures an AZ cut through the center, then an EL cut
+          at the detected AZ. Uses two 1D fits. A peak far from the initial AZ cut may be missed.</p>
           <pre style="font-family: Consolas, monospace;">
           o
           o
@@ -492,8 +545,8 @@ EL +1  o--o--o--o--o
           o
           o
           </pre>
-          <p><b>spiral (experimental)</b> - Starts near the center and expands outward.
-          Useful for quick searches, but the heatmap projection is less direct.</p>
+          <p><b>Spiral (experimental)</b> - Starts near the center and expands outward.
+          The sparse map bins the acquired samples and reports the best measured sample.</p>
           <pre style="font-family: Consolas, monospace;">
         o-o-o
         |   |
@@ -501,8 +554,8 @@ EL +1  o--o--o--o--o
         |
         o-o-o
           </pre>
-          <p><b>adaptive (experimental)</b> - Coarse grid first, then a finer grid around the best coarse point.
-          Intended to reduce scan time, still under validation.</p>
+          <p><b>Adaptive (experimental)</b> - Measures a coarse grid and then a finer 2D grid
+          around the best coarse point. Measures fewer points across the overall field.</p>
           <pre style="font-family: Consolas, monospace;">
     coarse:  o-----o-----o
              |     |     |
@@ -529,11 +582,9 @@ EL +1  o--o--o--o--o
         center_freq_hz = float(getattr(sdr_client, "center_freq", 0.0)) if sdr_client is not None else 0.0
         receiver_freq_hz = float(getattr(sdr_client, "receiver_freq_hz", center_freq_hz)) if sdr_client is not None else center_freq_hz
         bandwidth_hz = float(max(100.0, getattr(sdr_client, "bandwidth_hz", 25_000.0))) if sdr_client is not None else 25_000.0
-        integration_s = float(max(0.01, getattr(self, "_sdr_snr_integration_s", 0.25)))
         return {
             "band_offset_hz": receiver_freq_hz - center_freq_hz,
             "bandwidth_hz": bandwidth_hz,
-            "integration_s": integration_s,
         }
 
     def _scan_current_theoretical_center(self) -> tuple[float, float]:
@@ -550,6 +601,13 @@ EL +1  o--o--o--o--o
         self._start_scan_sequence(repeating=False)
 
     def _start_scan_sequence(self, *, repeating: bool) -> None:
+        if block_live_command_during_replay(self):
+            self._scan_repeat_active = False
+            self._scan_repeat_pending = False
+            self._cancel_scan_repeat_countdown()
+            return
+        if not self.scan_start_button.isEnabled():
+            return
         config = self._build_scan_config()
         if not self._prepare_scan_session(config):
             self._scan_repeat_pending = False
@@ -574,8 +632,19 @@ EL +1  o--o--o--o--o
         self._scan_current_stage = "queued"
         self._scan_progress_current = 0
         self._scan_progress_total = len(self._scan_plan_points)
-        self._scan_active_config = dict(config)
+        self._scan_active_config = {key: value for key, value in config.items() if not key.startswith("_scan_")}
         self._scan_active_center_mode = str(config.get("center_mode", "fixed")).strip().lower()
+        target_key = config.get("_scan_target_key")
+        iq_settings = config["_scan_iq_settings"]
+        self._scan_report_context = {
+            "target_name": target_key[2] if target_key else None,
+            "target_type": target_key[1] if target_key else None,
+            "pointing_context": pointing_context(getattr(self, "observer", None), self.axis_client),
+            "rf_frequency_hz": iq_settings.center_frequency_hz + iq_settings.band_offset_hz,
+            "bandwidth_hz": iq_settings.bandwidth_hz,
+            "integration_s": iq_settings.integration_s,
+            "settle_s": config["settle_s"],
+        }
         self._scan_eta.reset(started_monotonic_s=time.monotonic())
         self._update_scan_eta_label(current=0, total=self._scan_progress_total)
         self._scan_visual_reset_pending = bool(repeating)
@@ -584,10 +653,16 @@ EL +1  o--o--o--o--o
             self._update_scan_error_plot(self._scan_error_history)
             self._refresh_scan_path_visuals()
         self.scan_progress_label.setText(f"0/{len(self._scan_plan_points) or 0} | queued")
+        self._scan_telemetry_id = uuid4().hex
+        self._set_scan_config_controls_enabled(False)
+        self._update_scan_profile_axes(self._scan_uses_tracking_relative(config))
         self.scan_session.start(config)
 
     def _clear_scan_visuals_for_new_scan(self) -> None:
         self.scan_heatmap_widget.clear()
+        self._scan_interpolated_heatmap = None
+        self.scan_interpolate_checkbox.setEnabled(False)
+        self.scan_interpolate_checkbox.setToolTip("Available after a completed 2D scan.")
         self._update_scan_profile_axes(self._scan_uses_tracking_relative(self._scan_active_config))
         self.scan_horizontal_curve.clear()
         self.scan_vertical_curve.clear()
@@ -641,17 +716,21 @@ EL +1  o--o--o--o--o
         )
         self._sync_scan_profile_margins()
 
-    def _scan_metric_axis_metadata(self) -> tuple[str, str]:
-        metric = str(self._scan_combo_value(self.scan_metric_combo, "band_power")) if hasattr(self, "scan_metric_combo") else "band_power"
+    def _scan_metric_axis_metadata(self, metric: str | None = None) -> tuple[str, str]:
+        if metric is None:
+            config = getattr(self, "_scan_active_config", None) or {}
+            metric = config.get("metric")
+        if metric is None:
+            metric = self._scan_combo_value(self.scan_metric_combo, "band_power") if hasattr(self, "scan_metric_combo") else "band_power"
         if metric == "band_power":
-            return "Power", "dBm"
+            return "Power", "dBFS"
         return "SNR", "dB"
 
-    def _format_scan_metric_value(self, value: float | int | None) -> str:
+    @staticmethod
+    def _format_scan_metric_value(value: float | int | None, unit: str) -> str:
         if not isinstance(value, (int, float)) or not math.isfinite(float(value)):
             return "-"
-        _metric_name, metric_unit = self._scan_metric_axis_metadata()
-        return f"{float(value):.2f} {metric_unit}"
+        return f"{float(value):.2f} {unit}"
 
     @staticmethod
     def _format_scan_width_value(value: float | None) -> str:
@@ -774,9 +853,11 @@ EL +1  o--o--o--o--o
             pass
 
     def _on_scan_preview_controls_changed(self, *_args) -> None:
+        if self._scan_plan_points:
+            return
         self._scan_active_center_mode = str(self._scan_combo_value(self.scan_center_mode_combo, "tracking_relative")).strip().lower()
         self._update_scan_profile_axes(self._scan_active_center_mode == "tracking_relative")
-        if not self._scan_plan_points and self._scan_current_stage in {"idle", "queued", "completed", "stopped", "error"}:
+        if self._scan_current_stage in {"idle", "queued", "completed", "stopped", "error"}:
             self._refresh_scan_path_visuals()
         QTimer.singleShot(0, self._update_scan_visual_geometry)
 
@@ -985,12 +1066,16 @@ EL +1  o--o--o--o--o
             suffix += 1
 
     def _save_last_completed_scan(self) -> None:
+        if getattr(self, "_scan_saving_result", None) is not None:
+            return
         result = getattr(self, "_scan_last_completed_result", None)
         if not isinstance(result, dict) or not result.get("samples"):
             self.status_bar.showMessage("Save scan unavailable: no completed scan", 4000)
             return
-        target = "target"
-        if hasattr(self, "specific_object_dropdown"):
+        evidence = result.get("evidence") or {}
+        solar = self._is_solar_scan_result(evidence)
+        target = evidence.get("target_name") or getattr(self, "_selected_target_name", None) or "target"
+        if target == "target" and hasattr(self, "specific_object_dropdown"):
             target = str(self.specific_object_dropdown.currentText() or target)
         target = re.sub(r'[<>:"/\\|?*]+', "_", target).strip(" ._") or "target"
         completed_at = float(result.get("completed_at", time.time()))
@@ -999,15 +1084,23 @@ EL +1  o--o--o--o--o
             f"{target}_scan_{max(1, int(self._scan_orbit_scan_count))}.csv"
         )
         default_path = get_logs_dir() / "scan_exports" / filename
-        selected, _selected_filter = QFileDialog.getSaveFileName(
+        solar_filter = "Solar calibration result (*.json)"
+        if solar:
+            default_path = default_path.with_name(f"{default_path.stem}_result.json")
+        selected, selected_filter = QFileDialog.getSaveFileName(
             self,
-            "Save completed scan",
+            "Save solar calibration result" if solar else "Save completed scan",
             str(default_path),
-            "CSV files (*.csv)",
+            f"{solar_filter};;CSV files (*.csv)" if solar else "CSV files (*.csv)",
         )
         if not selected:
             return
-        path = self._non_overwriting_scan_path(Path(selected))
+        path = Path(selected)
+        save_solar = solar and (selected_filter == solar_filter or path.suffix.lower() == ".json")
+        if save_solar and path.suffix.lower() != ".json":
+            path = path.with_name(f"{path.name}.json")
+        path = self._non_overwriting_scan_path(path)
+        self._scan_saving_result = result
         self.scan_save_button.setEnabled(False)
         result_copy = dict(result)
         result_copy["samples"] = [dict(sample) for sample in result.get("samples", [])]
@@ -1015,24 +1108,37 @@ EL +1  o--o--o--o--o
 
         def worker() -> None:
             try:
-                saved = self._write_completed_scan_csv(result_copy, path, scan_id=scan_id)
+                if save_solar:
+                    saved = write_solar_result(path, evidence, result_copy["samples"])
+                else:
+                    saved = self._write_completed_scan_csv(result_copy, path, scan_id=scan_id)
             except Exception as exc:
                 self._scan_save_bridge.save_finished.emit("", str(exc))
             else:
                 self._scan_save_bridge.save_finished.emit(str(saved), "")
 
-        threading.Thread(target=worker, name="ScanCsvSave", daemon=True).start()
+        threading.Thread(target=worker, name="ScanResultSave", daemon=True).start()
         self.status_bar.showMessage(f"Saving scan: {path}", 3000)
 
     def _on_scan_save_finished(self, saved_path: str, error: str) -> None:
+        saved_result = self._scan_saving_result
+        self._scan_saving_result = None
         self.scan_save_button.setEnabled(self._scan_last_completed_result is not None)
         if error:
             self.status_bar.showMessage(f"Save scan failed: {error}", 5000)
             return
         self._scan_last_saved_path = Path(saved_path)
-        if isinstance(self._scan_last_completed_result, dict):
-            self._scan_last_completed_result["saved_path"] = saved_path
+        if saved_result is not None:
+            saved_result["saved_path"] = saved_path
         self.status_bar.showMessage(f"Scan saved: {saved_path}", 5000)
+
+    @staticmethod
+    def _is_solar_scan_result(evidence: dict) -> bool:
+        return (
+            evidence.get("center_mode") == "tracking_relative"
+            and evidence.get("target_type") == "Solar System"
+            and str(evidence.get("target_name", "")).casefold() == "sun"
+        )
 
     def eventFilter(self, obj, event):
         if obj is getattr(self, "_scan_visual_panel", None) and event is not None and event.type() == QEvent.Resize:
@@ -1049,19 +1155,43 @@ EL +1  o--o--o--o--o
         return f"AZ={az:.3f} EL={el:.3f} V={value:.2f}"
 
     def _scan_grid_summary_text(self, result: dict | None = None) -> str:
-        if isinstance(result, dict):
-            heatmap = result.get("heatmap")
-            if isinstance(heatmap, dict):
-                az_values = list(heatmap.get("az_values", []) or [])
-                el_values = list(heatmap.get("el_values", []) or [])
-                if az_values and el_values:
-                    return f"{len(az_values)} x {len(el_values)}"
-        coords = [coord for coord in (self._scan_plot_coordinates(point) for point in self._scan_plan_points) if coord is not None]
+        result = result or {}
+        if result.get("strategy", self._scan_active_strategy()) == "cross":
+            return "-"
+        heatmap = result.get("heatmap")
+        if isinstance(heatmap, dict):
+            az_values = heatmap.get("az_values", [])
+            el_values = heatmap.get("el_values", [])
+            if len(az_values) and len(el_values):
+                return f"{len(az_values)} x {len(el_values)}"
+        coords = [
+            coords for point in self._scan_plan_points if point.get("phase") not in _SCAN_REFINEMENT_PHASES
+            if (coords := self._scan_plot_coordinates(point)) is not None
+        ]
         if not coords:
             return "-"
         az_count = len({round(coord[0], 6) for coord in coords})
         el_count = len({round(coord[1], 6) for coord in coords})
         return f"{az_count} x {el_count}"
+
+    @staticmethod
+    def _scan_fit_summary(peak: dict) -> tuple[str, str]:
+        quality = peak.get("fit_quality") or {}
+        status = quality.get("status")
+        reason = quality.get("reason")
+        detail = str(reason).replace("_", " ").capitalize() if reason else ""
+        if status == "fallback":
+            if reason == "measured_only":
+                return "Measured sample", "Best measured sample selected."
+            return f"Measured sample · {detail.lower()}" if detail else "Best measured sample", detail
+        if status == "accepted":
+            rmse = quality.get("rmse_db")
+            label = f"Accepted · RMSE {rmse:.2f} dB" if isinstance(rmse, (int, float)) else "Accepted"
+            count = quality.get("sample_count")
+            return label, f"{count} measured samples used in the fit." if count else detail
+        if peak.get("interpolation_used"):
+            return "Experimental estimate", "Check the estimate against the measured sample positions."
+        return "-", ""
 
     def _update_scan_postprocess_summary(self, result: dict | None = None) -> None:
         result = result if isinstance(result, dict) else {}
@@ -1091,19 +1221,14 @@ EL +1  o--o--o--o--o
                 "confidence": 0.0,
             }
 
-        strategy = str(
-            result.get(
-                "strategy",
-                self._scan_combo_value(self.scan_strategy_combo, "grid") if hasattr(self, "scan_strategy_combo") else "grid",
-            )
-        )
+        strategy = str(result.get("strategy", self._scan_active_strategy()))
         metric = str(
             result.get(
                 "metric",
                 self._scan_combo_value(self.scan_metric_combo, "band_power") if hasattr(self, "scan_metric_combo") else "band_power",
             )
         )
-        metric_unit = "dBm" if metric == "band_power" else "dB"
+        _, metric_unit = self._scan_metric_axis_metadata(metric)
         values = [
             float(point.get("value", 0.0))
             for point in samples
@@ -1120,8 +1245,11 @@ EL +1  o--o--o--o--o
             peak_value = float(best.get("value", 0.0))
 
         relative = str(getattr(self, "_scan_active_center_mode", "fixed")).strip().lower() == "tracking_relative"
-        az_xs, az_ys = self._project_scan_profile(samples, "az", relative=relative)
-        el_xs, el_ys = self._project_scan_profile(samples, "el", relative=relative)
+        az_xs, az_ys = self._project_scan_profile(samples, "az", relative=relative, strategy=strategy)
+        el_xs, el_ys = self._project_scan_profile(samples, "el", relative=relative, strategy=strategy)
+        self.scan_horizontal_curve.setData(az_xs, az_ys)
+        self.scan_vertical_curve.setData(el_ys, el_xs)
+        self._sync_scan_profile_metric_ranges(az_ys, el_ys)
         az_width = self._estimate_profile_width(az_xs, az_ys)
         el_width = self._estimate_profile_width(el_xs, el_ys)
         self._update_profile_beam_items(az_xs, az_ys, el_xs, el_ys)
@@ -1130,10 +1258,32 @@ EL +1  o--o--o--o--o
         self.scan_post_unit_value.setText(metric_unit)
         self.scan_post_samples_value.setText(str(len(samples)))
         self.scan_post_grid_value.setText(self._scan_grid_summary_text(result))
+        fit_label, fit_detail = self._scan_fit_summary(peak or {})
+        self.scan_post_fit_quality_value.setText(fit_label)
+        self.scan_post_fit_quality_value.setToolTip(fit_detail)
+        refinement_az = result.get("refinement_az_deg")
+        if refinement_az is None:
+            point = next((sample for sample in samples if sample.get("phase") in {"grid_el", "cross_el"}), None)
+            coords = self._scan_plot_coordinates(point)
+            refinement_az = coords[0] if coords is not None else None
+        if isinstance(refinement_az, (int, float)):
+            cut_label = f"{refinement_az:+.3f}° offset" if relative else f"{refinement_az:.3f}°"
+        else:
+            cut_label = "-"
+        self.scan_post_el_cut_value.setText(cut_label)
         if isinstance(peak, dict) and peak:
+            method = {
+                "quadratic_2d": "2D fit",
+                "quadratic_2d_el_refined": "2D fit + EL cut",
+                "separable_parabolic": "1D fits",
+                "four_point_divergence": "four-point estimate",
+                "best_sample": "measured",
+                "live_best_sample": "measured",
+                "grid_peak": "measured",
+            }.get(peak.get("method"), "measured")
             self.scan_post_peak_detected_value.setText(
                 f"AZ={float(peak.get('az', 0.0)):.3f} EL={float(peak.get('el', 0.0)):.3f} "
-                f"({peak.get('method', 'grid_peak')})"
+                f"({method})"
             )
             self.scan_post_az_error_value.setText(f"{float(peak.get('az_error_deg', 0.0)):+.3f} deg")
             self.scan_post_el_error_value.setText(f"{float(peak.get('el_error_deg', 0.0)):+.3f} deg")
@@ -1146,11 +1296,12 @@ EL +1  o--o--o--o--o
             self.scan_post_az_error_value.setText("-")
             self.scan_post_el_error_value.setText("-")
             self.scan_post_total_error_value.setText("-")
-        self.scan_post_peak_value_value.setText(self._format_scan_metric_value(peak_value))
-        self.scan_post_min_value.setText(self._format_scan_metric_value(min_value))
-        self.scan_post_max_value.setText(self._format_scan_metric_value(max_value))
+            self.scan_post_total_error_value.setToolTip("")
+        self.scan_post_peak_value_value.setText(self._format_scan_metric_value(peak_value, metric_unit))
+        self.scan_post_min_value.setText(self._format_scan_metric_value(min_value, metric_unit))
+        self.scan_post_max_value.setText(self._format_scan_metric_value(max_value, metric_unit))
         self.scan_post_dynamic_range_value.setText(
-            f"{float(dynamic_range):.2f} {metric_unit}" if dynamic_range is not None and math.isfinite(float(dynamic_range)) else "-"
+            f"{float(dynamic_range):.2f} dB" if dynamic_range is not None and math.isfinite(float(dynamic_range)) else "-"
         )
         self.scan_post_az_width_value.setText(self._format_scan_width_value(az_width))
         self.scan_post_el_width_value.setText(self._format_scan_width_value(el_width))
@@ -1161,6 +1312,9 @@ EL +1  o--o--o--o--o
         self.scan_post_samples_value.setText("-")
         self.scan_post_grid_value.setText("-")
         self.scan_post_peak_detected_value.setText("-")
+        self.scan_post_fit_quality_value.setText("-")
+        self.scan_post_fit_quality_value.setToolTip("")
+        self.scan_post_el_cut_value.setText("-")
         self.scan_post_peak_value_value.setText("-")
         self.scan_post_az_error_value.setText("-")
         self.scan_post_el_error_value.setText("-")
@@ -1182,14 +1336,59 @@ EL +1  o--o--o--o--o
             line.setVisible(False)
 
     def _prepare_scan_session(self, config: dict) -> bool:
-        if not self.has_connection():
-            QMessageBox.warning(self, "Scan", "Le positionneur doit etre connecte pour lancer un scan.")
+        source = self.sdr_client.snapshot_state()
+        if not source.get("precision_scan_available", False):
+            reason = source.get("precision_scan_unavailable_reason") or "The selected SDR input cannot provide fresh scan samples."
+            QMessageBox.warning(self, "Scan", reason)
             return False
-        if self._scan_uses_tracking_relative(config):
+        if not source.get("running", False):
+            QMessageBox.warning(self, "Scan", "Start the SDR before running a scan.")
+            return False
+        if not self.has_connection():
+            QMessageBox.warning(self, "Scan", "Connect the antenna before starting a scan.")
+            return False
+        antenna = self.settings.get("ANTENNA", self.settings.get("antenna", {})) or {}
+        tracking_relative = self._scan_uses_tracking_relative(config)
+        for axis in ("az", "el"):
+            tolerance = antenna.get(f"{axis}_error_threshold", 0.05)
+            tolerance = antenna.get(f"{axis}_tracking_error_threshold", tolerance)
+            if not tracking_relative:
+                tolerance = antenna.get(f"positioning_{axis}_error_threshold", tolerance)
+            config[f"pose_{axis}_tolerance_deg"] = float(tolerance)
+        config["pose_stable_samples"] = max(2, int(antenna.get("positioning_stable_cycles", 3)))
+        config["pose_max_age_s"] = max(0.15, min(1.0, 3.0 * self.axis_client.polling_intervals[0]))
+        config["_scan_axis_client"] = self.axis_client
+        if config.get("center_mode") == "current_position":
+            try:
+                position = self._scan_fresh_antenna_position(self.telemetry.latest("antenna"), config, time.monotonic())
+            except _ScanPoseError:
+                QMessageBox.warning(self, "Scan", "Wait for a fresh antenna position, then start the scan again.")
+                return False
+            config["center_az_deg"] = position["az_deg"]
+            config["center_el_deg"] = position["el_deg"]
+        config["_scan_forbidden"] = (
+            parse_forbidden_ranges(antenna.get("az_forbidden_ranges"), default=[(45.0, 90.0), (270.0, 300.0)]),
+            parse_forbidden_ranges(antenna.get("el_forbidden_ranges"), default=[(-10.0, 0.0), (95.0, 100.0)]),
+        )
+        config["_scan_sdr_client"] = self.sdr_client
+        try:
+            config["_scan_iq_settings"] = self.sdr_client.freeze_scan_measurement(
+                band_offset_hz=config["band_offset_hz"], bandwidth_hz=config["bandwidth_hz"],
+                integration_s=config["integration_s"], metric=config["metric"],
+            )
+        except (RuntimeError, ValueError) as exc:
+            QMessageBox.warning(self, "Scan", str(exc))
+            return False
+        if tracking_relative:
             tracker = getattr(self, "tracker", None)
             if tracker is None or not tracker.is_running():
-                QMessageBox.warning(self, "Scan", "Le mode tracking_relative exige un tracking deja actif.")
+                QMessageBox.warning(self, "Scan", "Start tracking before running a tracking-relative scan.")
                 return False
+            target = self.telemetry.latest("target")
+            if target is None or not target.valid:
+                QMessageBox.warning(self, "Scan", "A valid target position is required for a tracking-relative scan.")
+                return False
+            config["_scan_target_key"] = self._scan_target_key(target)
             if hasattr(self, "clear_scan_probe_offset"):
                 self.clear_scan_probe_offset()
             self._manual_setpoint_mode = False
@@ -1215,6 +1414,14 @@ EL +1  o--o--o--o--o
         self._clear_selected_target_details()
         return True
 
+    def _set_scan_config_controls_enabled(self, enabled: bool) -> None:
+        for widget in (
+            self.scan_start_button, self.scan_center_mode_combo, self.scan_strategy_combo,
+            self.scan_span_spin, self.scan_step_spin, self.scan_settle_spin,
+            self.scan_integration_spin, self.scan_metric_combo, self.scan_peak_estimator_combo,
+        ):
+            widget.setEnabled(enabled)
+
     def _stop_scan_session(self) -> None:
         self._scan_repeat_active = False
         self._scan_repeat_pending = False
@@ -1230,189 +1437,218 @@ EL +1  o--o--o--o--o
                 self._stop_positioning_loop_from_ui()
 
     def _scan_move_to(self, point: dict, config: dict | None = None) -> None:
-        config = dict(config or {})
-        if self._scan_uses_tracking_relative(config):
-            az_deg = float(point.get("az", 0.0))
-            rel_az = float(point.get("relative_az_deg", az_deg - float(point.get("theoretical_az", az_deg))))
-            el_deg = float(point.get("el", 0.0))
-            rel_el = float(point.get("relative_el_deg", el_deg - float(point.get("theoretical_el", el_deg))))
-            tracker = getattr(self, "tracker", None)
-            if tracker is None or not tracker.is_running():
-                raise RuntimeError("tracking_relative requires an active tracking loop.")
-            if hasattr(self, "_set_scan_probe_offset_state"):
-                self._set_scan_probe_offset_state(rel_az, rel_el)
-            elif hasattr(self, "set_scan_probe_offset"):
-                self.set_scan_probe_offset(rel_az, rel_el)
-            return
+        if config is None:
+            raise RuntimeError("Scan run configuration is unavailable.")
+        self._check_scan_active(config)
+        dispatch_deadline = time.monotonic() + _MOVE_DISPATCH_TIMEOUT_S
         request = {
-            "point": dict(point or {}),
+            "point": point,
             "config": config,
             "done": threading.Event(),
+            "deadline": dispatch_deadline,
             "error": None,
         }
         self._scan_move_bridge.move_requested.emit(request)
-        if not request["done"].wait(timeout=10.0):
-            raise TimeoutError("Timed out while dispatching scan motion command.")
-        if request["error"] is not None:
-            raise RuntimeError(str(request["error"]))
+        try:
+            while not request["done"].wait(timeout=_POSE_POLL_S):
+                self._check_scan_active(config)
+                if time.monotonic() >= dispatch_deadline:
+                    raise _ScanPoseError("motion_timeout", "Timed out while dispatching scan motion command.")
+            if request["error"] is not None:
+                raise request["error"]
+        finally:
+            request["done"].set()
 
     def _scan_apply_move_request(self, request: dict) -> None:
         try:
-            point = dict(request.get("point") or {})
-            config = dict(request.get("config") or {})
+            if request["done"].is_set():
+                return
+            point = request["point"]
+            config = request["config"]
+            if not self.scan_session.accepts_run(config.get("_scan_run_id")):
+                raise _ScanPoseError("cancelled", "The scan motion request is no longer active.")
+            if time.monotonic() >= request["deadline"]:
+                raise _ScanPoseError("motion_timeout", "The scan motion request expired.")
+            self._check_scan_active(config)
+            journal = getattr(self, "telemetry", None)
+            config["_scan_pre_move_position"] = None
+            if journal is not None:
+                try:
+                    config["_scan_pre_move_position"] = self._scan_fresh_antenna_position(
+                        journal.latest("antenna"), config, time.monotonic(),
+                    )
+                except _ScanPoseError:
+                    pass
             az_deg = float(point.get("az", 0.0))
             el_deg = float(point.get("el", 0.0))
             if self._scan_uses_tracking_relative(config):
-                tracker = getattr(self, "tracker", None)
-                if tracker is None or not tracker.is_running():
-                    raise RuntimeError("tracking_relative requires an active tracking loop.")
-                rel_az = float(point.get("relative_az_deg", az_deg - float(point.get("theoretical_az", az_deg))))
-                rel_el = float(point.get("relative_el_deg", el_deg - float(point.get("theoretical_el", el_deg))))
-                if hasattr(self, "set_scan_probe_offset"):
-                    self.set_scan_probe_offset(rel_az, rel_el)
-                return
-
-            if not hasattr(self, "tracked_object"):
-                raise RuntimeError("Tracked object state is unavailable.")
-            self._manual_setpoint_mode = True
-            self._apply_manual_setpoints(az_deg, el_deg)
-            if not self._ensure_positioner():
-                raise RuntimeError("Positioner initialization failed.")
-            if not self.positioner.is_running():
-                self.positioner.start()
-                self.start_tracking_ui_timer()
+                self.set_scan_probe_offset(*self._scan_requested_offset(point))
+            else:
+                self._manual_setpoint_mode = True
+                self._apply_manual_setpoints(az_deg, el_deg)
+                if not self._ensure_positioner():
+                    raise RuntimeError("Positioner initialization failed.")
+                if not self.positioner.is_running():
+                    self.positioner.start()
+                    self.start_tracking_ui_timer()
+            config["_scan_motion_applied_monotonic_s"] = time.monotonic()
         except Exception as exc:
             request["error"] = exc
         finally:
             request["done"].set()
 
-    def _scan_wait_for_settle(self, point: dict, config: dict | None = None, settle_s: float = 0.2) -> None:
-        config = dict(config or {})
-        tracking_relative = self._scan_uses_tracking_relative(config)
-        antenna = self.settings.get("ANTENNA", self.settings.get("antenna", {})) if isinstance(self.settings, dict) else {}
-        az_err_th = float(
-            antenna.get(
-                "positioning_az_error_threshold",
-                antenna.get("az_tracking_error_threshold", antenna.get("az_error_threshold", 0.05)),
-            )
+    @staticmethod
+    def _scan_requested_offset(point: dict) -> tuple[float, float]:
+        return (
+            float(point.get("relative_az_deg", point.get("offset_az", 0.0))),
+            float(point.get("relative_el_deg", point.get("offset_el", 0.0))),
         )
-        el_err_th = float(
-            antenna.get(
-                "positioning_el_error_threshold",
-                antenna.get("el_tracking_error_threshold", antenna.get("el_error_threshold", 0.05)),
+
+    @staticmethod
+    def _scan_target_key(event) -> tuple:
+        return event.source, event.payload.get("object_type"), event.payload.get("name")
+
+    def _check_scan_active(self, config: dict) -> None:
+        if config["_scan_cancelled"]():
+            raise _ScanPoseError("cancelled", "The scan was cancelled.")
+        if getattr(self, "_replay_display_active", False):
+            raise _ScanPoseError("cancelled", "The scan was cancelled when session replay started.")
+        if (
+            config["_scan_axis_client"] is not self.axis_client
+            or getattr(self, "_user_requested_disconnect", False)
+            or not self.has_connection()
+        ):
+            raise _ScanPoseError("antenna_disconnected", "The antenna disconnected during the scan.")
+        if self._scan_uses_tracking_relative(config) and (self.tracker is None or not self.tracker.is_running()):
+            raise _ScanPoseError("tracking_stopped", "Tracking stopped during the scan.")
+        sdr_client = config["_scan_sdr_client"]
+        if sdr_client is not self.sdr_client:
+            raise _ScanPoseError("sdr_changed", "The SDR input changed during the scan.")
+        sdr_client.validate_scan_measurement(config["_scan_iq_settings"])
+
+    def _scan_fresh_antenna_position(self, antenna, config: dict, now: float) -> dict[str, float | int]:
+        position_time = antenna.payload.get("position_sample_monotonic") if antenna is not None else None
+        position_sequence = antenna.payload.get("position_sample_sequence") if antenna is not None else None
+        if (
+            antenna is None
+            or not antenna.valid
+            or getattr(self, "_journal_position_controller", None) is not config["_scan_axis_client"]
+            or antenna.source != config["_scan_axis_client"].backend_name
+            or not isinstance(position_time, (float, int))
+            or not isinstance(position_sequence, int) or position_sequence <= 0
+            or position_time != antenna.measured_monotonic
+            or not 0.0 <= now - position_time <= config["pose_max_age_s"]
+        ):
+            raise _ScanPoseError("pose_stale", "Awaiting a fresh antenna position.")
+
+        az = antenna.payload.get("az")
+        el = antenna.payload.get("el")
+        mechanical_az = antenna.payload.get("az_uncorrected", az)
+        mechanical_el = antenna.payload.get("el_uncorrected", el)
+        if not all(isinstance(angle, (int, float)) and math.isfinite(angle) for angle in (az, el, mechanical_az, mechanical_el)):
+            raise _ScanPoseError("pose_stale", "Awaiting a complete antenna position.")
+        return {
+            "sample_monotonic_s": position_time,
+            "sample_sequence": position_sequence,
+            "az_deg": az,
+            "el_deg": el,
+            "mechanical_az_deg": mechanical_az,
+            "mechanical_el_deg": mechanical_el,
+        }
+
+    def _scan_read_pose(self, point: dict, config: dict) -> dict[str, float | int]:
+        self._check_scan_active(config)
+        events = self.telemetry.latest_many("antenna", "target")
+        now = time.monotonic()
+        position = self._scan_fresh_antenna_position(events.get("antenna"), config, now)
+        if position["sample_monotonic_s"] <= config["_scan_motion_applied_monotonic_s"]:
+            raise _ScanPoseError("pose_stale", "Awaiting a fresh antenna position after the scan move.")
+        mechanical_az = position["mechanical_az_deg"]
+        mechanical_el = position["mechanical_el_deg"]
+        target_az, target_el = float(point["az"]), float(point["el"])
+        if self._scan_uses_tracking_relative(config):
+            target = events.get("target")
+            if target is None or self._scan_target_key(target) != config["_scan_target_key"]:
+                raise _ScanPoseError("target_changed", "The selected target changed during the scan.")
+            target_time = target.measured_monotonic
+            if not target.valid or not isinstance(target_time, (float, int)) or not 0.0 <= now - target_time <= _TARGET_MAX_AGE_S:
+                raise _ScanPoseError("pose_stale", "The current target position is unavailable or out of date.")
+            offset_az, offset_el = self._scan_requested_offset(point)
+            target_az = float(target.payload["az"]) + offset_az
+            target_el = float(target.payload["el"]) + offset_el
+
+        axis = config["_scan_axis_client"]
+        _limits, envelope = axis.get_effective_axis_limits(self.settings)
+        if envelope is None:
+            raw_target_az, raw_target_el = axis.to_hardware_position(target_az, target_el)
+            az_forbidden, el_forbidden = config["_scan_forbidden"]
+            az_error = constrained_azimuth_error(mechanical_az, raw_target_az, az_forbidden)
+            el_error = constrained_elevation_error(mechanical_el, raw_target_el, el_forbidden)
+        else:
+            az_error, el_error = guarded_axis_errors(
+                envelope, actual_az_deg=mechanical_az, actual_el_deg=mechanical_el,
+                target_az_deg=target_az, target_el_deg=target_el,
             )
-        )
-        stable_cycles_required = max(2, int(antenna.get("positioning_stable_cycles", 3)))
-        if tracking_relative:
-            az_err_th = float(antenna.get("az_tracking_error_threshold", antenna.get("az_error_threshold", az_err_th)))
-            el_err_th = float(antenna.get("el_tracking_error_threshold", antenna.get("el_error_threshold", el_err_th)))
-            stable_cycles_required = max(2, int(antenna.get("positioning_stable_cycles", 3)))
-        az_forbidden = parse_forbidden_ranges(antenna.get("az_forbidden_ranges"), default=[(45.0, 90.0), (270.0, 300.0)])
-        el_forbidden = parse_forbidden_ranges(antenna.get("el_forbidden_ranges"), default=[(-10.0, 0.0), (95.0, 100.0)])
-        stable_cycles = 0
-        timeout_t = time.monotonic() + max(5.0, float(settle_s) + (20.0 if tracking_relative else 20.0))
-        az_error = None
-        el_error = None
-        actual_offset_az = None
-        actual_offset_el = None
-        offset_error_az = None
-        offset_error_el = None
-        az_cur = None
-        el_cur = None
-        az_set = None
-        el_set = None
-        requested_offset_az = float(point.get("relative_az_deg", point.get("offset_az", 0.0)))
-        requested_offset_el = float(point.get("relative_el_deg", point.get("offset_el", 0.0)))
-        while time.monotonic() < timeout_t:
-            antenna_state = getattr(getattr(self, "axis_client", None), "antenna", None)
-            az_cur = getattr(antenna_state, "az", None)
-            el_cur = getattr(antenna_state, "el", None)
-            target = getattr(self, "tracked_object", None)
-            az_set = getattr(target, "az_set", point.get("az"))
-            el_set = getattr(target, "el_set", point.get("el"))
-            if not all(isinstance(value, (int, float)) for value in (az_cur, el_cur, az_set, el_set)):
-                time.sleep(0.05)
-                continue
-            mechanical_az = getattr(antenna_state, "az_uncorrected", az_cur)
-            mechanical_el = getattr(antenna_state, "el_uncorrected", el_cur)
-            target_converter = getattr(getattr(self, "axis_client", None), "to_hardware_position", None)
-            if callable(target_converter):
-                mechanical_target_az, mechanical_target_el = target_converter(az_set, el_set)
+        if az_error is None or el_error is None:
+            raise _ScanPoseError("pose_blocked", "The scan point is outside the available antenna travel.")
+        if abs(az_error) > config["pose_az_tolerance_deg"] or abs(el_error) > config["pose_el_tolerance_deg"]:
+            raise _ScanPoseError("pose_unstable", f"Antenna outside scan tolerance (AZ {az_error:+.2f}°, EL {el_error:+.2f}°).")
+        return {
+            **position,
+            "az_error_deg": az_error,
+            "el_error_deg": el_error,
+        }
+
+    def _scan_wait_for_settle(self, point: dict, config: dict, settle_s: float = 0.2) -> dict:
+        config["_scan_point"] = point
+        deadline = time.monotonic() + settle_s + _SETTLE_TIMEOUT_MARGIN_S
+        stable_since = None
+        last_position_time = None
+        last_position_sequence = None
+        stable_samples = 0
+        last_reason = "Awaiting fresh stable positions."
+        while time.monotonic() < deadline:
+            try:
+                pose = self._scan_read_pose(point, config)
+            except _ScanPoseError as exc:
+                if exc.code not in {"pose_stale", "pose_unstable"}:
+                    raise
+                stable_since = None
+                last_position_time = None
+                last_position_sequence = None
+                stable_samples = 0
+                last_reason = str(exc)
             else:
-                mechanical_target_az, mechanical_target_el = az_set, el_set
-            az_error = constrained_azimuth_error(float(mechanical_az), float(mechanical_target_az), az_forbidden)
-            el_error = constrained_elevation_error(float(mechanical_el), float(mechanical_target_el), el_forbidden)
-            if az_error is None or el_error is None:
-                stable_cycles = 0
-                time.sleep(0.05)
-                continue
-            if tracking_relative:
-                theoretical_az = getattr(target, "az_theoretical_deg", point.get("theoretical_az"))
-                theoretical_el = getattr(target, "el_theoretical_deg", point.get("theoretical_el"))
-                if not all(isinstance(value, (int, float)) for value in (theoretical_az, theoretical_el)):
-                    stable_cycles = 0
-                    time.sleep(0.05)
-                    continue
-                actual_offset_az = ((float(az_cur) - float(theoretical_az) + 180.0) % 360.0) - 180.0
-                actual_offset_el = float(el_cur) - float(theoretical_el)
-                offset_error_az = float(actual_offset_az) - requested_offset_az
-                offset_error_el = float(actual_offset_el) - requested_offset_el
-                settled = abs(float(offset_error_az)) <= az_err_th and abs(float(offset_error_el)) <= el_err_th
-            else:
-                settled = abs(float(az_error)) <= az_err_th and abs(float(el_error)) <= el_err_th
-            if settled:
-                stable_cycles += 1
-                if stable_cycles >= stable_cycles_required:
-                    self.logger.debug(
-                        "[ScanSettle] ok target_az=%.3f target_el=%.3f req_offset_az=%.3f req_offset_el=%.3f actual_offset_az=%s actual_offset_el=%s offset_error_az=%s offset_error_el=%s",
-                        float(point.get("az", 0.0)),
-                        float(point.get("el", 0.0)),
-                        requested_offset_az,
-                        requested_offset_el,
-                        actual_offset_az,
-                        actual_offset_el,
-                        offset_error_az,
-                        offset_error_el,
-                    )
-                    if float(settle_s) > 0.0:
-                        time.sleep(float(settle_s))
-                    return
-            else:
-                stable_cycles = 0
-            time.sleep(0.05)
-        az_text = f"{float(az_error):+.2f}" if isinstance(az_error, (int, float)) else "?"
-        el_text = f"{float(el_error):+.2f}" if isinstance(el_error, (int, float)) else "?"
-        if tracking_relative:
-            offset_az_text = f"{float(actual_offset_az):+.2f}" if isinstance(actual_offset_az, (int, float)) else "?"
-            offset_el_text = f"{float(actual_offset_el):+.2f}" if isinstance(actual_offset_el, (int, float)) else "?"
-            off_err_az_text = f"{float(offset_error_az):+.2f}" if isinstance(offset_error_az, (int, float)) else "?"
-            off_err_el_text = f"{float(offset_error_el):+.2f}" if isinstance(offset_error_el, (int, float)) else "?"
-            self.logger.debug(
-                "[ScanSettle] timeout target_az=%.3f target_el=%.3f req_offset_az=%.3f req_offset_el=%.3f actual_offset_az=%s actual_offset_el=%s offset_error_az=%s offset_error_el=%s actual_az=%s actual_el=%s set_az=%s set_el=%s",
-                float(point.get("az", 0.0)),
-                float(point.get("el", 0.0)),
-                requested_offset_az,
-                requested_offset_el,
-                offset_az_text,
-                offset_el_text,
-                off_err_az_text,
-                off_err_el_text,
-                az_cur if isinstance(az_cur, (int, float)) else None,
-                el_cur if isinstance(el_cur, (int, float)) else None,
-                az_set if isinstance(az_set, (int, float)) else None,
-                el_set if isinstance(el_set, (int, float)) else None,
-            )
-            raise TimeoutError(
-                f"Scan offset did not settle before timeout (offset_err_az={off_err_az_text}, offset_err_el={off_err_el_text})."
-            )
-        raise TimeoutError(f"Scan move did not settle before timeout (az_err={az_text}, el_err={el_text}).")
+                position_time = pose["sample_monotonic_s"]
+                position_sequence = pose["sample_sequence"]
+                if last_position_time is None or position_time > last_position_time:
+                    if (
+                        last_position_time is None
+                        or position_time - last_position_time > config["pose_max_age_s"]
+                        or position_sequence != last_position_sequence + 1
+                    ):
+                        stable_since = position_time
+                        stable_samples = 0
+                    stable_samples += 1
+                    last_position_time = position_time
+                    last_position_sequence = position_sequence
+                    if stable_samples >= config["pose_stable_samples"] and position_time - stable_since >= settle_s:
+                        return {
+                            **pose,
+                            "stable_since_monotonic_s": stable_since,
+                            "stable_samples": stable_samples,
+                            "move_applied_monotonic_s": config["_scan_motion_applied_monotonic_s"],
+                        }
+            time.sleep(_POSE_POLL_S)
+        raise _ScanPoseError("settle_timeout", f"Scan point did not settle before timeout. {last_reason}")
 
     def _scan_telemetry_snapshot(self) -> dict:
-        antenna = getattr(getattr(self, "axis_client", None), "antenna", None)
+        position = self.telemetry.latest("antenna")
+        antenna = position.payload if position is not None and position.valid else {}
         tracked = getattr(self, "tracked_object", None)
         return {
-            "actual_az": getattr(antenna, "az", None),
-            "actual_el": getattr(antenna, "el", None),
+            "actual_az": antenna.get("az"),
+            "actual_el": antenna.get("el"),
             "set_az": getattr(tracked, "az_set", None),
             "set_el": getattr(tracked, "el_set", None),
             "theoretical_az_live": getattr(tracked, "az_theoretical_deg", None),
@@ -1430,7 +1666,7 @@ EL +1  o--o--o--o--o
                 float(config.get("span_deg", 2.0)),
                 float(config.get("step_deg", 0.5)),
             )
-            return list(curves["azimuth"]) + list(curves["elevation"])
+            return list(curves["azimuth"])
         if strategy == "spiral":
             return generate_spiral_points(
                 center_az,
@@ -1439,14 +1675,15 @@ EL +1  o--o--o--o--o
                 float(config.get("radial_step_deg", config.get("step_deg", 0.25))),
             )
         if strategy == "adaptive":
-            return generate_two_pass_grid_points(
+            coarse_span = float(config.get("coarse_span_deg", config.get("span_deg", 2.0)))
+            return generate_grid_points(
                 center_az,
                 center_el,
-                float(config.get("coarse_span_deg", config.get("span_deg", 2.0))),
+                coarse_span,
+                coarse_span,
                 float(config.get("coarse_step_deg", config.get("step_deg", 0.5))),
-                float(config.get("fine_span_deg", max(0.2, float(config.get("span_deg", 2.0)) / 4.0))),
-                float(config.get("fine_step_deg", max(0.05, float(config.get("step_deg", 0.5)) / 4.0))),
                 order=str(config.get("order", "zigzag")),
+                phase="coarse",
             )
         return generate_grid_points(
             center_az,
@@ -1470,38 +1707,86 @@ EL +1  o--o--o--o--o
             return None
         return float(az), float(el)
 
+    def _scan_active_strategy(self) -> str:
+        config = getattr(self, "_scan_active_config", None) or {}
+        strategy = config.get("strategy")
+        if isinstance(strategy, str):
+            return strategy
+        return self._scan_combo_value(self.scan_strategy_combo, "grid") if hasattr(self, "scan_strategy_combo") else "grid"
+
+    def _on_scan_interpolate_toggled(self, _checked: bool) -> None:
+        if not self._scan_visual_reset_pending:
+            self._update_scan_interpolation()
+            self._refresh_scan_path_visuals()
+
+    def _update_scan_interpolation(self) -> None:
+        result = self._scan_current_result or {}
+        heatmap = result.get("heatmap")
+        available = (
+            result.get("strategy") in {"grid", "adaptive"}
+            and isinstance(heatmap, dict)
+            and len(heatmap.get("az_values", [])) > 1
+            and len(heatmap.get("el_values", [])) > 1
+        )
+        tooltip = "Available after a completed 2D scan."
+        if available:
+            tooltip = "Fill between measured grid points. White rings show acquired samples."
+            if self.scan_interpolate_checkbox.isChecked() and self._scan_interpolated_heatmap is None:
+                self._scan_interpolated_heatmap = interpolate_heatmap(heatmap)
+                if self._scan_interpolated_heatmap is None:
+                    with QSignalBlocker(self.scan_interpolate_checkbox):
+                        self.scan_interpolate_checkbox.setChecked(False)
+                    available = False
+                    tooltip = "The measured grid cannot support interpolation."
+        self.scan_interpolate_checkbox.setEnabled(available)
+        self.scan_interpolate_checkbox.setToolTip(tooltip)
+
     def _refresh_scan_path_visuals(self) -> None:
         planned = [coords for coords in (self._scan_plot_coordinates(point) for point in self._scan_plan_points) if coords is not None]
-        measured = [coords for coords in (self._scan_plot_coordinates(point) for point in self._scan_samples) if coords is not None]
+        samples = [
+            (coords, float(point["value"]), point.get("phase"))
+            for point in self._scan_samples
+            if (coords := self._scan_plot_coordinates(point)) is not None
+        ]
+        measured = [coords for coords, _value, _phase in samples]
         current = self._scan_plot_coordinates(self._scan_current_point)
         self.scan_heatmap_widget.set_scan_points(planned, measured, current)
         x_min, x_max, y_min, y_max = self._scan_plot_bounds()
         self.scan_heatmap_widget.set_scan_bounds(x_min, x_max, y_min, y_max)
         current_result = getattr(self, "_scan_current_result", None) or {}
-        strategy = str(
-            current_result.get(
-                "strategy",
-                self._scan_combo_value(self.scan_strategy_combo, "grid") if hasattr(self, "scan_strategy_combo") else "grid",
-            )
-        ).strip().lower()
-        if strategy in {"grid", "adaptive"} and self._scan_plan_points:
-            cell_width, cell_height = self._scan_grid_cell_size()
-            values = [float(point.get("value", 0.0)) for point in self._scan_samples]
-            self.scan_heatmap_widget.set_grid_cells(
-                measured,
-                values,
-                cell_width=cell_width,
-                cell_height=cell_height,
-            )
+        strategy = current_result.get("strategy", self._scan_active_strategy())
+        image = self._scan_interpolated_heatmap if self.scan_interpolate_checkbox.isChecked() else None
+        if strategy == "spiral":
+            image = current_result.get("heatmap")
+        self.scan_heatmap_widget.set_acquired_points(measured if image is not None else [])
+        peak = current_result.get("peak_estimate", {})
+        self.scan_heatmap_widget.set_estimated_peak(
+            self._scan_plot_coordinates(peak) if peak.get("interpolation_used") else None,
+        )
+        if image is not None:
+            self.scan_heatmap_widget.set_heatmap(image["az_values"], image["el_values"], image["grid"])
             self.scan_heatmap_widget.set_sample_cells([], [])
-        elif measured:
-            values = [float(point.get("value", 0.0)) for point in self._scan_samples]
-            step_deg = float(self.scan_step_spin.value()) if hasattr(self, "scan_step_spin") else 0.5
-            symbol_size = max(14.0, min(36.0, 18.0 + step_deg * 8.0))
-            self.scan_heatmap_widget.set_sample_cells(measured, values, size=symbol_size)
         else:
-            self.scan_heatmap_widget.set_grid_cells([], [], cell_width=1.0, cell_height=1.0)
-            self.scan_heatmap_widget.set_sample_cells([], [])
+            raster, dots = [], samples
+            cell_width, cell_height = 1.0, 1.0
+            symbol_size = 14.0
+            levels = None
+            if strategy in {"grid", "adaptive"}:
+                raster = [(coords, value) for coords, value, phase in samples if phase not in _SCAN_REFINEMENT_PHASES]
+                dots = [(coords, value, phase) for coords, value, phase in samples if phase in _SCAN_REFINEMENT_PHASES]
+                cell_width, cell_height = self._scan_grid_cell_size()
+                symbol_size = 9.0
+                if raster and dots:
+                    values = [value for _coords, value, _phase in samples]
+                    levels = min(values), max(values)
+            self.scan_heatmap_widget.set_grid_cells(
+                [coords for coords, _value in raster], [value for _coords, value in raster],
+                cell_width=cell_width, cell_height=cell_height, levels=levels,
+            )
+            self.scan_heatmap_widget.set_sample_cells(
+                [coords for coords, _value, _phase in dots], [value for _coords, value, _phase in dots],
+                size=symbol_size, levels=levels,
+            )
         try:
             self.scan_horizontal_plot.enableAutoRange(x=False)
             self.scan_horizontal_plot.setXRange(float(x_min), float(x_max), padding=0.0)
@@ -1514,28 +1799,11 @@ EL +1  o--o--o--o--o
             pass
         self._sync_scan_profile_margins()
 
-    def _scan_live_grid_heatmap(self) -> dict | None:
-        if not self._scan_samples or not self._scan_plan_points:
-            return None
-        sample_map: dict[tuple[float, float], float] = {}
-        for sample in self._scan_samples:
-            coords = self._scan_plot_coordinates(sample)
-            if coords is None:
-                continue
-            sample_map[(round(coords[0], 6), round(coords[1], 6))] = float(sample.get("value", 0.0))
-        az_unique = sorted({round(coords[0], 6) for coords in (self._scan_plot_coordinates(point) for point in self._scan_plan_points) if coords is not None})
-        el_unique = sorted({round(coords[1], 6) for coords in (self._scan_plot_coordinates(point) for point in self._scan_plan_points) if coords is not None})
-        if len(az_unique) < 2 or len(el_unique) < 2:
-            return None
-        grid = np.full((len(el_unique), len(az_unique)), np.nan, dtype=np.float32)
-        az_index = {value: index for index, value in enumerate(az_unique)}
-        el_index = {value: index for index, value in enumerate(el_unique)}
-        for (az_value, el_value), value in sample_map.items():
-            grid[el_index[el_value], az_index[az_value]] = value
-        return {"az_values": az_unique, "el_values": el_unique, "grid": grid}
-
     def _scan_grid_cell_size(self) -> tuple[float, float]:
-        coords = [coord for coord in (self._scan_plot_coordinates(point) for point in self._scan_plan_points) if coord is not None]
+        coords = [
+            coord for point in self._scan_plan_points if point.get("phase") not in _SCAN_REFINEMENT_PHASES
+            if (coord := self._scan_plot_coordinates(point)) is not None
+        ]
         if not coords:
             step = float(self.scan_step_spin.value()) if hasattr(self, "scan_step_spin") else 0.5
             return step, step
@@ -1595,13 +1863,24 @@ EL +1  o--o--o--o--o
         )
 
     @staticmethod
-    def _project_scan_profile(samples: list[dict], axis: str, *, relative: bool) -> tuple[list[float], list[float]]:
+    def _project_scan_profile(
+        samples: list[dict], axis: str, *, relative: bool, strategy: str = "grid",
+    ) -> tuple[list[float], list[float]]:
+        axis_key = f"relative_{axis}_deg" if relative else axis
+        if strategy == "cross":
+            samples = [sample for sample in samples if sample.get("phase") == f"cross_{axis}"]
+        elif strategy == "grid":
+            el_cut = [sample for sample in samples if sample.get("phase") == "grid_el"] if axis == "el" else []
+            samples = el_cut or [sample for sample in samples if sample.get("phase") != "grid_el"]
+            if samples and not el_cut:
+                perpendicular = "el" if axis == "az" else "az"
+                cut_key = f"relative_{perpendicular}_deg" if relative else perpendicular
+                best = max(samples, key=lambda sample: sample.get("value", float("-inf")))
+                cut = best.get(cut_key)
+                samples = [sample for sample in samples if sample.get(cut_key) == cut]
         buckets: dict[float, float] = {}
         for sample in samples:
-            if relative:
-                coord = sample.get("relative_az_deg" if axis == "az" else "relative_el_deg")
-            else:
-                coord = sample.get("az" if axis == "az" else "el")
+            coord = sample.get(axis_key)
             value = sample.get("value")
             if not isinstance(coord, (int, float)) or not isinstance(value, (int, float)):
                 continue
@@ -1618,35 +1897,72 @@ EL +1  o--o--o--o--o
         index = min(range(len(xs)), key=lambda idx: abs(xs[idx] - target_x))
         return float(ys[index])
 
-    def _scan_measure(self, config: dict) -> float:
-        metric = str(config.get("metric", "band_power")).strip().lower()
-        if not hasattr(self, "sdr_client") or self.sdr_client is None:
-            raise RuntimeError("SDR backend is required for scans.")
-        sdr_settings = self._scan_current_sdr_measure_settings()
-        band_offset_hz = float(sdr_settings.get("band_offset_hz", config.get("band_offset_hz", 0.0)))
-        bandwidth_hz = float(sdr_settings.get("bandwidth_hz", config.get("bandwidth_hz", 25_000.0)))
-        integration_s = float(sdr_settings.get("integration_s", config.get("integration_s", 0.25)))
-        if metric == "band_power":
-            return self.sdr_client.measure_band_power(
-                band_offset_hz,
-                bandwidth_hz,
-                integration_s,
-            )
-        spectrum = getattr(self.sdr_client, "_latest_spectrum_db", None)
-        if spectrum is None:
-            return self.sdr_client.measure_band_power(
-                band_offset_hz,
-                bandwidth_hz,
-                integration_s,
-            )
-        if metric == "snr_absolute":
-            return float(compute_snr(spectrum, "absolute", self.sdr_client.noise_floor_ref_db))
-        return float(compute_snr(spectrum, "relative", self.sdr_client.noise_floor_ref_db))
+    def _scan_measure(self, config: dict) -> dict:
+        sdr_client = config["_scan_sdr_client"]
+        settled_at = config["_scan_settled_monotonic_s"]
+        point = config["_scan_point"]
+        pose = config["_scan_pose_evidence"]
+        pose_samples = 1
+
+        def validate_pose() -> None:
+            nonlocal pose, pose_samples
+            current = self._scan_read_pose(point, config)
+            elapsed = current["sample_monotonic_s"] - pose["sample_monotonic_s"]
+            sequence_step = current["sample_sequence"] - pose["sample_sequence"]
+            if elapsed == 0.0 and sequence_step == 0:
+                return
+            if sequence_step != 1 or not 0.0 < elapsed <= config["pose_max_age_s"]:
+                raise _ScanPoseError("pose_gap", "An antenna position was missed during scan integration.")
+            pose = current
+            pose_samples += 1
+
+        measurement = sdr_client.measure_scan_point(
+            config["_scan_iq_settings"], not_before_monotonic=settled_at,
+            cancel_requested=config["_scan_cancelled"], validate_pose=validate_pose,
+        )
+        deadline = time.monotonic() + config["pose_max_age_s"]
+        while True:
+            validate_pose()
+            if pose["sample_monotonic_s"] >= measurement.ended_monotonic:
+                break
+            if time.monotonic() >= deadline:
+                raise _ScanPoseError("pose_stale", "No antenna position confirmed the end of scan integration.")
+            time.sleep(_POSE_POLL_S)
+
+        return {
+            "value": measurement.value,
+            "started_monotonic": measurement.started_monotonic,
+            "ended_monotonic": measurement.ended_monotonic,
+            "sample_count": measurement.sample_count,
+            "fft_windows": measurement.fft_windows,
+            "time_source": measurement.time_source,
+            "band_power_db": measurement.band_power_db,
+            "snr_db": measurement.snr_db,
+            "pose_samples": pose_samples,
+            "last_pose": pose,
+            "approach": point_approach(
+                config.get("_scan_pre_move_position"), pose,
+                az_tolerance=config["pose_az_tolerance_deg"], el_tolerance=config["pose_el_tolerance_deg"],
+            ),
+        }
 
     def _on_scan_point_measured(self, sample: dict) -> None:
         if self._scan_visual_reset_pending:
             self._clear_scan_visuals_for_new_scan()
         self._scan_samples.append(sample)
+        if getattr(self, "telemetry", None) is not None:
+            config = getattr(self, "_scan_active_config", {}) or {}
+            metric = config.get("metric", "band_power")
+            point = scan_point_record(
+                sample, scan_id=getattr(self, "_scan_telemetry_id", None),
+                index=len(self._scan_samples), metric=metric, unit=self._scan_metric_axis_metadata(metric)[1],
+            )
+            self._publish_scan_event(
+                "scan_measurement", point,
+                completed_epoch_s=None if point["qualified_iq"] else point["completed_at_unix_s"],
+                measured_monotonic=point["integration_ended_monotonic_s"] if point["qualified_iq"] else None,
+                valid=point["value"] is not None,
+            )
         eta_snapshot = self._scan_eta.point_completed(
             current=len(self._scan_samples),
             total=max(self._scan_progress_total, len(self._scan_samples)),
@@ -1663,12 +1979,6 @@ EL +1  o--o--o--o--o
         if best_coords is not None:
             cell_width, cell_height = self._scan_grid_cell_size()
             self.scan_heatmap_widget.set_best_point(best_coords[0], best_coords[1], cell_width=cell_width, cell_height=cell_height)
-        relative = str(getattr(self, "_scan_active_center_mode", "fixed")).strip().lower() == "tracking_relative"
-        az_xs, az_ys = self._project_scan_profile(self._scan_samples, "az", relative=relative)
-        el_xs, el_ys = self._project_scan_profile(self._scan_samples, "el", relative=relative)
-        self.scan_horizontal_curve.setData(az_xs, az_ys)
-        self.scan_vertical_curve.setData(el_ys, el_xs)
-        self._sync_scan_profile_metric_ranges(az_ys, el_ys)
         self._update_scan_postprocess_summary()
 
     def _on_scan_progress_updated(self, snapshot: dict) -> None:
@@ -1680,6 +1990,9 @@ EL +1  o--o--o--o--o
         self._scan_progress_total = total
         self._scan_current_stage = stage
         self._scan_current_point = point if stage in {"move", "settle", "measure"} else None
+        planned_segment = snapshot.get("planned_segment")
+        if planned_segment:
+            self._scan_plan_points.extend(planned_segment)
         if not self._scan_visual_reset_pending:
             self._refresh_scan_path_visuals()
         coords = self._scan_plot_coordinates(point)
@@ -1687,7 +2000,9 @@ EL +1  o--o--o--o--o
             self.scan_progress_label.setText(f"{current}/{total} | {stage}")
             return
         axis_label = "dAZ/dEL" if str(getattr(self, "_scan_active_center_mode", "fixed")).strip().lower() == "tracking_relative" else "AZ/EL"
-        self.scan_progress_label.setText(f"{current}/{total} | {stage} | {axis_label}={coords[0]:+.2f}/{coords[1]:+.2f}")
+        phase = point.get("phase")
+        cut = " | EL cut" if phase in {"grid_el", "cross_el"} else ""
+        self.scan_progress_label.setText(f"{current}/{total} | {stage}{cut} | {axis_label}={coords[0]:+.2f}/{coords[1]:+.2f}")
 
     def _on_scan_error(self, message: str) -> None:
         self._scan_current_stage = "error"
@@ -1702,9 +2017,18 @@ EL +1  o--o--o--o--o
     def _on_scan_completed(self, result: dict) -> None:
         result["completed_at"] = float(result.get("completed_at", time.time()))
         result["config"] = dict(getattr(self, "_scan_active_config", {}) or {})
+        metric = result["config"].get("metric", "band_power")
+        evidence = scan_result_record(
+            result, scan_id=getattr(self, "_scan_telemetry_id", None),
+            context=getattr(self, "_scan_report_context", {}), metric=metric,
+            unit=self._scan_metric_axis_metadata(metric)[1],
+        )
+        result["evidence"] = evidence
+        self._publish_scan_event("scan_result", evidence, completed_epoch_s=result["completed_at"])
         self._scan_current_result = result
         self._scan_last_completed_result = result
-        self.scan_save_button.setEnabled(True)
+        self.scan_save_button.setEnabled(getattr(self, "_scan_saving_result", None) is None)
+        self.scan_save_button.setText("Save Solar Result…" if self._is_solar_scan_result(evidence) else "Save scan")
         self._write_scan_auto_export_summary(result)
         if self.scan_auto_export_checkbox.isChecked() and self._scan_auto_export_summary_path is not None:
             self._scan_last_saved_path = self._scan_auto_export_summary_path
@@ -1731,27 +2055,11 @@ EL +1  o--o--o--o--o
         if best_coords is not None:
             cell_width, cell_height = self._scan_grid_cell_size()
             self.scan_heatmap_widget.set_best_point(best_coords[0], best_coords[1], cell_width=cell_width, cell_height=cell_height)
-        if result.get("strategy") == "spiral" and "heatmap" in result:
-            heatmap = result["heatmap"]
-            self.scan_heatmap_widget.set_heatmap(heatmap["az_values"], heatmap["el_values"], heatmap["grid"])
-        elif result.get("strategy") in {"grid", "adaptive"} and self._scan_samples:
-            measured = [coords for coords in (self._scan_plot_coordinates(point) for point in self._scan_samples) if coords is not None]
-            values = [float(point.get("value", 0.0)) for point in self._scan_samples]
-            cell_width, cell_height = self._scan_grid_cell_size()
-            self.scan_heatmap_widget.set_grid_cells(
-                measured,
-                values,
-                cell_width=cell_width,
-                cell_height=cell_height,
-            )
+        self._update_scan_interpolation()
         self._refresh_scan_path_visuals()
         self._append_scan_error_history(peak)
         self._update_scan_error_plot(self._scan_error_history)
         self._update_profile_markers(peak)
-        relative = str(getattr(self, "_scan_active_center_mode", "fixed")).strip().lower() == "tracking_relative"
-        _, az_ys = self._project_scan_profile(self._scan_samples, "az", relative=relative)
-        _, el_ys = self._project_scan_profile(self._scan_samples, "el", relative=relative)
-        self._sync_scan_profile_metric_ranges(az_ys, el_ys)
         self._update_scan_postprocess_summary(result)
         self._schedule_next_scan_sequence()
 
@@ -1793,9 +2101,11 @@ EL +1  o--o--o--o--o
         self._update_scan_repeat_countdown()
         self._scan_repeat_countdown_timer.start()
         self.status_bar.showMessage(f"Next scan sequence in {interval_s:.0f}s", 3000)
+        sequence_id = self._scan_telemetry_id
         pg.QtCore.QTimer.singleShot(
             interval_ms,
-            lambda: self._start_scan_sequence(repeating=True) if self._scan_repeat_pending else None,
+            lambda: self._start_scan_sequence(repeating=True)
+            if self._scan_repeat_pending and self._scan_telemetry_id == sequence_id else None,
         )
         return True
 
@@ -1826,8 +2136,9 @@ EL +1  o--o--o--o--o
 
     def _update_profile_markers(self, peak: dict) -> None:
         relative = str(getattr(self, "_scan_active_center_mode", "fixed")).strip().lower() == "tracking_relative"
-        az_xs, az_ys = self._project_scan_profile(self._scan_samples, "az", relative=relative)
-        el_xs, el_ys = self._project_scan_profile(self._scan_samples, "el", relative=relative)
+        strategy = self._scan_active_strategy()
+        az_xs, az_ys = self._project_scan_profile(self._scan_samples, "az", relative=relative, strategy=strategy)
+        el_xs, el_ys = self._project_scan_profile(self._scan_samples, "el", relative=relative, strategy=strategy)
         theoretical_az_x = 0.0 if relative else float(peak.get("theoretical_az", 0.0))
         theoretical_el_y = 0.0 if relative else float(peak.get("theoretical_el", 0.0))
         az_peak_x = float(peak.get("az_error_deg", 0.0)) if relative else float(peak.get("az", 0.0))
@@ -1859,8 +2170,44 @@ EL +1  o--o--o--o--o
         self.scan_vertical_theoretical_marker.setData([])
         self.scan_vertical_real_marker.setData([])
 
+    def _publish_scan_event(
+        self, kind: str, payload: dict, *, completed_epoch_s: float | None = None,
+        measured_monotonic: float | None = None, valid: bool = True,
+    ) -> None:
+        telemetry = getattr(self, "telemetry", None)
+        if telemetry is None:
+            return
+        try:
+            measured_at = (
+                datetime.fromtimestamp(completed_epoch_s, timezone.utc)
+                if completed_epoch_s is not None
+                else None
+            )
+            telemetry.publish(
+                kind,
+                "scan",
+                {"scan_id": getattr(self, "_scan_telemetry_id", None), **payload},
+                measured_at=measured_at,
+                measured_monotonic=measured_monotonic,
+                valid=valid,
+            )
+        except Exception:
+            # A diagnostic failure must leave the scan and CSV callbacks running.
+            pass
+
     def _on_scan_state_changed(self, state: str) -> None:
-        if state == "error" and self._scan_repeat_active and getattr(self, "tracker", None) and self.tracker.is_running():
+        details = {"state": state}
+        failure = getattr(getattr(self, "scan_session", None), "latest_failure", None)
+        if state == "error" and failure is not None:
+            details["failure"] = failure
+        self._publish_scan_event("scan_state", details, valid=state != "error")
+        if state in {"stopped", "error", "completed"} and hasattr(self, "scan_start_button"):
+            self._set_scan_config_controls_enabled(True)
+        if (
+            state == "error" and self._scan_repeat_active
+            and self.has_connection() and self.sdr_client.running
+            and getattr(self, "tracker", None) and self.tracker.is_running()
+        ):
             self._reset_scan_probe_offset(stop_fixed_positioner=True)
             self._scan_current_point = None
             if not self._scan_visual_reset_pending:
@@ -1877,6 +2224,7 @@ EL +1  o--o--o--o--o
             if not self._scan_visual_reset_pending:
                 self._refresh_scan_path_visuals()
         if state == "stopped":
+            self._scan_current_stage = "stopped"
             self.scan_progress_label.setText(f"{self._scan_progress_current}/{self._scan_progress_total} | stopped")
             self.scan_eta_label.setText(
                 f"Points: {self._scan_progress_current} / {self._scan_progress_total} | "
@@ -1939,6 +2287,6 @@ EL +1  o--o--o--o--o
 
     def close_scan_ui(self) -> None:
         if getattr(self, "scan_session", None) is not None:
-            self.scan_session.stop()
+            self._stop_scan_session()
         self._cancel_scan_repeat_countdown()
         self._reset_scan_auto_export_session()

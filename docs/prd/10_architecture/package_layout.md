@@ -26,7 +26,7 @@ repo_root/
           # (future) protocol / DTOs related to axis
         instruments/
           __init__.py
-          powermeter_client.py
+          sdr_client.py
           # (future) receiver_client.py, spectrum_analyzer_client.py, etc.
         transports/
           __init__.py
@@ -65,7 +65,7 @@ repo_root/
           axis_client_qt.py
         instruments/
           __init__.py
-          powermeter_qt.py
+          sdr_ui.py
         widgets/
           __init__.py
           angle_gauge_widget.py
@@ -108,7 +108,7 @@ repo_root/
 
 ### gui/
 - QtWidgets only.
-- Qt wrappers (QObject + signals) live here (e.g. `axis_client_qt.py`, `powermeter_qt.py`).
+- Qt adapters and UI integration live under `gui/`, including `axis_client_qt.py` and `instruments/sdr_ui.py`.
 
 ### core/
 - Pure I/O and hardware clients/drivers.

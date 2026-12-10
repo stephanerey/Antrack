@@ -36,20 +36,38 @@ def generate_cross_points(
         }
         for az_deg in _axis_points(center_az_deg, span_deg, step_deg)
     ]
-    el_points = [
+    el_points = generate_elevation_cut(
+        center_az_deg,
+        center_el_deg,
+        0.0,
+        _axis_points(0.0, span_deg, step_deg),
+        phase="cross_el",
+    )
+    return {"azimuth": az_points, "elevation": el_points}
+
+
+def generate_elevation_cut(
+    center_az_deg: float,
+    center_el_deg: float,
+    az_offset_deg: float,
+    el_offsets_deg: list[float],
+    *,
+    phase: str,
+) -> list[dict]:
+    """Build an elevation profile at one azimuth offset from the scan center."""
+    return [
         {
             "axis": "el",
-            "az": float(center_az_deg),
-            "el": float(el_deg),
-            "relative_az_deg": 0.0,
-            "relative_el_deg": float(el_deg) - float(center_el_deg),
-            "scan_offset_az_deg": 0.0,
-            "scan_offset_el_deg": float(el_deg) - float(center_el_deg),
-            "phase": "cross_el",
+            "az": float(center_az_deg) + az_offset_deg,
+            "el": float(center_el_deg) + el_offset_deg,
+            "relative_az_deg": az_offset_deg,
+            "relative_el_deg": el_offset_deg,
+            "scan_offset_az_deg": az_offset_deg,
+            "scan_offset_el_deg": el_offset_deg,
+            "phase": phase,
         }
-        for el_deg in _axis_points(center_el_deg, span_deg, step_deg)
+        for el_offset_deg in el_offsets_deg
     ]
-    return {"azimuth": az_points, "elevation": el_points}
 
 
 def estimate_cross_offset(az_curve: List[dict], el_curve: List[dict], center_az_deg: float, center_el_deg: float) -> dict:

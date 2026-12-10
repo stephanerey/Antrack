@@ -1,0 +1,45 @@
+schema_version: 1
+task_id: 2026-12-08_an_log_001
+status: verified
+objective: Publier un état commun et conserver un journal de télémétrie versionné.
+scope:
+  allowed:
+  - Télémétrie, sources GUI, suivi et mesures du scan
+  - Recette locale simulée
+  excluded:
+  - Matériel
+  - Rejeu interactif
+  - Modifications des réglages et catalogues
+requirements:
+- AN-LOG
+decisions:
+- Un journal JSONL par session dans le dossier de logs, sans IQ brut.
+- Instantanés en mémoire et file d’écriture bornée. Une saturation laisse des trous
+  de séquence mesurables.
+- Le journal enregistre les temps de réception et les temps de mesure lorsque la source
+  les fournit.
+evidence:
+- 'Pytest sous Python 3.12.10 en environnement isolé : 278 tests réussis, 1 avertissement
+  TLE existant.'
+- Qt natif Windows avec main_3.ui, Track/Stop simulé, affichage des consignes et relecture
+  du journal.
+- Tests de dépassement de file, disque plein, copie détachée et lecture de sessions
+  partielles.
+changed_files:
+- README.md
+- src/antrack/core/telemetry.py
+- src/antrack/gui/main_ui.py
+- src/antrack/gui/connection_ui.py
+- src/antrack/gui/tracking_ui.py
+- src/antrack/gui/scan_ui.py
+- src/antrack/tracking/ephemeris_service.py
+- src/antrack/tracking/tracking.py
+- tests/test_telemetry.py
+verification:
+  status: pass
+  checks:
+  - pytest 3.12
+  - Smoke Qt natif simulé
+  - Contrats SR
+next_action: AN-REPLAY-001 peut utiliser le lecteur de sessions et les données versionnées.
+stop_reason: null

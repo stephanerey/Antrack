@@ -1,10 +1,12 @@
 """Connection and live-telemetry UI extraction for MainUi."""
 
 from __future__ import annotations
-from datetime import datetime
+from configparser import Error as ConfigError
+from datetime import UTC, datetime
+from math import isfinite
 from time import monotonic
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QSignalBlocker, Qt
 from PyQt5.QtWidgets import QComboBox, QFrame, QGridLayout, QLabel, QMessageBox, QSizePolicy
 
 from antrack.core.antenna.config import load_antenna_connection_config
@@ -13,6 +15,7 @@ from antrack.core.antenna.operational_status import (
     AxisIndexState,
     AxisOperationalState,
     TrackingPermission,
+    decode_axis_endstop_state,
     decode_axis_index_state,
     decode_axis_operational_status,
     evaluate_tracking_permission,
@@ -21,6 +24,8 @@ from antrack.core.antenna.operational_status import (
 from antrack.core.antenna.controller_qt import AntennaControllerQt
 from antrack.core.antenna.position_offsets import load_position_offsets
 from antrack.core.axis.axis_client import AxisClientPollingAdapter
+from antrack.core.axis.axis_driver_constants import MOTION_STATE_REGISTER, MOTION_STOP
+from antrack.gui.selected_target_ui import set_tracking_button_state
 from antrack.gui.ui_styles import (
     green_label_color,
     lightgrey_label_color,
@@ -29,7 +34,8 @@ from antrack.gui.ui_styles import (
     standard_label_color,
 )
 from antrack.tracking.tracking import Tracker
-from antrack.utils.settings_loader import update_and_persist_setting
+from antrack.tracking.axis_limits import effective_axis_limits, repositioning_options
+from antrack.utils.settings_loader import SettingsConflictError, update_and_persist_setting
 
 
 _AXIS_DRIVER_REFERENCE_WARNING = "Antenna not referenced - pass AZ/EL index before trusting position"
@@ -143,6 +149,8 @@ def _axis_operational_style(state: AxisOperationalState) -> str:
         return green_label_color
     if state == AxisOperationalState.ALARM:
         return red_label_color
+    if state == AxisOperationalState.RECOVERING:
+        return orange_label_color
     return lightgrey_label_color
 
 
@@ -347,28 +355,46 @@ class ConnectionUiMixin:
         if combo is None:
             return
         mode = str(combo.itemData(index) or "axis_server")
-        if self.has_connection():
-            combo.blockSignals(True)
-            try:
-                config = load_antenna_connection_config(self.settings)
-                previous = config.mode.value
-                revert_index = next(
-                    (idx for idx, (_text, value) in enumerate(self._antenna_mode_items) if value == previous),
-                    0,
-                )
-                combo.setCurrentIndex(revert_index)
-            finally:
-                combo.blockSignals(False)
+        if self.has_connection() or self.connection_ready:
+            self._sync_connection_mode_selector()
             QMessageBox.information(
                 self,
                 "Antenna mode",
                 "Disconnect the antenna before changing backend mode.",
             )
             return
-        update_and_persist_setting(self.settings, "ANTENNA_CONNECTION", "MODE", mode)
+        try:
+            update_and_persist_setting(self.settings, "ANTENNA_CONNECTION", "MODE", mode)
+        except (ConfigError, OSError, SettingsConflictError, ValueError) as exc:
+            self._sync_connection_mode_selector()
+            QMessageBox.warning(self, "Antenna mode", f"Unable to save antenna mode.\n\n{exc}")
+            return
         self._reset_reference_latches()
         self._refresh_connection_panel()
         self._refresh_reference_status_panel()
+
+    def _sync_connection_mode_selector(self) -> None:
+        combo = getattr(self, "combo_antenna_mode", None)
+        if combo is not None:
+            mode = load_antenna_connection_config(self.settings).mode.value
+            with QSignalBlocker(combo):
+                combo.setCurrentIndex(combo.findData(mode))
+
+    def queue_connection_settings(self, updates: dict) -> None:
+        pending = getattr(self, "_pending_connection_settings", {})
+        for section, values in updates.items():
+            pending.setdefault(section, {}).update(values)
+        self._pending_connection_settings = pending
+        self._apply_pending_connection_settings()
+
+    def _apply_pending_connection_settings(self) -> None:
+        pending = getattr(self, "_pending_connection_settings", None)
+        if not pending or self.connection_ready or self.has_connection():
+            return
+        self.settings.update({section: {**self.settings.get(section, {}), **values} for section, values in pending.items()})
+        pending.clear()
+        self._sync_connection_mode_selector()
+        self._refresh_connection_panel()
 
     def has_connection(self) -> bool:
         return bool(getattr(self, "axis_client", None) and self.axis_client.is_connected())
@@ -392,7 +418,50 @@ class ConnectionUiMixin:
 
         combo = getattr(self, "combo_antenna_mode", None)
         if combo is not None:
-            combo.setEnabled(not self.has_connection())
+            combo.setEnabled(not (self.has_connection() or self.connection_ready))
+        self._refresh_effective_axis_limits()
+
+    def current_axis_limits(self):
+        client = getattr(self, "axis_client", None)
+        reader = getattr(client, "get_effective_axis_limits", None)
+        settings = getattr(self, "settings", {}) or {}
+        return reader(settings) if reader is not None else effective_axis_limits(settings, None)
+
+    def _refresh_effective_axis_limits(self) -> None:
+        limits, envelope, source = self.current_axis_limits()
+        current = limits, envelope, source
+        if getattr(self, "_displayed_axis_limits", None) == current:
+            return
+        self._displayed_axis_limits = current
+        az_ranges, el_ranges = limits.az_forbidden, limits.el_forbidden
+        if source == "axis":
+            az_ranges = tuple(((low + limits.az_offset) % 360.0, (high + limits.az_offset) % 360.0)
+                              for low, high in az_ranges)
+            el_ranges = tuple((low + limits.el_offset, high + limits.el_offset) for low, high in el_ranges)
+        gauge_az_ranges = tuple(piece for low, high in az_ranges
+                                for piece in (((low, high),) if low <= high else ((low, 360.0), (0.0, high))))
+        for name, ranges in (("g1", gauge_az_ranges), ("g2", el_ranges)):
+            update = getattr(getattr(self, name, None), "set_forbidden_ranges", None)
+            if update is not None:
+                update(ranges)
+        cards = getattr(self, "multi_cards", None)
+        if cards is not None:
+            cards.set_forbidden_ranges(az_ranges, el_ranges)
+        if getattr(self, "_calibration_target", None) is not None and getattr(self, "_calibration_site", None) is None:
+            self._queue_pass_forecast()
+
+    def _request_initial_axis_limits(self) -> None:
+        options = repositioning_options(self.settings)
+        if str(options.get("limits_source", "auto")).strip().lower() == "local":
+            return
+        client = getattr(self, "axis_client", None)
+        reader = getattr(client, "refresh_axis_driver_parameters", None)
+        if reader is None or self.selected_antenna_mode() != "axis_driver":
+            return
+        try:
+            reader()
+        except RuntimeError as exc:
+            self.logger.warning("Initial Axis limits read unavailable: %s", exc)
 
     def _reset_reference_latches(self):
         self.az_reference_latched = False
@@ -492,6 +561,22 @@ class ConnectionUiMixin:
         except Exception:
             pass
         return status_stale_timeout(status_period)
+
+    def preview_axes_stationary(self) -> bool:
+        """Check both motor states from recent actual drive reads, without bus I/O."""
+        controller = getattr(self, "axis_client", None)
+        reader = getattr(controller, "get_axis_driver_parameters", None)
+        snapshot = reader() if reader is not None else None
+        if not snapshot or not snapshot.get("connected"):
+            return False
+        axes = snapshot.get("axes", {})
+        stale_after = self._axis_status_stale_timeout()
+        for axis in ("AZ", "EL"):
+            sample = axes.get(axis, {}).get("registers", {}).get(MOTION_STATE_REGISTER, {})
+            age = sample.get("age_s")
+            if sample.get("value") not in (0, MOTION_STOP) or age is None or not 0.0 <= age <= stale_after:
+                return False
+        return True
 
     def _axis_safety_state(self, data: dict | None = None):
         payload = data if isinstance(data, dict) else self._latest_antenna_status_payload
@@ -598,8 +683,10 @@ class ConnectionUiMixin:
             return
         tracker_running = bool(getattr(self, "tracker", None) and self.tracker.is_running())
         positioner_running = bool(getattr(self, "positioner", None) and self.positioner.is_running())
-        can_stop_motion = tracker_running or positioner_running
-        button.setEnabled(bool(self.has_connection() and (can_stop_motion or current_permission.allowed)))
+        start_pending = getattr(self, "_tracking_start_request", None) is not None
+        set_tracking_button_state(button, tracking=tracker_running, positioning=positioner_running, pending=start_pending)
+        can_stop_motion = tracker_running or positioner_running or start_pending
+        button.setEnabled(bool(can_stop_motion or (self.has_connection() and current_permission.allowed)))
         button.setToolTip("" if current_permission.allowed or can_stop_motion else current_permission.message())
 
     def _handle_active_tracking_permission(self, permission: TrackingPermission):
@@ -607,16 +694,32 @@ class ConnectionUiMixin:
         if permission.allowed:
             self._last_tracking_inhibit_signature = None
             return
-        if not tracker_running:
-            return
+        preserve_axes = permission.forced_return_axes
+        positioner_running = bool(preserve_axes and getattr(self, "positioner", None) and self.positioner.is_running())
         signature = permission.reasons
+        if preserve_axes:
+            self._auto_restart_tracking = False
+            if getattr(self, "_tracking_start_request", None) is not None:
+                self._cancel_tracking_start()
+            if signature != self._last_tracking_inhibit_signature:
+                self._positioning_start_generation = getattr(self, "_positioning_start_generation", 0) + 1
+        if not (tracker_running or positioner_running):
+            if preserve_axes:
+                self._last_tracking_inhibit_signature = signature
+            return
         if signature == self._last_tracking_inhibit_signature:
             return
         self._last_tracking_inhibit_signature = signature
         self._auto_restart_tracking = False
         message = "Tracking stopped: " + "; ".join(permission.reasons)
         self.logger.warning(message)
-        self._stop_tracking_loop_from_ui()
+        if preserve_axes:
+            if tracker_running:
+                self._stop_tracking_loop_from_ui(preserve_axes=preserve_axes)
+            if positioner_running:
+                self._stop_positioning_loop_from_ui(preserve_axes=preserve_axes)
+        else:
+            self._stop_tracking_loop_from_ui()
         self.status_bar.showMessage(message, 8000)
 
     def on_connect_button_clicked(self):
@@ -652,9 +755,11 @@ class ConnectionUiMixin:
     def request_connect(self):
         """Start the selected antenna backend connection in a background thread."""
         if not self.connection_ready:
+            self._apply_pending_connection_settings()
+            mode = self.selected_antenna_mode()
             self.logger.info(
                 "Demarrage de la connexion antenne (%s) depuis un thread separe",
-                self.selected_antenna_mode(),
+                mode,
             )
             self._user_requested_disconnect = False
             self._axis_communication_loss_popup_shown = False
@@ -663,6 +768,8 @@ class ConnectionUiMixin:
             worker = self.thread_manager.start_thread(
                 "AntennaConnection",
                 self.connect_antenna_controller,
+                self.settings.copy(),
+                mode,
             )
 
             worker.status.connect(lambda msg: self.status_bar.showMessage(msg))
@@ -670,17 +777,22 @@ class ConnectionUiMixin:
             worker.result.connect(self.on_connection_success)
 
             self.connection_ready = True
+            self._refresh_connection_panel()
 
     def request_disconnect(self):
         self.logger.info("[UI] request_disconnect: begin")
         try:
             self._user_requested_disconnect = True
-            self._auto_restart_tracking = False
+            self._cancel_tracking_start()
+            self._positioning_start_generation = getattr(self, "_positioning_start_generation", 0) + 1
+            cancel_scan = getattr(self, "_cancel_scan_for_motion_stop", None)
+            if cancel_scan is not None:
+                cancel_scan()
 
             try:
                 self.pushButton_server_connect.setEnabled(False)
                 self.pushButton_server_connect.setText("DISCONNECTING...")
-                self.status_bar.showMessage("Deconnexion...")
+                self.status_bar.showMessage("Disconnecting…")
             except Exception:
                 pass
 
@@ -765,6 +877,8 @@ class ConnectionUiMixin:
             self.pushButton_server_connect.setText("CONNECT")
             self.connection_ready = False
             self.telemetry_ready = False
+            self._apply_pending_connection_settings()
+            self._refresh_connection_panel()
             self.status_bar.showMessage("Antenna disconnected")
         except Exception as exc:
             self.logger.error(f"Erreur de deconnexion: {exc}")
@@ -775,15 +889,15 @@ class ConnectionUiMixin:
                 pass
             self.logger.info("[UI] request_disconnect: end")
 
-    def connect_antenna_controller(self):
+    def connect_antenna_controller(self, settings: dict, mode: str):
         """Function executed in a background thread to connect to the selected backend."""
         try:
-            mode = self.selected_antenna_mode()
             self.logger.info("Tentative de connexion antenne: mode=%s", mode)
             axis_client = AntennaControllerQt.from_settings(
-                self.settings,
+                settings,
                 self.thread_manager,
                 mode=mode,
+                telemetry=getattr(self, "telemetry", None),
             )
             connected = axis_client.connect()
 
@@ -862,18 +976,25 @@ class ConnectionUiMixin:
             pass
 
         try:
-            self.tracker = Tracker(self.axis_client, self.settings, self.thread_manager, self.tracked_object)
+            self.tracker = Tracker(
+                self.axis_client,
+                self.settings,
+                self.thread_manager,
+                self.tracked_object,
+                telemetry=getattr(self, "telemetry", None),
+            )
             try:
                 if hasattr(self.tracker, "mark_speeds_dirty"):
                     self.tracker.mark_speeds_dirty()
             except Exception:
                 pass
             if hasattr(self, "pushButton_antenna_track"):
-                self.pushButton_antenna_track.setText("Track")
                 self._refresh_tracking_permission_ui()
 
         except Exception as exc:
             self.logger.error(f"Impossible d'initialiser le tracker: {exc}")
+
+        self._request_initial_axis_limits()
 
         try:
             if self._auto_restart_tracking:
@@ -885,12 +1006,14 @@ class ConnectionUiMixin:
     def on_connection_error(self, error_message):
         """Called when a connection error occurs."""
         self.logger.error(f"Erreur de connexion: {error_message}")
-        self.status_bar.showMessage(f"Erreur: {error_message}")
+        self.status_bar.showMessage(f"Connection error: {error_message}")
         self.connection_ready = False
+        self._apply_pending_connection_settings()
+        self._refresh_connection_panel()
         QMessageBox.critical(
             self,
-            "Erreur de connexion",
-            f"Impossible de se connecter a l'antenne: {error_message}",
+            "Connection error",
+            f"Unable to connect to the antenna: {error_message}",
         )
 
     def on_axis_connection_failed(self, message: str):
@@ -905,6 +1028,9 @@ class ConnectionUiMixin:
 
         try:
             self.logger.error(f"AxisClient: {message}")
+            cancel_scan = getattr(self, "_cancel_scan_for_motion_stop", None)
+            if cancel_scan is not None:
+                cancel_scan()
             try:
                 self.logger.info("[UI] STOP tracking (server disconnect/watchdog)")
             except Exception:
@@ -921,23 +1047,18 @@ class ConnectionUiMixin:
                 self.stop_tracking_ui_timer()
             except Exception:
                 pass
-            try:
-                if hasattr(self, "pushButton_antenna_track"):
-                    self.pushButton_antenna_track.setText("Track")
-            except Exception:
-                pass
-
             self.pushButton_server_connect.setText("CONNECT")
             self.set_server_status("DISCONNECTED")
             self.ui_set_default_state()
             self.connection_ready = False
-            self.status_bar.showMessage("Connexion interrompue")
+            self._apply_pending_connection_settings()
+            self._refresh_connection_panel()
+            self.status_bar.showMessage("Connection lost")
             QMessageBox.warning(
                 self,
-                "Communication Axis perdue",
-                "La communication avec Axis vient d'etre perdue.\n\n"
-                "Le tracking a ete arrete. Verifiez le port COM et la connexion RS485.\n\n"
-                f"Detail : {message or 'aucun retour du controleur Axis'}",
+                "Axis communication lost",
+                "Tracking stopped after losing the Axis connection. Check the COM port and RS485 link.\n\n"
+                f"Detail: {message or 'No response from Axis'}",
             )
         except Exception as exc:
             self.logger.error(f"Erreur on_axis_connection_failed: {exc}")
@@ -953,6 +1074,9 @@ class ConnectionUiMixin:
                 self.pushButton_server_connect.setText("DISCONNECT")
                 self.set_data_labels_enabled(True)
             else:
+                cancel_scan = getattr(self, "_cancel_scan_for_motion_stop", None)
+                if cancel_scan is not None:
+                    cancel_scan()
                 self.pushButton_server_connect.setText("CONNECT")
                 try:
                     self.logger.info("[UI] STOP tracking (connection state changed to DISCONNECTED)")
@@ -976,6 +1100,17 @@ class ConnectionUiMixin:
     def set_server_status(self, state: str):
         """Update the server status label with unified text and style."""
         normalized = (state or "").upper()
+        telemetry = getattr(self, "telemetry", None)
+        if telemetry is not None:
+            source = getattr(getattr(self, "axis_client", None), "backend_name", "antenna")
+            status = {"state": normalized or "UNKNOWN"}
+            previous = telemetry.latest("antenna_connection")
+            if previous is None or previous.source != source or previous.payload != status:
+                telemetry.publish("antenna_connection", source, status)
+            if normalized != "CONNECTED":
+                sample = telemetry.latest("antenna")
+                if sample is None or sample.valid:
+                    telemetry.publish("antenna", source, {"az": None, "el": None}, valid=False)
         if normalized == "CONNECTED":
             self.label_antenna_server_status.setText("CONNECTED")
             self.label_antenna_server_status.setStyleSheet(green_label_color)
@@ -1049,9 +1184,9 @@ class ConnectionUiMixin:
             # self.label_antenna_az_deg.setText("---.--°")
             # self.label_antenna_el_deg.setText("---.--°")
             if hasattr(self, "label_antenna_az_rate"):
-                self.label_antenna_az_rate.setText("0.00 °/s")
+                self.label_antenna_az_rate.setText("—")
             if hasattr(self, "label_antenna_el_rate"):
-                self.label_antenna_el_rate.setText("0.00 °/s")
+                self.label_antenna_el_rate.setText("—")
             if hasattr(self, "label_antenna_az_setrate"):
                 self.label_antenna_az_setrate.setText("--")
             if hasattr(self, "label_antenna_el_setrate"):
@@ -1108,7 +1243,7 @@ class ConnectionUiMixin:
 
             if hasattr(self, "pushButton_antenna_track"):
                 self.pushButton_antenna_track.setEnabled(False)
-                self.pushButton_antenna_track.setText("Track")
+                set_tracking_button_state(self.pushButton_antenna_track)
                 self.pushButton_antenna_track.setToolTip("Tracking unavailable: antenna status unknown.")
 
         except Exception as exc:
@@ -1134,10 +1269,58 @@ class ConnectionUiMixin:
         try:
             if not isinstance(data, dict):
                 return
+            sender = self.sender() if hasattr(self, "sender") else None
+            if sender is not None and sender is not self.axis_client:
+                return
             if not self._accept_antenna_telemetry_payload(data):
                 return
+            self._refresh_effective_axis_limits()
             az = data.get("az")
             el = data.get("el")
+            telemetry = getattr(self, "telemetry", None)
+            if telemetry is not None:
+                if getattr(self, "_user_requested_disconnect", False) or not self.has_connection():
+                    return
+                source = getattr(self.axis_client, "backend_name", "antenna")
+                position_time = data.get("position_sample_monotonic")
+                measured_at = data.get("position_sample_monotonic", data.get("last_update_monotonic"))
+                timestamp = data.get("position_sample_timestamp")
+                utc = datetime.fromtimestamp(timestamp, UTC) if isinstance(timestamp, (float, int)) and isfinite(timestamp) else None
+                previous = telemetry.latest("antenna")
+                if (
+                    previous is not None
+                    and previous.source == source
+                    and previous.measured_monotonic is not None
+                    and isinstance(measured_at, (float, int))
+                    and measured_at < previous.measured_monotonic
+                ):
+                    return
+                if getattr(self, "_journal_position_controller", None) is not self.axis_client:
+                    self._journal_position_controller = self.axis_client
+                    self._journal_position_sample_time = None
+                    self._journal_position_sequence = 0
+                valid_position = all(isinstance(angle, (float, int)) and isfinite(angle) for angle in (az, el))
+                sample_sequence = None
+                if valid_position and isinstance(position_time, (int, float)) and isfinite(position_time):
+                    if position_time != self._journal_position_sample_time:
+                        self._journal_position_sequence += 1
+                        self._journal_position_sample_time = position_time
+                    sample_sequence = self._journal_position_sequence
+                elif self._journal_position_sample_time is not None:
+                    self._journal_position_sequence += 1
+                    self._journal_position_sample_time = None
+                telemetry.publish(
+                    "antenna",
+                    source,
+                    {
+                        **data,
+                        "position_poll_interval_s": getattr(self.axis_client, "polling_intervals", (0.2, 1.0))[0],
+                        "position_sample_sequence": sample_sequence,
+                    },
+                    measured_at=utc,
+                    measured_monotonic=measured_at,
+                    valid=valid_position,
+                )
             # self.label_antenna_az_deg.setText(f"{az:.2f}°" if isinstance(az, (int, float)) else "---.--°")
             self.g1.set_angle(az)
             # self.label_antenna_el_deg.setText(f"{el:.2f}°" if isinstance(el, (int, float)) else "---.--°")
@@ -1147,20 +1330,17 @@ class ConnectionUiMixin:
             el_rate = data.get("el_rate")
             antenna_settings = self.settings.get("ANTENNA", self.settings.get("antenna", {})) if isinstance(self.settings, dict) else {}
             rate_decimals = max(0, min(5, int(antenna_settings.get("rate_display_decimals", 3))))
-            self.label_antenna_az_rate.setText(
-                f"{az_rate:.{rate_decimals}f} °/s" if isinstance(az_rate, (int, float)) else f"{0.0:.{rate_decimals}f} °/s"
-            )
-            self.label_antenna_el_rate.setText(
-                f"{el_rate:.{rate_decimals}f} °/s" if isinstance(el_rate, (int, float)) else f"{0.0:.{rate_decimals}f} °/s"
-            )
-
-            self.label_antenna_az_setrate.setText(f"{data.get('az_setrate'):.0f}")
-            self.label_antenna_el_setrate.setText(f"{data.get('el_setrate'):.0f}")
+            for label, rate in ((self.label_antenna_az_rate, az_rate), (self.label_antenna_el_rate, el_rate)):
+                label.setText(f"{rate:.{rate_decimals}f} °/s" if isinstance(rate, (int, float)) and isfinite(rate) else "—")
+            for label, key in ((self.label_antenna_az_setrate, "az_setrate"), (self.label_antenna_el_setrate, "el_setrate")):
+                rate = data.get(key)
+                label.setText(f"{rate:.0f}" if isinstance(rate, (int, float)) and isfinite(rate) else "—")
 
             end_az = data.get("endstop_az")
             end_el = data.get("endstop_el")
-            self.label_antenna_endstop_az.setText(str(end_az) if end_az is not None else "-")
-            self.label_antenna_endstop_el.setText(str(end_el) if end_el is not None else "-")
+            for label, value in ((self.label_antenna_endstop_az, end_az), (self.label_antenna_endstop_el, end_el)):
+                label.setText(str(value) if value is not None else "-")
+                label.setToolTip(decode_axis_endstop_state(value).value)
             self._refresh_reference_status_panel(data)
 
             try:
@@ -1194,5 +1374,7 @@ class ConnectionUiMixin:
                         self.label_antenna_el_status.setStyleSheet(el_status_color)
             except Exception:
                 pass
+            if not self._motion_controller_running():
+                self._update_tracking_ui()
         except Exception as exc:
             self.logger.error(f"Erreur ui_display_antenna_status: {exc}")

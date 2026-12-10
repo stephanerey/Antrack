@@ -1,0 +1,57 @@
+schema_version: 1
+task_id: 2026-12-09_an_motion_001
+status: user_testing
+objective: Suivre les mouvements et analyser les scans RF en direct et en rejeu, avec sauvegarde des résultats solaires.
+scope:
+  allowed:
+  - Diagnostic du mouvement depuis les télémétries en direct et les sessions archivées
+  - Qualification des preuves pour les estimations RF
+  - Export JSON du résultat solaire et des points mesurés
+  excluded:
+  - Application de corrections à la monture
+  - Essais matériels et validation du modèle 3D
+requirements:
+- AN-MOTION
+- AN-PEAK
+decisions:
+- Les positions, ordres et autres séries utilisent une chronologie monotone commune.
+- Les réglages de vitesse propres au variateur restent séparés des vitesses en degrés par seconde.
+- Les mesures de réponse utilisent le temps hôte de l’ordre et des positions récentes et distinctes. La stabilisation demande une bande de 0,05° maintenue au moins 0,5 s.
+- L’approche de chaque point décrit le déplacement mécanique net observé. La mesure du jeu exige des répétitions avec approches opposées contrôlées.
+- Les ajustements RF demandent des pics qualifiés, un cadre comparable et une couverture suffisante. Le diagnostic affiche les preuves manquantes pour chaque effet.
+- Le résultat solaire est sauvegardé. L’application d’une correction 3D est reportée.
+evidence:
+- 629 tests passent sous Python 3.12.10.
+- Recette Qt Windows intégrée validée avec des ordres et positions simulés, puis en rejeu avec le curseur et la lecture.
+- Le mouvement injecté retrouve un délai de 0,15 s, un dépassement de 0,7°, deux oscillations et 0,65 s de stabilisation.
+- Le parcours Save Solar Result produit un JSON avec le pic, la source IQ et les preuves par point. La recette GRID de 9 points plus 3 points de coupe passe encore.
+- Les régressions synthétiques du modèle couvrent la récupération de termes géométriques, le refus des scans simulés et l’identification des données insuffisantes.
+changed_files:
+- src/antrack/core/telemetry.py
+- src/antrack/core/replay.py
+- src/antrack/core/motion_diagnostics.py
+- src/antrack/core/antenna/controller_qt.py
+- src/antrack/tracking/positioning.py
+- src/antrack/tracking/scan_evidence.py
+- src/antrack/tracking/motion_pointing_model.py
+- src/antrack/gui/connection_ui.py
+- src/antrack/gui/tracking_ui.py
+- src/antrack/gui/main_ui.py
+- src/antrack/gui/motion_diagnostics_ui.py
+- src/antrack/gui/scan_ui.py
+- tests/test_motion_diagnostics.py
+- tests/test_motion_diagnostics_ui.py
+- tests/test_motion_pointing_model.py
+- tests/test_scan_evidence.py
+- tests/test_replay.py
+- tests/test_telemetry.py
+- tests/test_antenna_controller_facade.py
+- README.md
+verification:
+  status: pass
+  checks:
+  - pytest sous Python 3.12
+  - Recette Qt Windows en simulation et en rejeu
+  - Contrats SR
+next_action: Poursuivre avec AN-SETUP pour préparer l’installateur Windows. Qualifier AN-MOTION sur les sessions d’antenne et SDR réels.
+stop_reason: null

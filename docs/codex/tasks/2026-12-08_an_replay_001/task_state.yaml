@@ -1,0 +1,47 @@
+schema_version: 1
+task_id: 2026-12-08_an_replay_001
+status: verified
+objective: Lire, mettre en pause et parcourir une session de télémétrie enregistrée.
+scope:
+  allowed:
+  - Lecture de journaux
+  - Commandes de lecture dans un dialogue Qt et affichage dans la fenêtre principale
+  excluded:
+  - Commande moteur
+  - Publication live
+  - Modification des journaux existants
+requirements:
+- AN-REPLAY
+decisions:
+- Horloge monotone enregistrée et index de positions/offsets, sans conserver les mesures
+  en mémoire.
+- Chargement et repositionnement hors du thread Qt.
+- Les jauges et le panneau de cible utilisent des données de rejeu séparées de
+  l’état live. Les commandes d’arrêt du direct restent accessibles.
+- Une jauge affiche Cible lorsque seul l’angle de la cible a été enregistré.
+evidence:
+- 291 tests passent en Python 3.12.10. Un avertissement TLE existant.
+- Smoke Qt Windows depuis Tools sur le journal ISS puis IRIDIUM. Affichage principal,
+  lecture, pause, retour arrière et restauration du direct à la fermeture.
+- 61,078 s, 839 événements, aucune lacune. Empreinte SHA-256 du journal identique
+  après la recette.
+changed_files:
+- README.md
+- src/antrack/core/replay.py
+- src/antrack/core/telemetry.py
+- src/antrack/gui/diagnostics_ui.py
+- src/antrack/gui/main_ui.py
+- src/antrack/gui/replay_ui.py
+- src/antrack/gui/scan_ui.py
+- src/antrack/gui/tracking_ui.py
+- src/antrack/gui/widgets/angle_gauge_widget.py
+- tests/test_replay.py
+- tests/test_replay_ui.py
+verification:
+  status: pass
+  checks:
+  - pytest 3.12
+  - Smoke Qt Windows natif
+  - Contrats SR
+next_action: AN-UI-001, refonte de Target et interfaces de la première passe.
+stop_reason: null

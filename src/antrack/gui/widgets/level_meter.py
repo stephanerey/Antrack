@@ -95,7 +95,7 @@ class _LevelScaleWidget(QWidget):
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.TextAntialiasing, True)
         rect = self.rect().adjusted(0, 0, -1, -1)
-        painter.setPen(QtGui.QPen(QtGui.QColor("#202020"), 1))
+        painter.setPen(QtGui.QPen(self.palette().windowText().color(), 1))
         font = painter.font()
         font.setPointSize(8)
         painter.setFont(font)
@@ -127,14 +127,15 @@ class LevelMeterWidget(QWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._unit_key = "dbm"
-        self._unit_text = "dBm"
+        self._full_scale = False
+        self._relative = False
         self._minimum = -130.0
         self._maximum = -30.0
         self._menu = QMenu(self)
         self._unit_button = QToolButton(self)
         self._unit_button.setPopupMode(QToolButton.InstantPopup)
         self._unit_button.setMenu(self._menu)
-        self._unit_button.setText(self._unit_text)
+        self._unit_button.setText("dBm")
         self._unit_button.setFixedWidth(56)
         self._unit_button.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self._bar = _LevelBarWidget(self)
@@ -145,7 +146,7 @@ class LevelMeterWidget(QWidget):
         self._value_label.setMinimumWidth(108)
         self._value_label.setMaximumWidth(120)
         self._value_label.setAlignment(Qt.AlignLeft | Qt.AlignTop)
-        self._value_label.setStyleSheet("color: #202020; font-weight: 600;")
+        self._value_label.setStyleSheet("font-weight: 600;")
         self.setMinimumHeight(46)
 
         center_box = QWidget(self)
@@ -176,25 +177,43 @@ class LevelMeterWidget(QWidget):
         layout.addWidget(center_box, 1)
         layout.addWidget(value_box)
 
-        self._add_unit_action("dBm", "dbm")
-        self._add_unit_action("dBm/Hz", "db_per_hz")
-        self._add_unit_action("S", "s_meter")
+        self._band_action = self._add_unit_action("dBm", "dbm")
+        self._density_action = self._add_unit_action("dBm/Hz", "db_per_hz")
+        self._s_meter_action = self._add_unit_action("S", "s_meter")
 
-    def _add_unit_action(self, text: str, key: str) -> None:
+    def _add_unit_action(self, text: str, key: str):
         action = self._menu.addAction(text)
         action.triggered.connect(lambda _checked=False, unit_key=key: self.unitChanged.emit(unit_key))
+        return action
 
     def set_unit(self, unit_key: str) -> None:
+        normalized = str(unit_key).strip().lower()
+        self._unit_key = normalized if normalized in {"dbm", "db_per_hz", "s_meter"} else "dbm"
+        self._update_unit_text()
+        self._update_scale_ticks(relative=self._relative)
+
+    def set_power_reference(self, full_scale: bool) -> None:
+        """Use full-scale labels and keep the calibrated S-meter off for normalized IQ."""
+        if bool(full_scale) == self._full_scale:
+            return
+        self._full_scale = bool(full_scale)
+        self._unit_button.setFixedWidth(66 if self._full_scale else 56)
+        self._band_action.setText("dBFS" if self._full_scale else "dBm")
+        self._density_action.setText("dBFS/Hz" if self._full_scale else "dBm/Hz")
+        self._s_meter_action.setVisible(not self._full_scale)
+        self.set_display(value=None, text="-", minimum=self._minimum, maximum=self._maximum, relative=self._relative)
+
+    def _update_unit_text(self) -> None:
+        if self._full_scale:
+            absolute_unit = "dBFS/Hz" if self._unit_key == "db_per_hz" else "dBFS"
+            self._unit_button.setText("dB" if self._relative else absolute_unit)
+            return
         mapping = {
             "dbm": "dBm",
             "db_per_hz": "dBm/Hz",
             "s_meter": "S",
         }
-        normalized = str(unit_key).strip().lower()
-        self._unit_key = normalized if normalized in mapping else "dbm"
-        self._unit_text = mapping.get(self._unit_key, "dBm")
-        self._unit_button.setText(self._unit_text)
-        self._update_scale_ticks(relative=False)
+        self._unit_button.setText(mapping[self._unit_key])
 
     def _update_scale_ticks(self, *, relative: bool) -> None:
         if relative:
@@ -228,7 +247,7 @@ class LevelMeterWidget(QWidget):
                 label = f"{value:+.{precision}f}" if precision > 0 else f"{int(round(value)):+d}"
                 label = label.replace("+0", "0")
                 ticks.append((position, label, show_label))
-        elif self._unit_key == "s_meter":
+        elif self._unit_key == "s_meter" and not self._full_scale:
             minimum = float(self._minimum)
             maximum = float(self._maximum)
             span = max(1e-6, maximum - minimum)
@@ -270,9 +289,13 @@ class LevelMeterWidget(QWidget):
     def set_display(self, *, value: float | None, text: str, minimum: float, maximum: float, relative: bool) -> None:
         self._minimum = float(minimum)
         self._maximum = float(maximum)
+        self._relative = bool(relative)
         self._value_label.setText(text)
+        self._update_unit_text()
         self._update_scale_ticks(relative=relative)
+        # The red/green threshold is calibrated in dBm and has no equivalent for this source.
+        bar_unit = "dbm" if self._full_scale else self._unit_key
         if value is None:
-            self._bar.set_measure(minimum, minimum, maximum, relative=relative, unit_key=self._unit_key)
+            self._bar.set_measure(minimum, minimum, maximum, relative=relative, unit_key=bar_unit)
             return
-        self._bar.set_measure(float(value), float(minimum), float(maximum), relative=relative, unit_key=self._unit_key)
+        self._bar.set_measure(float(value), float(minimum), float(maximum), relative=relative, unit_key=bar_unit)

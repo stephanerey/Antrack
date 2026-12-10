@@ -1,0 +1,55 @@
+schema_version: 1
+task_id: 2026-12-09_an_scan_001
+status: user_testing
+objective: Intégrer l’IQ frais acquis après vérification de la stabilité de l’antenne à chaque point de scan.
+scope:
+  allowed:
+  - Mesure de puissance ou de SNR sur IQ contigu après stabilisation
+  - Essais avec source IQ et positions d’antenne simulées
+  - Réglage Noise avg. à zéro pour l’affichage instantané
+  excluded:
+  - Mouvement de l’antenne réelle pendant les essais
+  - Qualification du temps d’acquisition SDR physique
+  - Raffinement GRID et interpolation du lot AN-PEAK
+requirements:
+- AN-SCAN
+decisions:
+- La stabilisation exige des positions d’antenne distinctes et fraîches dans les tolérances configurées. Un contrôle de position couvre la fin de l’intégration.
+- Current Position fixe son centre à partir d’une mesure récente du contrôleur connecté avant toute commande.
+- Chaque point possède une fenêtre intégrant au moins trois FFT complètes et contiguës. La puissance et le SNR partagent cette acquisition.
+- Le temps d’intégration du scan est indépendant du réglage Noise avg.
+- La source Simulation fournit le temps d’acquisition comparable. Soapy direct et SDRBridge continuent à alimenter les affichages en attendant la qualification d’une horloge d’acquisition.
+- Stop, rupture de liaison ou changement de source invalident les résultats tardifs. Les commandes manuelles prioritaires et le rejeu annulent le scan actif.
+evidence:
+- 590 tests passent sous Python 3.12.10 avec un répertoire temporaire court pour le test de démarrage Windows.
+- Recette Windows Qt avec moteur IQ Simulation et positions d’antenne injectées.
+- Puissance et SNR sont mesurés après stabilisation et chaque point utilise sa propre fenêtre.
+- Un écart injecté invalide le point. Stop, l’ouverture du rejeu et l’arrêt SDR écartent le point en cours.
+- Current Position refuse le démarrage avant la première position valide.
+- Noise avg. à 0.0 s utilise la dernière FFT brute et le réglage persiste.
+changed_files:
+- src/antrack/core/instruments/iq_sources.py
+- src/antrack/core/instruments/scan_measurement.py
+- src/antrack/core/instruments/sdr_client.py
+- src/antrack/gui/connection_ui.py
+- src/antrack/gui/instruments/sdr_ui.py
+- src/antrack/gui/main_ui.py
+- src/antrack/gui/scan_ui.py
+- src/antrack/gui/tracking_ui.py
+- src/antrack/tracking/scan_session.py
+- src/antrack/utils/settings_schema.py
+- tests/test_scan_gui_freshness.py
+- tests/test_scan_iq_measurement.py
+- tests/test_scan_session_freshness.py
+- tests/test_scan_strategies.py
+- tests/test_sdr_noise_metrics.py
+- tests/test_tracking_ui_manual_mode.py
+- README.md
+verification:
+  status: pass
+  checks:
+  - pytest sous Python 3.12
+  - Recette Qt Windows sur IQ et positions simulés
+  - Contrats SR
+next_action: Raffiner le GRID et l’estimation de pic avec AN-PEAK. Qualifier les sources physiques sur banc.
+stop_reason: null

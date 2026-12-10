@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "antrack"
-version = "2.1.1"
+version = "2.2.0"
 authors = [{name = "Stephane REY"}]
 description = "Antenna tracking and control application"
 readme = "README.md"
-requires-python = ">=3.9,<3.10"
+requires-python = ">=3.12,<3.13"
 dependencies = [
   "PyQt5>=5.15,<6",
   "qasync>=0.27,<1",
@@ -27,12 +27,12 @@ antrack = "antrack.main:main"
 [project.optional-dependencies]
 dev = [
   "pytest>=8,<9",
+  "PyYAML>=6,<7",
 ]
 
-# Informational Windows prerequisites; these native components are not
-# installable by pip and must be installed system-wide.
+# The Windows installer bundles a private Soapy runtime. Direct SDRplay use
+# also needs the separate vendor Hardware API.
 [tool.antrack.system-dependencies]
-pothossdr = "2021.07.25-vc16-x64"
 soapysdr = "0.8.1"
 sdrplay-api = "3.15"
 
@@ -42,3 +42,6 @@ package-dir = {"" = "src"}
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["antrack*"]
+
+[tool.setuptools.package-data]
+antrack = ["USER_MANUAL.md", "gui/*.ui"]

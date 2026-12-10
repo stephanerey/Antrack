@@ -6,6 +6,11 @@ from typing import List
 
 import numpy as np
 
+from antrack.tracking.scan_cross import generate_elevation_cut
+
+
+GRID_REFINEMENT_POINT_COUNT = 3
+
 
 def _axis_points(center_deg: float, span_deg: float, step_deg: float) -> list[float]:
     span_deg = float(abs(span_deg))
@@ -84,3 +89,33 @@ def generate_two_pass_grid_points(
         phase="fine",
     )
     return coarse + fine
+
+
+def generate_grid_elevation_refinement(
+    center_az_deg: float,
+    center_el_deg: float,
+    span_el_deg: float,
+    step_deg: float,
+    *,
+    peak_az_offset_deg: float,
+    peak_el_offset_deg: float,
+) -> list[dict]:
+    """Generate a half-step EL profile within the original scan bounds."""
+    span = abs(float(span_el_deg))
+    if span == 0.0:
+        return []
+    coarse_step = span / max(1, round(span / max(1e-6, abs(float(step_deg)))))
+    lower_bound = -span / 2.0
+    upper_bound = span / 2.0
+    start = min(max(peak_el_offset_deg - coarse_step / 2.0, lower_bound), upper_bound - coarse_step)
+    stop = min(upper_bound, start + coarse_step)
+    offsets = [float(value) for value in np.linspace(start, stop, GRID_REFINEMENT_POINT_COUNT)]
+    if len(set(center_el_deg + offset for offset in offsets)) < GRID_REFINEMENT_POINT_COUNT:
+        return []
+    return generate_elevation_cut(
+        center_az_deg,
+        center_el_deg,
+        peak_az_offset_deg,
+        offsets,
+        phase="grid_el",
+    )

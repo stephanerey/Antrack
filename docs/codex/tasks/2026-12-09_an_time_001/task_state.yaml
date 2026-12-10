@@ -1,0 +1,44 @@
+schema_version: 1
+task_id: 2026-12-09_an_time_001
+status: user_testing
+objective: Donner à Antrack un diagnostic horaire et une correction contrôlée de l’horloge Windows.
+scope:
+  allowed:
+  - Client de mesure SNTP et protocoles optionnels
+  - Paramètres, ordonnancement monotone, historique et télémétrie
+  - Correction native Windows et serveur LAN optionnel
+  excluded:
+  - Écriture dans l’horloge et le registre du poste réel pendant les essais
+  - Enregistrement et désinstallation d’un service Windows de production
+requirements:
+- AN-TIME
+decisions:
+- Le mode par défaut est désactivé. Une case globale suspend immédiatement le service. Apply enregistre la désactivation. Chaque serveur a aussi une case.
+- Seule une mesure SNTP fraîche peut autoriser une correction. Le seuil maximal, l’autorité système et l’état du scan, du mouvement et du rejeu sont vérifiés avant de corriger.
+- Le serveur LAN n’annonce une heure synchronisée qu’après une correction attestée. Les lectures Time et HTTP restent indicatives.
+- Les sauts d’horloge révisent les calculs d’éphémérides et les prévisions en attente. Le journal et les délais utilisent le temps monotone pour déterminer l’ordre et l’âge.
+evidence:
+- 540 tests passent sous Python 3.12.10.
+- Recette native Qt Windows. Mesure signée reçue sur boucle locale. Une désactivation pendant une requête laisse son résultat tardif hors du journal de mesures.
+- Services simulés. Tests du seuil, des conflits d’autorité, des droits refusés, d’un saut en cours de mesure, du retour réseau et de la saturation de l’historique.
+- Tests de rejeu des poses et prévisions d’éphémérides après un saut UTC en arrière.
+- L’horloge réelle, le registre système et le fichier settings.txt utilisateur n’ont pas été modifiés pendant les essais.
+changed_files:
+- src/antrack/core/time_protocols.py
+- src/antrack/core/time_sync.py
+- src/antrack/core/time_lan.py
+- src/antrack/core/time_history.py
+- src/antrack/core/windows_time.py
+- src/antrack/core/windows_startup.py
+- src/antrack/gui/time_sync_ui.py
+- src/antrack/gui/time_sync_integration.py
+- src/antrack/tracking/ephemeris_service.py
+- README.md
+verification:
+  status: pass
+  checks:
+  - pytest 3.12
+  - Recette Qt Windows et SNTP simulé
+  - Contrats SR
+next_action: Qualifier la correction réelle et le démarrage à la connexion sur un Windows isolé. Poursuivre avec AN-IQ.
+stop_reason: null

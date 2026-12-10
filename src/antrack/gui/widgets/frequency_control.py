@@ -15,10 +15,10 @@ class _FrequencyDigitLabel(QLabel):
         self._step_hz = int(step_hz)
         self.setAlignment(Qt.AlignCenter)
         self.setMinimumWidth(20)
-        self.setStyleSheet("font-size: 36px; font-weight: 700; color: #202020;")
+        self.set_dimmed(False)
 
     def set_dimmed(self, dimmed: bool) -> None:
-        color = "#8e8e8e" if dimmed else "#202020"
+        color = "#829bad" if dimmed else "#dceaf4"
         self.setStyleSheet(f"font-size: 36px; font-weight: 700; color: {color};")
 
     def wheelEvent(self, event) -> None:  # noqa: N802
@@ -64,7 +64,7 @@ class FrequencyControlWidget(QWidget):
             if index in {3, 6, 9}:
                 sep = QLabel(".", self)
                 sep.setAlignment(Qt.AlignCenter)
-                sep.setStyleSheet("font-size: 36px; font-weight: 700; color: #8a8a8a;")
+                sep.setStyleSheet("font-size: 36px; font-weight: 700; color: #829bad;")
                 layout.addWidget(sep)
             digit = _FrequencyDigitLabel(step_hz, self)
             digit.step_requested.connect(self._apply_delta)

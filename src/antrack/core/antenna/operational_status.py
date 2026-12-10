@@ -20,14 +20,51 @@ class AxisOperationalState(str, Enum):
     UNKNOWN = "UNKNOWN"
     OK = "OK"
     ALARM = "ALARM"
+    RECOVERING = "RECOVERING"
+
+
+class AxisEndstopState(str, Enum):
+    UNKNOWN = "Unknown"
+    OFF = "Off"
+    MONITORING = "Monitoring"
+    REACHED = "Reached"
+    FORCED_RETURN = "Forced return"
 
 
 ENDSTOP_ACTIVE_CODE = 2
+ENDSTOP_FORCED_RETURN_CODE = 3
+_ENDSTOP_STATES = {
+    0: AxisEndstopState.OFF,
+    1: AxisEndstopState.MONITORING,
+    ENDSTOP_ACTIVE_CODE: AxisEndstopState.REACHED,
+    ENDSTOP_FORCED_RETURN_CODE: AxisEndstopState.FORCED_RETURN,
+}
+
+
+def decode_axis_endstop_state(value: object) -> AxisEndstopState:
+    """Interpret the Axis endstop status register (104)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return AxisEndstopState.UNKNOWN
+    return _ENDSTOP_STATES.get(value, AxisEndstopState.UNKNOWN)
 
 
 def is_axis_endstop_active(value: object) -> bool:
-    """Decode the AxisDriver endstop register (0 absent, 1 idle, 2 active)."""
-    return isinstance(value, (int, float)) and value == ENDSTOP_ACTIVE_CODE
+    """Recognize a reached endstop, for which the existing Stop policy applies."""
+    return decode_axis_endstop_state(value) is AxisEndstopState.REACHED
+
+
+def is_axis_forced_return(value: object) -> bool:
+    """Recognize an endstop return already under firmware control."""
+    return decode_axis_endstop_state(value) is AxisEndstopState.FORCED_RETURN
+
+
+def antenna_forced_return_axes(controller) -> tuple[str, ...]:
+    """Read the currently reported forced-return axes without device I/O."""
+    antenna = getattr(controller, "antenna", None)
+    read_confirmed = getattr(getattr(controller, "backend", None), "get_forced_return_axes", None)
+    confirmed = read_confirmed() if callable(read_confirmed) else ()
+    return tuple(axis for axis, field in (("AZ", "endstop_az"), ("EL", "endstop_el"))
+                 if axis in confirmed or is_axis_forced_return(getattr(antenna, field, None)))
 
 
 @dataclass(frozen=True)
@@ -43,6 +80,10 @@ class AxisOperationalStatus:
     is_fresh: bool
 
     @property
+    def endstop_state(self) -> AxisEndstopState:
+        return decode_axis_endstop_state(self.raw_endstop)
+
+    @property
     def primary_detail(self) -> str | None:
         return self.active_flags[0] if self.active_flags else None
 
@@ -51,6 +92,7 @@ class AxisOperationalStatus:
 class TrackingPermission:
     allowed: bool
     reasons: tuple[str, ...] = ()
+    forced_return_axes: tuple[str, ...] = ()
 
     def message(self) -> str:
         if self.allowed:
@@ -77,18 +119,22 @@ def decode_axis_operational_status(
     now = time.monotonic() if now_monotonic is None else float(now_monotonic)
     fresh = (
         isinstance(updated_monotonic, (int, float))
-        and now - float(updated_monotonic) <= max(0.0, float(stale_timeout_s))
+        and 0 <= now - float(updated_monotonic) <= max(0.0, float(stale_timeout_s))
     )
+    endstop_state = decode_axis_endstop_state(endstop)
     flags: list[str] = []
-    if fresh and is_axis_endstop_active(endstop):
+    if fresh and endstop_state is AxisEndstopState.REACHED:
         flags.append(f"Endstop active (raw code {endstop})")
     if fresh and isinstance(motor_alarm, int) and motor_alarm != 0:
         flags.append(f"Motor alarm active (raw code {motor_alarm})")
 
     if flags:
         state = AxisOperationalState.ALARM
-    elif not fresh or modbus_status != MODBUS_OK or endstop is None or motor_alarm is None:
+    elif not fresh or modbus_status != MODBUS_OK or endstop_state is AxisEndstopState.UNKNOWN or motor_alarm is None:
         state = AxisOperationalState.UNKNOWN
+    elif endstop_state is AxisEndstopState.FORCED_RETURN:
+        state = AxisOperationalState.RECOVERING
+        flags.append(f"Firmware endstop forced return (raw code {endstop})")
     else:
         state = AxisOperationalState.OK
 
@@ -137,15 +183,22 @@ def evaluate_tracking_permission(
         return TrackingPermission(True)
 
     reasons: list[str] = []
+    recovering_axes: list[str] = []
     for axis, index_state in (("AZ", az_index), ("EL", el_index)):
         if index_state == AxisIndexState.UNKNOWN:
             reasons.append(f"{axis} index state unknown")
         elif index_state == AxisIndexState.NOT_INDEXED:
             reasons.append(f"{axis} axis not indexed")
     for status in (az_status, el_status):
+        if status.endstop_state is AxisEndstopState.FORCED_RETURN:
+            recovering_axes.append(status.axis)
+            if status.is_fresh and status.raw_modbus_status == MODBUS_OK:
+                reasons.append(f"{status.axis} firmware endstop forced return")
+            else:
+                reasons.append(f"{status.axis} endstop last reported forced return. Awaiting fresh status.")
         if status.state == AxisOperationalState.UNKNOWN:
             reasons.append(f"{status.axis} status unknown")
         elif status.state == AxisOperationalState.ALARM:
             detail = status.primary_detail
             reasons.append(f"{status.axis} axis alarm" + (f": {detail}" if detail else ""))
-    return TrackingPermission(not reasons, tuple(reasons))
+    return TrackingPermission(not reasons, tuple(reasons), tuple(recovering_axes))

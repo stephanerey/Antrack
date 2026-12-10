@@ -1,0 +1,52 @@
+schema_version: 1
+task_id: 2026-12-08_an_pass_001
+status: user_testing
+objective: Démarrer la première passe par Python 3.12 et la correction de Stop.
+scope:
+  allowed:
+  - Antrack 2.1.1 et documentation SR
+  - Tests et simulation
+  excluded:
+  - Matériel réel
+  - Catalogues
+  - Configuration utilisateur
+  - Activation et publication
+requirements:
+- AN-BASE
+- AN-STATE
+decisions:
+- SR 4.1.0 épinglé et vérifié en mode core.
+- Commencer par le socle Python et Stop.
+- Le contrôle SR utilise PyYAML dans l’extra de développement.
+- Track/Stop, commande moteur et sélection d’éphémérides ont des invalidations indépendantes.
+- Le lot AN-STATE reste ouvert pour les travaux de fermeture et les parcours hors
+  de ce premier jalon.
+evidence:
+- Post-check officiel SR 4.1.0 sans erreur ni avertissement sous Python 3.12.10 avec
+  PyYAML.
+- Wheel et installation éditable 3.12.10 avec résolution normale des dépendances.
+- 'Pytest sous Python 3.12.10 dans une copie du dépôt : 268 tests réussis, 1 avertissement
+  TLE existant.'
+- 'Smoke Qt natif (plateforme windows, main_3.ui) : Stop réel côté GUI simulée, jauge
+  et annulation d’un démarrage différé.'
+changed_files:
+- README.md
+- pyproject.toml
+- src/antrack/gui/connection_ui.py
+- src/antrack/gui/ephemeris_qt.py
+- src/antrack/gui/tracking_ui.py
+- src/antrack/tracking/ephemeris_service.py
+- src/antrack/tracking/tracking.py
+- tests/test_axis_driver_tracking_safety.py
+- tests/test_axis_operational_status.py
+- tests/test_ephemeris_service.py
+- tests/test_tracking_ui_manual_mode.py
+verification:
+  status: pass
+  checks:
+  - Post-check SR et validation des registres de lots et passes.
+  - Suite pytest 3.12 et smoke Qt natif en simulation.
+next_action: Recette sur banc Axis et essai SDRplay sous Python 3.12 lorsque le matériel
+  est raccordé.
+stop_reason: L’antenne et le SDR sont débranchés. Recette matérielle reportée sur
+  demande.

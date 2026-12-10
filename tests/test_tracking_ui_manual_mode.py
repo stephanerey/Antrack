@@ -1,4 +1,15 @@
+from datetime import UTC, datetime
+from types import SimpleNamespace
+
+import pytest
+
+from antrack.core.replay import ReplaySnapshot
+from antrack.core.telemetry import TelemetryJournal, iter_session
+from antrack.gui import tracking_ui
+from antrack.gui.connection_ui import ConnectionUiMixin
+from antrack.gui.replay_ui import replay_view
 from antrack.gui.tracking_ui import TrackingUiMixin
+from antrack.tracking.tracking import TrackedObject
 
 
 class WidgetStub:
@@ -12,16 +23,28 @@ class WidgetStub:
     def setText(self, value):
         self.value = str(value)
 
+    def text(self):
+        return self.value
+
     def setStyleSheet(self, value):
         self.style = str(value)
 
+    def setToolTip(self, value):
+        self.tooltip = str(value)
+
 
 class GaugeStub:
+    def set_angle(self, value):
+        self.angle = value
+
     def set_setpoint(self, value):
         self.setpoint = value
 
     def set_error(self, value):
         self.error = value
+
+    def set_scan_readout(self, readout):
+        self.scan_readout = readout
 
 
 class TrackingUiStub(TrackingUiMixin):
@@ -80,13 +103,12 @@ def test_auto_mode_disables_manual_controls():
 def test_emergency_stop_stops_controllers_and_both_antenna_axes():
     ui = TrackingUiStub()
     ui._auto_restart_tracking = True
-    ui.tracker = type("Controller", (), {"stop": lambda self: setattr(self, "stopped", True)})()
-    ui.positioner = type("Controller", (), {"stop": lambda self: setattr(self, "stopped", True)})()
-    ui.axis_client = type(
-        "AxisClient",
-        (),
-        {"emergency_stop_async": lambda self: setattr(self, "emergency_stop_requested", True)},
-    )()
+    motion_events = []
+    ui.scan_session = SimpleNamespace(is_running=lambda: True)
+    ui._stop_scan_session = lambda: motion_events.append("scan stop")
+    ui.tracker = SimpleNamespace(stop=lambda: motion_events.append("tracker stop"))
+    ui.positioner = SimpleNamespace(stop=lambda: motion_events.append("positioner stop"))
+    ui.axis_client = SimpleNamespace(emergency_stop_async=lambda: motion_events.append("axis stop"))
     ui.logger = type("Logger", (), {"error": lambda self, message: None})()
     ui.stop_tracking_ui_timer = lambda: setattr(ui, "timer_stopped", True)
     ui._ui_show_tracking_stopped = lambda: setattr(ui, "stopped_ui_shown", True)
@@ -94,11 +116,72 @@ def test_emergency_stop_stops_controllers_and_both_antenna_axes():
     ui.on_emergency_stop_clicked()
 
     assert ui._auto_restart_tracking is False
-    assert ui.tracker.stopped is True
-    assert ui.positioner.stopped is True
-    assert ui.axis_client.emergency_stop_requested is True
+    assert motion_events == ["scan stop", "tracker stop", "positioner stop", "axis stop"]
     assert ui.timer_stopped is True
     assert ui.stopped_ui_shown is True
+
+
+@pytest.mark.parametrize("command", ["goto", "park"])
+def test_valid_manual_fixed_move_cancels_scan_before_scheduling_motion(monkeypatch, command):
+    ui = TrackingUiStub()
+    events = []
+    ui._manual_control_mode = True
+    ui.has_connection = lambda: True
+    ui.scan_session = SimpleNamespace(is_running=lambda: True)
+    ui._stop_scan_session = lambda: events.append("scan stop")
+    ui.ephem = SimpleNamespace(stop_object=lambda _name: events.append("ephemeris stop"))
+    ui._mark_fixed_target = lambda *_args: None
+    ui._apply_manual_setpoints = lambda az, el: events.append((az, el))
+    ui._clear_selected_target_details = lambda: None
+    ui.status_bar = SimpleNamespace(showMessage=lambda *_args: None)
+    invalid = lambda *_args: events.append("invalid input")
+    monkeypatch.setattr(tracking_ui, "QMessageBox", SimpleNamespace(information=invalid, warning=invalid))
+    monkeypatch.setattr(tracking_ui, "QTimer", SimpleNamespace(singleShot=lambda *_args: events.append("start timer")))
+
+    if command == "goto":
+        ui.lineEdit_azimuth_goto_pos = WidgetStub()
+        ui.lineEdit_elevation_goto_pos = WidgetStub()
+        ui.lineEdit_elevation_goto_pos.setText("20")
+        set_azimuth = ui.lineEdit_azimuth_goto_pos.setText
+        submit = ui.on_manual_goto_clicked
+    else:
+        ui.settings = {"ANTENNA": {"PARK_EL": 20}}
+
+        def set_azimuth(value):
+            ui.settings["ANTENNA"]["PARK_AZ"] = value
+
+        submit = ui.on_park_button_clicked
+
+    set_azimuth("nan")
+    submit()
+    assert events == ["invalid input"]
+    events.clear()
+
+    set_azimuth("100")
+    submit()
+    assert events == ["scan stop", "ephemeris stop", (100.0, 20.0), "start timer"]
+
+
+def test_valid_jog_cancels_scan_before_issuing_motion(monkeypatch):
+    ui = TrackingUiStub()
+    events = []
+    ui._manual_control_mode = True
+    ui.has_connection = lambda: True
+    ui.scan_session = SimpleNamespace(is_running=lambda: True)
+    ui._stop_scan_session = lambda: events.append("scan stop")
+    ui.axis_client = SimpleNamespace(manual_jog_async=lambda *args: events.append(args))
+    monkeypatch.setattr(
+        tracking_ui, "QMessageBox", SimpleNamespace(information=lambda *_args: events.append("invalid rate")),
+    )
+
+    ui.lineEdit_azimuth_goto_rate.setText("inf")
+    ui._start_manual_jog("az", "cw")
+    assert events == ["invalid rate"]
+    events.clear()
+
+    ui.lineEdit_azimuth_goto_rate.setText("120")
+    ui._start_manual_jog("az", "cw")
+    assert events == ["scan stop", ("az", "cw", 120.0)]
 
 
 def test_ensure_positioner_replaces_controller_bound_to_previous_connection():
@@ -129,15 +212,28 @@ def test_ensure_positioner_replaces_controller_bound_to_previous_connection():
 
 def test_stopped_tracking_still_displays_selected_target_setpoints_and_errors():
     ui = TrackingUiStub()
-    ui._manual_control_mode = True
+    ui._manual_control_mode = False
+    ui._manual_setpoint_mode = False
     ui._positioning_motion_expected = False
-    ui.tracker = None
+    ui.telemetry_ready = False
+    motion = SimpleNamespace(running=True, stop_calls=0)
+    motion_events = []
+
+    def stop():
+        motion.stop_calls += 1
+        motion.running = False
+        motion_events.append("tracker stop")
+
+    ui.tracker = SimpleNamespace(is_running=lambda: motion.running, stop=stop)
+    ui.scan_session = SimpleNamespace(is_running=lambda: True)
+    ui._scan_active_center_mode = "tracking_relative"
+    ui._stop_scan_session = lambda: motion_events.append("scan stop")
     ui.positioner = None
     ui.tracked_object = type("Target", (), {"az_set": 125.0, "el_set": 35.0})()
     antenna = type("Antenna", (), {"az": 123.5, "el": 36.0})()
     ui.axis_client = type("AxisClient", (), {"antenna": antenna})()
     ui.settings = {"ANTENNA": {"az_error_threshold": 0.05, "el_error_threshold": 0.05}}
-    ui.logger = type("Logger", (), {"error": lambda self, message: None})()
+    ui.logger = SimpleNamespace(info=lambda *args: None)
     ui.label_antenna_status = WidgetStub()
     ui.label_antenna_az_set_deg = WidgetStub()
     ui.label_antenna_el_set_deg = WidgetStub()
@@ -147,13 +243,244 @@ def test_stopped_tracking_still_displays_selected_target_setpoints_and_errors():
     ui.g1 = GaugeStub()
     ui.g2 = GaugeStub()
     ui.stop_tracking_ui_timer = lambda: None
+    ui.ui_update_tracked_display = lambda payload: None
 
     ui._update_tracking_ui()
 
+    assert ui.pushButton_antenna_track.value == "Stop Tracking"
     assert ui.g1.setpoint == 125.0
     assert ui.g2.setpoint == 35.0
     assert ui.g1.error == -1.5
     assert ui.g2.error == 1.0
+
+    ui._stop_tracking_loop_from_ui()
+    ui._on_pose_updated("primary", {"az": 130.0, "el": 38.0})
+
+    assert motion_events == ["scan stop", "tracker stop"]
+    assert motion.stop_calls == 1
+    assert not motion.running
+    assert ui.pushButton_antenna_track.value == "Start Tracking"
+    assert ui._manual_control_mode
+    assert ui.g1.setpoint == 130.0
+    assert ui.g2.setpoint == 38.0
+    assert ui.g1.error == -6.5
+    assert ui.g2.error == -2.0
+
+
+def test_scan_gauges_separate_target_error_from_command_residual_and_replay_it(tmp_path):
+    ui = TrackingUiStub()
+    ui.settings = {}
+    ui.logger = SimpleNamespace(error=pytest.fail)
+    ui.g1, ui.g2 = GaugeStub(), GaugeStub()
+    ui.label_antenna_az_set_deg = WidgetStub()
+    ui.label_antenna_el_set_deg = WidgetStub()
+    ui.tracker = SimpleNamespace(is_running=lambda: True)
+    scan = SimpleNamespace(running=True)
+    ui.scan_session = SimpleNamespace(is_running=lambda: scan.running)
+    ui._scan_active_config = {"center_mode": "tracking_relative"}
+    ui.tracked_object = TrackedObject()
+    ui.tracked_object.az_theoretical_deg = 359.6
+    ui.tracked_object.el_theoretical_deg = 35.0
+    ui.set_scan_probe_offset(1.3, -0.3)
+
+    journal = TelemetryJournal(tmp_path)
+    ui.telemetry = journal
+    try:
+        journal.publish("target", "ephemeris", {"az": 359.6, "el": 35.0})
+        journal.publish("antenna", "fake", {"az": 0.93, "el": 34.66})
+        journal.publish("scan_state", "scan", {"state": "running"})
+        ui._update_tracking_ui()
+
+        assert ui.tracked_object.az_set == pytest.approx(360.9)
+        assert ui.label_antenna_az_set_deg.text() == "359.60°"
+        assert ui.g1.scan_readout.actual_deg == pytest.approx(0.93)
+        assert ui.g1.scan_readout.offset_deg == pytest.approx(1.3)
+        assert ui.g1.scan_readout.error_deg == pytest.approx(1.33)
+        assert ui.g1.scan_readout.residual_deg == pytest.approx(0.03)
+        assert ui.g2.scan_readout.error_deg == pytest.approx(-0.34)
+        assert ui.g2.scan_readout.residual_deg == pytest.approx(-0.04)
+
+        kinds = ("target", "tracking", "antenna", "scan_state")
+        recorded = replay_view(ReplaySnapshot(0, journal.latest_many(*kinds)))
+        assert recorded.scan_az == ui.g1.scan_readout
+        assert recorded.scan_el == ui.g2.scan_readout
+        journal.publish("antenna", "fake", {"az": 0.95, "el": 34.67})
+        recorded = replay_view(ReplaySnapshot(0, journal.latest_many(*kinds)))
+        assert recorded.scan_az.actual_deg == 0.95
+        assert recorded.scan_az.error_deg is None
+        assert recorded.scan_az.residual_deg is None
+
+        scan.running = False
+        ui.clear_scan_probe_offset()
+        ui._update_tracking_ui()
+        assert ui.g1.scan_readout is None and ui.g2.scan_readout is None
+        assert "scan_pointing" not in journal.latest("tracking").payload
+    finally:
+        journal.close()
+
+
+def test_spacecraft_target_distance_display_and_model_clear_when_range_disappears():
+    ui = TrackingUiStub()
+    ui.tracked_object = TrackedObject()
+    ui.telemetry_ready = False
+    ui.label_object_distance_km = WidgetStub()
+    ui.target_dist_au_label = WidgetStub()
+    ui.label_object_distance_au = WidgetStub()
+    ui._update_tracking_ui = lambda: None
+    fields = {
+        "name": "Voyager 1",
+        "object_type": "Spacecraft",
+        "dist_km": 24982493121.0,
+        "dist_au": 167.0,
+    }
+
+    assert ui.tracked_object.distance_km is None
+    assert ui.tracked_object.distance_au is None
+    ui._on_pose_updated("primary", fields)
+    assert ui.tracked_object.distance_km == fields["dist_km"]
+    assert ui.tracked_object.distance_au == fields["dist_au"]
+    assert ui.label_object_distance_km.value == "24982493121"
+    assert ui.target_dist_au_label.value == ui.label_object_distance_au.value == "167.000"
+    assert "Geocentric" in ui.target_dist_au_label.tooltip
+
+    ui._on_pose_updated("primary", {**fields, "dist_km": None, "dist_au": float("nan")})
+    assert ui.tracked_object.distance_km is None
+    assert ui.tracked_object.distance_au is None
+    assert ui.label_object_distance_km.value == "-"
+    assert ui.target_dist_au_label.value == ui.label_object_distance_au.value == "-"
+    assert ui.target_dist_au_label.tooltip == ""
+
+    ui._on_pose_updated("primary", fields)
+    ui._clear_selected_target_details()
+    assert ui.tracked_object.distance_km is None
+    assert ui.tracked_object.distance_au is None
+    assert ui.target_dist_au_label.value == ui.label_object_distance_au.value == "-"
+
+
+def test_track_button_cancels_pending_start_and_rejects_its_retry(monkeypatch):
+    ui = TrackingUiStub()
+    callbacks = []
+    monkeypatch.setattr(tracking_ui, "QTimer", SimpleNamespace(singleShot=lambda _, callback: callbacks.append(callback)))
+    commands = []
+    ui.telemetry_ready = False
+    ui.tracked_object = SimpleNamespace(az_set=30.0, el_set=40.0)
+    ui.tracker = SimpleNamespace(
+        stop=lambda: commands.append("stop"),
+        start=lambda: commands.append("start"),
+        is_running=lambda: "start" in commands,
+    )
+    ui.thread_manager = SimpleNamespace(stop_thread=lambda name: None)
+    ui.validate_tracking_start = lambda **kwargs: True
+    ui.prime_axis_motion = lambda: commands.append("prime")
+    ui.pushButton_antenna_track = WidgetStub()
+    ui.logger = SimpleNamespace(info=lambda *args: None)
+    ui.stop_tracking_ui_timer = lambda: None
+    ui.start_tracking_ui_timer = lambda: None
+    ui._update_tracking_ui = lambda: None
+    ui._auto_restart_tracking = True
+
+    ui._start_tracker_when_ready()
+    obsolete_retry = callbacks.pop()
+    assert ui.pushButton_antenna_track.value == "Cancel Start"
+    ui.on_track_button_clicked()
+    assert ui.pushButton_antenna_track.value == "Start Tracking"
+
+    ui._auto_restart_tracking = True
+    ui._start_tracker_when_ready()
+    current_retry = callbacks.pop()
+    ui.telemetry_ready = True
+    obsolete_retry()
+    assert commands == ["stop"]
+
+    current_retry()
+    assert commands == ["stop", "prime", "start"]
+    assert ui.pushButton_antenna_track.value == "Stop Tracking"
+
+
+def test_journal_feeds_tracking_ui_and_marks_disconnected_positions_unavailable(tmp_path):
+    class Harness(TrackingUiStub, ConnectionUiMixin):
+        def _refresh_reference_status_panel(self, data):
+            self._latest_antenna_status_payload = data
+
+    ui = Harness()
+    ui._latest_antenna_status_payload = {}
+    ui._manual_control_mode = True
+    ui._manual_setpoint_mode = False
+    ui.telemetry_ready = False
+    ui.tracker = ui.positioner = None
+    ui.tracked_object = SimpleNamespace(az_set=None, el_set=None)
+    ui.axis_client = SimpleNamespace(
+        backend_name="simulator",
+        is_connected=lambda: True,
+        antenna=SimpleNamespace(az=1.0, el=2.0),
+    )
+    ui.settings = {}
+    ui.logger = SimpleNamespace()
+    ui.g1, ui.g2 = GaugeStub(), GaugeStub()
+    ui.stop_tracking_ui_timer = lambda: None
+    ui.ui_update_tracked_display = lambda payload: None
+    for name in ("server_status", "az_rate", "el_rate", "az_setrate", "el_setrate", "endstop_az", "endstop_el"):
+        setattr(ui, f"label_antenna_{name}", WidgetStub())
+    ui.telemetry = TelemetryJournal(tmp_path)
+    timestamp = datetime(2026, 12, 8, tzinfo=UTC)
+    sample = {
+        "az": 123.5,
+        "el": 36.0,
+        "az_setrate": 0.0,
+        "el_setrate": 0.0,
+        "last_update_monotonic": 10.0,
+    }
+
+    try:
+        ui.set_server_status("CONNECTED")
+        ui.ui_display_antenna_status(sample)
+        ui.ui_display_antenna_status(dict(sample, az=70.0, last_update_monotonic=9.0))
+        ui._on_pose_updated("primary", {"name": "A", "az": 130.0, "el": 38.0, "calculated_at": timestamp})
+
+        position = ui.telemetry.latest("antenna")
+        target = ui.telemetry.latest("target")
+        tracking = ui.telemetry.latest("tracking")
+        assert target.measured_at == timestamp
+        assert position.measured_monotonic == 10.0
+        assert ui.g1.angle == 123.5
+        assert ui.g1.error == -6.5
+        assert tracking.payload["antenna_sequence"] == position.sequence
+        assert tracking.payload["target_sequence"] == target.sequence
+        assert tracking.payload["az_error_deg"] == -6.5
+
+        ui.axis_client.is_connected = lambda: False
+        ui.set_server_status("DISCONNECTED")
+        ui.ui_display_antenna_status(sample)
+        ui._update_tracking_ui()
+        assert ui.g1.error is None
+        assert not ui.telemetry.latest("antenna").valid
+        assert ui.telemetry.latest("tracking").payload["az_error_deg"] is None
+    finally:
+        assert ui.telemetry.close()
+
+    events = list(iter_session(ui.telemetry.path))
+    assert events[-1].payload["az_error_deg"] is None
+
+
+def test_connection_loss_invalidates_scan_before_stopping_motion():
+    class Harness(TrackingUiStub, ConnectionUiMixin):
+        pass
+
+    ui = Harness()
+    events = []
+    ui.scan_session = SimpleNamespace(is_running=lambda: True)
+    ui._stop_scan_session = lambda: events.append("scan stop")
+    ui.tracker = SimpleNamespace(stop=lambda: events.append("tracker stop"))
+    ui.pushButton_server_connect = WidgetStub()
+    ui.set_server_status = lambda state: events.append(state)
+    ui.stop_tracking_ui_timer = lambda: None
+    ui.ui_set_default_state = lambda: None
+    ui._refresh_connection_panel = lambda: None
+    ui.logger = SimpleNamespace(info=lambda _message: None)
+
+    ui.on_axis_connection_state_changed("DISCONNECTED")
+
+    assert events == ["DISCONNECTED", "scan stop", "tracker stop"]
 
 
 def test_fixed_reference_pick_loads_static_setpoints_without_ephemeris_start():

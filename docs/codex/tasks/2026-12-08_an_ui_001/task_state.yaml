@@ -1,0 +1,52 @@
+schema_version: 1
+task_id: 2026-12-08_an_ui_001
+status: verified
+objective: Sélection par tableau, tuiles Spacecraft, vue compacte et thème SDRBridge.
+scope:
+  allowed:
+  - Code Qt, point d’entrée et séparation des calculs d’éphémérides
+  - Tests et recette native avec les catalogues locaux
+  excluded:
+  - Mouvement réel et acquisition SDR
+  - Écriture dans les données scientifiques, les réglages et les journaux utilisateur
+requirements:
+- AN-UI
+decisions:
+- Le tableau calcule les positions visibles par groupes de huit puis enregistre les prévisions séparément. Le flux primaire publie ses positions même pendant le calcul d’une prévision.
+- La sélection est séparée de Track. Elle est protégée pendant le mouvement, le scan et le rejeu.
+- Les favoris sont conservés par identifiant dans les préférences Qt. Pour les sondes visibles, une file de requêtes Horizons bornée complète les sources locales et la cible active est prioritaire.
+- La vue compacte réutilise les jauges existantes et affiche le nom de la cible et les six relevés AZ/EL. Elle conserve l’arrêt d’urgence et restaure la disposition précédente.
+- Pass Preview propose 1, 2, 5, 7, 30 ou 365 jours et indique la couverture réelle. Les prévisions Horizons utilisent un cache distinct du suivi et le résultat est abandonné quand la sélection change.
+evidence:
+- 336 tests passent sous Python 3.12.10, avec des avertissements de dépréciation Skyfield et TLE.
+- Qt Windows sur une trajectoire absente puis reçue d’un Horizons simulé. La prévision passe de la couverture courte à sept jours et les noms des cibles sont vérifiés en vue compacte directe et en rejeu.
+- Qt Windows natif sans accès réseau ni matériel. Navigation du groupe amateur, conservation du tableau au clic, modification d’un favori, prévision du Soleil sur un puis sept jours et choix d’un passage.
+- Premier pointage en 78 ms sur cet essai puis médiane de 109 ms et maximum de 125 ms sur 12 intervalles pendant la navigation du tableau.
+- Rejeu ISS vérifié dans la vue compacte. Retour en direct et remise des mêmes jauges dans leur disposition précédente. Empreinte SHA-256 du journal identique.
+- Recette visuelle Qt à 1280 et 1440 px, et en mode compact. Le profil SR ne déclare aucune route Web.
+changed_files:
+- src/antrack/main.py
+- src/antrack/gui/calibration_ui.py
+- src/antrack/gui/compact_ui.py
+- src/antrack/gui/favorites.py
+- src/antrack/gui/main_3.ui
+- src/antrack/gui/main_ui.py
+- src/antrack/gui/scan_ui.py
+- src/antrack/gui/target_table.py
+- src/antrack/gui/theme.py
+- src/antrack/gui/tracking_ui.py
+- src/antrack/gui/ui_styles.py
+- src/antrack/gui/widgets/multi_track_card.py
+- src/antrack/tracking/ephemeris_service.py
+- src/antrack/tracking/horizons.py
+- src/antrack/tracking/pass_predictions.py
+- src/antrack/tracking/satellites.py
+- src/antrack/tracking/spacecrafts.py
+verification:
+  status: pass
+  checks:
+  - pytest 3.12
+  - Smoke Qt Windows natif
+  - Contrats SR
+next_action: AN-CONFIG-001, édition et validation des réglages dans le GUI.
+stop_reason: null

@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+from dataclasses import dataclass
 import math
 from typing import Iterable, List, Tuple, Optional, Union
 from PyQt5 import QtCore, QtGui, QtWidgets
@@ -15,6 +16,15 @@ _QCOLOR_ERR_OK  = QtGui.QColor("#00c853")    # error OK
 _QCOLOR_ERR_BAD = QtGui.QColor("#ff1744")    # error KO
 _QCOLOR_LISERET = QtGui.QColor("#033654")    # liseré bleu autour du disque
 _QCOLOR_PLACEHOLDER = QtGui.QColor("#666666")  # gris neutre
+_QCOLOR_OFFSET = QtGui.QColor("#ffbe69")
+_DEFAULT_SETPOINT_LABEL = "Set"
+_SCAN_READOUT_HELP = (
+    "Set — target position or fixed scan center\n"
+    "Actual — measured antenna position\n"
+    "Offset — requested scan offset\n"
+    "Error — actual position minus Set\n"
+    "Residual — actual position minus the commanded position (Set + Offset)"
+)
 
 # Fond du disque (dégradé)
 _QCOLOR_GRAD_START = QtGui.QColor("#00101f")  # sombre
@@ -82,6 +92,15 @@ def _draw_placeholder_centered(p: QtGui.QPainter, cx: float, cy: float,
     p.drawText(rect_right, QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft,  right_txt)
 
 # ====================================================
+
+@dataclass(frozen=True, slots=True)
+class ScanAxisReadout:
+    set_deg: float
+    actual_deg: float | None
+    offset_deg: float
+    error_deg: float | None
+    residual_deg: float | None
+
 
 class AngleGauge(QtWidgets.QWidget):
     """Cadran angulaire (0–360° ou partiel), triangles Actual/Set, Error, graduations, cardinaux."""
@@ -163,6 +182,10 @@ class AngleGauge(QtWidgets.QWidget):
         self._actual_enabled = bool(actual_enabled)
         self._set_enabled    = bool(set_enabled)
         self._error_enabled  = bool(error_enabled)
+        self._replay_values: tuple[float | None, float | None, float | None] | None = None
+        self._replay_setpoint_label = _DEFAULT_SETPOINT_LABEL
+        self._scan_readout: ScanAxisReadout | None = None
+        self._replay_scan_readout: ScanAxisReadout | None = None
 
         self._err_thr   = 0.05
         self._forbidden = list(forbidden_ranges or [])
@@ -178,6 +201,45 @@ class AngleGauge(QtWidgets.QWidget):
     def set_angle(self, angle_deg: Optional[float]) -> None: self._reqSetAngle.emit(angle_deg)
     def set_setpoint(self, angle_deg: Optional[float]) -> None: self._reqSetSetpt.emit(angle_deg)
     def set_error(self, value: Optional[float]) -> None: self._reqSetError.emit(value)
+
+    def set_scan_readout(self, readout: ScanAxisReadout | None) -> None:
+        """Display the scan reference, requested offset, and two measured errors."""
+        if self._scan_readout == readout:
+            return
+        was_scanning = self._visible_scan_readout() is not None
+        self._scan_readout = readout
+        self._refresh_scan_readout_mode(was_scanning)
+        self.update()
+
+    def set_replay_values(
+        self,
+        actual_deg: Optional[float],
+        setpoint_deg: Optional[float],
+        error_deg: Optional[float],
+        *,
+        setpoint_label: str = _DEFAULT_SETPOINT_LABEL,
+        scan_readout: ScanAxisReadout | None = None,
+    ) -> None:
+        """Use recorded values for painting. Call from the GUI thread."""
+        was_scanning = self._visible_scan_readout() is not None
+        self._replay_values = (actual_deg, setpoint_deg, error_deg)
+        self._replay_scan_readout = scan_readout
+        if setpoint_label != self._replay_setpoint_label:
+            self._replay_setpoint_label = setpoint_label
+            self._static_cache = None
+        self._refresh_scan_readout_mode(was_scanning)
+        self.update()
+
+    def clear_replay_values(self) -> None:
+        """Return to painting the most recent live values."""
+        was_scanning = self._visible_scan_readout() is not None
+        self._replay_values = None
+        self._replay_scan_readout = None
+        if self._replay_setpoint_label != _DEFAULT_SETPOINT_LABEL:
+            self._replay_setpoint_label = _DEFAULT_SETPOINT_LABEL
+            self._static_cache = None
+        self._refresh_scan_readout_mode(was_scanning)
+        self.update()
 
     def set_error_threshold(self, thr: float) -> None: self._err_thr = max(0.0, float(thr)); self.update()
     def set_forbidden_ranges(self, ranges: Iterable[Tuple[float, float]]) -> None: self._reqSetRanges.emit(list(ranges))
@@ -235,8 +297,6 @@ class AngleGauge(QtWidgets.QWidget):
         if cfg_changed:
             self._min_angle = self.start_angle
             self._max_angle = self.start_angle + self.span_angle
-            self._angle    = _clamp(self._angle, self._min_angle, self._max_angle)
-            self._setpoint = _clamp(self._setpoint, self._min_angle, self._max_angle)
         self._static_cache = None; self.update()
 
     # ----------------------------- Qt events ----------------------------------
@@ -254,15 +314,32 @@ class AngleGauge(QtWidgets.QWidget):
 
         # --------- Dynamique : triangles + valeurs numériques ----------
         cx, cy, R_outer, R_inner, ring_w = self._geom()
+        scan = self._visible_scan_readout()
+        if scan is not None:
+            actual, setpoint, error = scan.actual_deg, scan.set_deg, scan.error_deg
+        elif self._replay_values is None:
+            actual = self._angle if self._actual_enabled else None
+            setpoint = self._setpoint if self._set_enabled else None
+            error = self._error if self._error_enabled else None
+        else:
+            actual, setpoint, error = self._replay_values
+        show_actual = actual is not None and math.isfinite(actual)
+        show_setpoint = setpoint is not None and math.isfinite(setpoint)
+        show_error = error is not None and math.isfinite(error)
 
-        # Triangles — base identique, affichés seulement si 'enabled'
+        # Keep the number visible when its pointer is outside the dial.
         p.setPen(QtCore.Qt.NoPen)
-        if self._actual_enabled:
+        if show_actual and self._min_angle <= actual <= self._max_angle:
             p.setBrush(_QCOLOR_ACTUAL)
-            p.drawPath(self._triangles_equal_base(True,  self._angle,   cx, cy, R_inner, R_outer))
-        if self._set_enabled:
+            p.drawPath(self._triangles_equal_base(True, actual, cx, cy, R_inner, R_outer))
+        if show_setpoint and self._min_angle <= setpoint <= self._max_angle:
             p.setBrush(_QCOLOR_SET)
-            p.drawPath(self._triangles_equal_base(False, self._setpoint,cx, cy, R_inner, R_outer))
+            p.drawPath(self._triangles_equal_base(False, setpoint, cx, cy, R_inner, R_outer))
+
+        if scan is not None:
+            self._paint_scan_readout(p, cx, cy, R_inner, scan)
+            p.end()
+            return
 
         # Tailles police
         s = min(self.width(), self.height())
@@ -271,24 +348,24 @@ class AngleGauge(QtWidgets.QWidget):
         f_err = QtGui.QFont("DejaVu Sans", max(8,  int(s * 0.070))); f_err.setBold(True)
 
         # Valeurs aux positions indépendantes (ou placeholder)
-        if self._set_enabled and math.isfinite(self._setpoint):
+        if show_setpoint:
             _draw_fixed_centered(p, cx, cy + R_inner * self.set_value_y_ratio,
-                                 self._setpoint, self.decimals, f_set, _QCOLOR_SET)
+                                 setpoint, self.decimals, f_set, _QCOLOR_SET)
         else:
             _draw_placeholder_centered(p, cx, cy + R_inner * self.set_value_y_ratio,
                                        self.decimals, f_set, _QCOLOR_PLACEHOLDER)
 
-        if self._actual_enabled and math.isfinite(self._angle):
+        if show_actual:
             _draw_fixed_centered(p, cx, cy + R_inner * self.actual_value_y_ratio,
-                                 self._angle, self.decimals, f_act, _QCOLOR_ACTUAL)
+                                 actual, self.decimals, f_act, _QCOLOR_ACTUAL)
         else:
             _draw_placeholder_centered(p, cx, cy + R_inner * self.actual_value_y_ratio,
                                        self.decimals, f_act, _QCOLOR_PLACEHOLDER)
 
-        err_col = _QCOLOR_ERR_OK if abs(self._error) <= self._err_thr else _QCOLOR_ERR_BAD
-        if self._error_enabled and math.isfinite(self._error):
+        if show_error:
+            err_col = _QCOLOR_ERR_OK if abs(error) <= self._err_thr else _QCOLOR_ERR_BAD
             _draw_fixed_centered(p, cx, cy + R_inner * self.error_value_y_ratio,
-                                 self._error, self.decimals, f_err, err_col)
+                                 error, self.decimals, f_err, err_col)
         else:
             _draw_placeholder_centered(p, cx, cy + R_inner * self.error_value_y_ratio,
                                        self.decimals, f_err, _QCOLOR_PLACEHOLDER)
@@ -296,26 +373,65 @@ class AngleGauge(QtWidgets.QWidget):
         p.end()
 
     # ----------------------------- internes -----------------------------------
+    def _visible_scan_readout(self) -> ScanAxisReadout | None:
+        return self._scan_readout if self._replay_values is None else self._replay_scan_readout
+
+    def _refresh_scan_readout_mode(self, was_scanning: bool) -> None:
+        scanning = self._visible_scan_readout() is not None
+        if scanning != was_scanning:
+            self._static_cache = None
+            self.setToolTip(_SCAN_READOUT_HELP if scanning else "")
+
+    def _paint_scan_readout(self, painter, cx: float, cy: float, radius: float, scan: ScanAxisReadout) -> None:
+        residual_color = (
+            _QCOLOR_ERR_OK if scan.residual_deg is not None and abs(scan.residual_deg) <= self._err_thr
+            else _QCOLOR_ERR_BAD
+        )
+        rows = (
+            ("Set", scan.set_deg, _QCOLOR_SET, False),
+            ("Actual", scan.actual_deg, _QCOLOR_ACTUAL, False),
+            ("Offset", scan.offset_deg, _QCOLOR_OFFSET, True),
+            ("Error", scan.error_deg, _QCOLOR_SET, True),
+            ("Residual", scan.residual_deg, residual_color, True),
+        )
+        font = QtGui.QFont("DejaVu Sans")
+        font.setPixelSize(max(8, round(radius * 0.20)))
+        painter.setFont(font)
+        metrics = QtGui.QFontMetricsF(font)
+        for index, (label, value, color, signed) in enumerate(rows):
+            angle = "—" if value is None else (
+                f"{value:+.{self.decimals}f}°" if signed else f"{value:.{self.decimals}f}°"
+            )
+            label_width = metrics.horizontalAdvance(label)
+            gap = metrics.horizontalAdvance(" ")
+            width = label_width + gap + metrics.horizontalAdvance(angle)
+            row_y = cy + (index - 2) * radius * 0.26 + (metrics.ascent() - metrics.descent()) / 2
+            left = cx - width / 2
+            painter.setPen(_QCOLOR_LABEL)
+            painter.drawText(QtCore.QPointF(left, row_y), label)
+            painter.setPen(color if value is not None else _QCOLOR_LABEL)
+            painter.drawText(QtCore.QPointF(left + label_width + gap, row_y), angle)
+
     def _set_angle_gui(self, angle: Optional[float]) -> None:
-        if angle is None or (isinstance(angle, float) and not math.isfinite(angle)):
+        value = float(angle) if angle is not None else math.nan
+        if not math.isfinite(value):
             self._actual_enabled = False
             self.update()
             return
-        a = _clamp(float(angle), self._min_angle, self._max_angle)
-        self._angle = a
+        self._angle = value
         self._actual_enabled = True
-        self.valueChanged.emit(a)
+        self.valueChanged.emit(value)
         self.update()
 
     def _set_setpt_gui(self, angle: Optional[float]) -> None:
-        if angle is None or (isinstance(angle, float) and not math.isfinite(angle)):
+        value = float(angle) if angle is not None else math.nan
+        if not math.isfinite(value):
             self._set_enabled = False
             self.update()
             return
-        s = _clamp(float(angle), self._min_angle, self._max_angle)
-        self._setpoint = s
+        self._setpoint = value
         self._set_enabled = True
-        self.setpointChanged.emit(s)
+        self.setpointChanged.emit(value)
         self.update()
 
     def _set_error_gui(self, value: Optional[float]) -> None:
@@ -443,9 +559,10 @@ class AngleGauge(QtWidgets.QWidget):
             t = theta % 360.0
             return any(abs(t - c) < 1e-6 for c in (0.0, 90.0, 180.0, 270.0))
 
-        steps = max(1, int(round(self.span_angle / self.minor_step)))
-        for i in range(steps + 1):
-            theta = min(self.start_angle + i * self.minor_step, self._max_angle)
+        first_tick = math.ceil((self._min_angle - self.major_anchor_deg) / self.minor_step)
+        last_tick = math.floor((self._max_angle - self.major_anchor_deg) / self.minor_step)
+        for i in range(first_tick, last_tick + 1):
+            theta = self.major_anchor_deg + i * self.minor_step
             if self.show_cardinals and is_cardinal(theta):
                 continue  # remplacé par texte
             length = major_len if is_major(theta) else minor_len
@@ -492,9 +609,10 @@ class AngleGauge(QtWidgets.QWidget):
             p.drawText(QtCore.QRectF(cx - R_inner*0.9, y_center - lbl_h/2, 2*R_inner*0.9, lbl_h),
                        QtCore.Qt.AlignHCenter | QtCore.Qt.AlignVCenter, text)
 
-        draw_label("Set",    self.set_label_y_ratio)
-        draw_label("Actual", self.actual_label_y_ratio)
-        draw_label("Error",  self.error_label_y_ratio)
+        if self._visible_scan_readout() is None:
+            draw_label(self._replay_setpoint_label, self.set_label_y_ratio)
+            draw_label("Actual", self.actual_label_y_ratio)
+            draw_label("Error",  self.error_label_y_ratio)
 
         p.end()
         self._static_cache = pm

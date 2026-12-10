@@ -1,0 +1,46 @@
+schema_version: 1
+task_id: 2026-12-09_an_axis_001
+status: user_testing
+objective: Relire les données AxisDriver connues et calculer le repositionnement avant suivi.
+scope:
+  allowed:
+  - Lecture asynchrone des registres FC03 confirmés
+  - Planification à partir de mesures réelles mises en cache ou simulées et des limites Axis ou locales
+  excluded:
+  - Commande moteur physique et validation de la relecture sur le matériel
+  - Écriture dans les réglages et données utilisateur pendant les essais
+requirements:
+- AN-AXIS
+decisions:
+- La lecture à la connexion ou sur demande interroge les registres 101 à 109 à l’arrêt et cède la priorité aux commandes. Le registre 108 donne la butée CW en centièmes de degré non signés et le 109 la butée CCW en centièmes signés sur 16 bits. La vitesse 202 reste issue de la lecture existante.
+- En mode automatique, un relevé Axis valide fixe les limites de l’aperçu, du positionnement et du suivi. En l’absence de relevé exploitable, les valeurs du fichier settings.txt s’appliquent. Le réglage Local permet de sélectionner explicitement ce fichier.
+- L’aperçu exige une position mesurée récente et référencée, un tour AZ unique et des états d’arrêt réels. Il écarte les trajets et créneaux incertains. L’estimation n’envoie aucune commande.
+- AxisDriver fournit une direction explicite pour l’estimation. Les garanties de parcours de PstRotator ne sont pas établies dans ce lot.
+- Le registre 104 distingue la surveillance (1), la limite atteinte (2) et le retour forcé par le firmware (3). Antrack suspend le mouvement demandé en cas de retour forcé. Le stash f955e3d documente l’essai MOVE périodique à 1 s. Le réglage par défaut edge_only est conservé en attendant le banc.
+- Après validation sur banc, le suivi autorisé pourra rejoindre automatiquement le point d’attente. Waiting target s’affichera à l’arrivée et à l’arrêt avant de revenir à Tracking à la reprise effective. Stop annule ce cycle.
+evidence:
+- 466 tests passent sous Python 3.12.10.
+- Série simulée. Lecture FC03 des deux axes, décodage signé de CCW, validation du relevé complet, déconnexion pendant la lecture, retour forcé et priorité aux mouvements.
+- Qt Windows. Accès par Tools → Settings → Axis Parameters, lecture simulée avec deux versions de firmware et âge des valeurs. Les limites et les secteurs de la jauge basculent vers Axis puis vers les réglages locaux quand le relevé est indisponible.
+- Qt Windows. Before Tracking affiche la position d’attente et l’instant de reprise d’un passage simulé. Les tests couvrent notamment le passage nord, un long trajet sûr, le refus du raccourci interdit et l’azimut ambigu.
+- L’empreinte SHA-256 du settings.txt utilisateur est identique avant et après les essais.
+changed_files:
+- src/antrack/core/antenna/controller_qt.py
+- src/antrack/core/axis/axis_driver_backend.py
+- src/antrack/core/axis/axis_driver_constants.py
+- src/antrack/gui/axis_parameters_ui.py
+- src/antrack/gui/calibration_ui.py
+- src/antrack/gui/connection_ui.py
+- src/antrack/gui/settings_integration.py
+- src/antrack/gui/settings_ui.py
+- src/antrack/tracking/axis_limits.py
+- src/antrack/tracking/reacquisition.py
+- src/antrack/utils/settings_schema.py
+verification:
+  status: pass
+  checks:
+  - pytest 3.12
+  - Smoke Qt Windows et RS485 simulé
+  - Contrats SR
+next_action: Confirmer sur banc la lecture des butées 108 et 109 ainsi que le trajet, l’arrêt et la reprise avant de mettre en service le déplacement automatique. AN-PUBLISH peut avancer indépendamment.
+stop_reason: null

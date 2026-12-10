@@ -1,0 +1,763 @@
+version: '0.4'
+project: Antrack
+project_key: AN
+updated_at: '2026-12-09'
+lot_naming:
+  pattern: AN-<AREA>-<SEQ>
+  sequence_digits: 3
+autonomy_policy:
+  default_level: 1
+  max_lots_per_session: 3
+  max_repair_attempts_per_lot: 2
+  stop_on_gate_failure: true
+  require_human_validation_for:
+  - migration
+  - external_write
+  - dependency_change
+  - security_sensitive_change
+  - legal_fiscal_hr_or_medical_conclusion
+  - production_data_mutation
+autonomy_run:
+  enabled: false
+  approved_by_user_at: null
+  max_lots: 3
+  executable_statuses:
+  - repair
+  - reopened
+  - validated
+  stop_on:
+  - gate_failure
+  - human_validation_required
+  - migration
+  - dependency_change
+  - context_budget_risk
+status_values:
+- proposed
+- planned
+- validated
+- in_progress
+- done
+- user_testing
+- repair
+- reopened
+- blocked
+- deferred
+- superseded
+lots:
+- lot_id: AN-STATE-001
+  title: Python 3.12, sélection et Stop
+  status: user_testing
+  validated_request_ids:
+  - AN-BASE
+  - AN-STATE
+  objective: Aligner l’installation Python 3.12 et préserver les jauges après l’arrêt
+    du mouvement.
+  depends_on: []
+  required_sources:
+  - docs/prd/CODEX_PROMPT_NEXT_RELEASE_SR41.md
+  allowed_paths:
+  - pyproject.toml
+  - README.md
+  - src/antrack/tracking/tracking.py
+  - src/antrack/tracking/ephemeris_service.py
+  - src/antrack/gui/tracking_ui.py
+  - src/antrack/gui/connection_ui.py
+  - src/antrack/gui/ephemeris_qt.py
+  - src/antrack/threading_utils/thread_manager.py
+  - tests/
+  forbidden_paths:
+  - settings.txt
+  - src/data/
+  - logs/
+  - src/logs/
+  acceptance_criteria:
+  - Installation normale sous Python 3.12
+  - Cycles et démarrages périmés rejetés après Stop
+  - SET et erreur restent dynamiques
+  - Aucune pose d’une ancienne sélection appliquée
+  verification_commands:
+  - python -m pip install -e .[dev]
+  - python -m pytest -q
+  - Smoke Qt sur simulateur
+  stop_conditions:
+  - Changement de périmètre
+  - Mouvement réel non autorisé
+  - Données utilisateur en risque
+  design_evidence:
+    status: pass
+    code_read_required: true
+    confirmed_files_read:
+    - pyproject.toml
+    - src/antrack/tracking/tracking.py
+    - src/antrack/gui/tracking_ui.py
+    - src/antrack/tracking/ephemeris_service.py
+  notes:
+  - La validation logicielle est acquise. L’antenne et le SDR sont débranchés, recette
+    reportée sur demande.
+- lot_id: AN-LOG-001
+  title: Télémétrie et journal
+  status: done
+  validated_request_ids:
+  - AN-LOG
+  objective: Publier un état commun et préserver un historique horodaté.
+  depends_on:
+  - AN-STATE-001
+  required_sources:
+  - docs/prd/CODEX_PROMPT_NEXT_RELEASE_SR41.md
+  allowed_paths:
+  - src/antrack/core/
+  - src/antrack/gui/
+  - tests/
+  - README.md
+  - src/antrack/tracking/ephemeris_service.py
+  - src/antrack/tracking/tracking.py
+  forbidden_paths:
+  - settings.txt
+  - src/data/
+  - logs/
+  - src/logs/
+  acceptance_criteria:
+  - État courant et séquences d’historique JSONL cohérents pour les simulations d’antenne,
+    cible, commandes et scan.
+  - Collecte indépendante du disque et pertes signalées en cas de saturation ou d’erreur
+    d’écriture.
+  - Réutilisation du journal pour les jauges et des exports CSV existants.
+  verification_commands:
+  - python -m pytest -q
+  stop_conditions:
+  - Changement de périmètre
+  - Mouvement réel non autorisé
+  - Données utilisateur en risque
+  design_evidence:
+    status: pass
+    code_read_required: true
+    confirmed_files_read:
+    - src/antrack/core/data_storage.py
+    - src/antrack/core/antenna/controller_qt.py
+    - src/antrack/tracking/tracking_diagnostics.py
+    assumptions_remaining:
+    - Préciser les interfaces et la preuve du lot lors de sa préparation.
+  notes:
+  - Vérification logicielle terminée sous Python 3.12.10. La recette de suivi avec
+    le matériel reste dans AN-STATE.
+- lot_id: AN-REPLAY-001
+  title: Rejeu de sessions
+  status: done
+  validated_request_ids:
+  - AN-REPLAY
+  objective: Rejouer les sessions sans émission moteur ni flux live.
+  depends_on:
+  - AN-LOG-001
+  required_sources:
+  - docs/prd/CODEX_PROMPT_NEXT_RELEASE_SR41.md
+  allowed_paths:
+  - src/antrack/core/
+  - src/antrack/gui/
+  - tests/
+  - README.md
+  forbidden_paths:
+  - settings.txt
+  - src/data/
+  - logs/
+  - src/logs/
+  acceptance_criteria:
+  - Lecture, pause et navigation à un instant choisi dans un journal JSONL existant.
+  - Résultat déterministe par temps monotone enregistré, y compris après retour en
+    arrière.
+  - Aucune commande ni publication en direct. Le fichier de la session en cours est
+    exclu.
+  - Fenêtre Qt indépendante, vérifiée sur une session simulée et sur le journal utilisateur.
+  - Les jauges et le panneau de cible affichent la session en cours de rejeu. Fermer
+    le rejeu rétablit les dernières données du direct.
+  verification_commands:
+  - python -m pytest -q
+  - Smoke Qt sur session simulée
+  stop_conditions:
+  - Changement de périmètre
+  - Mouvement réel non autorisé
+  - Données utilisateur en risque
+  design_evidence:
+    status: pass
+    code_read_required: true
+    confirmed_files_read:
+    - src/antrack/tracking/tracking_diagnostics.py
+    - src/antrack/gui/diagnostics_ui.py
+    - src/antrack/core/telemetry.py
+    - src/antrack/gui/diagnostics_ui.py
+    assumptions_remaining:
+    - Préciser les interfaces et la preuve du lot lors de sa préparation.
+  notes:
+  - Validation Qt Windows sur le journal ISS puis IRIDIUM, 839 événements et 61,078
+    s.
+  - Aucun accès au matériel. Le journal ouvert par le direct est exclu du rejeu.
+- lot_id: AN-UI-001
+  title: Target, jauges et thème
+  status: done
+  validated_request_ids:
+  - AN-UI
+  objective: Livrer la sélection par groupe, les tuiles et la vue compacte.
+  depends_on:
+  - AN-STATE-001
+  required_sources:
+  - docs/prd/CODEX_PROMPT_NEXT_RELEASE_SR41.md
+  allowed_paths:
+  - src/antrack/gui/
+  - src/antrack/main.py
+  - src/antrack/tracking/
+  - tests/
+  forbidden_paths:
+  - settings.txt
+  - src/data/
+  - logs/
+  - src/logs/
+  acceptance_criteria:
+  - Sélection d’une cible depuis le tableau sans démarrer les moteurs.
+  - Outils de sélection, visibilité et événements cohérents avec les éphémérides disponibles.
+  - Tuiles Spacecraft et vue compacte horizontale avec retour à la vue complète.
+  - Thème SDRBridge sur les deux vues et jauges cohérentes pendant le rejeu.
+  - Calcul de navigation indépendant du pointage actif, avec tri et conservation des lignes valides.
+  - Favoris persistants et prévision géométrique des passages avec une plage allant jusqu’à 365 jours et une couverture UTC explicite.
+  verification_commands:
+  - python -m pytest -q
+  - Smoke Qt Windows hors matériel avec les éphémérides locales et le journal de référence
+  stop_conditions:
+  - Changement de périmètre
+  - Mouvement réel non autorisé
+  - Données utilisateur en risque
+  design_evidence:
+    status: pass
+    code_read_required: true
+    confirmed_files_read:
+    - src/antrack/gui/main_ui.py
+    - src/antrack/gui/tracking_ui.py
+    - src/antrack/gui/calibration_ui.py
+    - src/antrack/gui/widgets/multi_track_card.py
+    assumptions_remaining:
+    - L’occultation et l’horizon de l’observateur seront intégrés en passe 2.
+  notes:
+  - 336 tests sous Python 3.12.10. Recette Qt Windows de la correction avec les appareils débranchés et Horizons simulé.
+- lot_id: AN-CONFIG-001
+  title: Paramètres dans l’interface
+  status: done
+  validated_request_ids:
+  - AN-CONFIG
+  objective: Éditer et valider les réglages en conservant les configurations existantes.
+  depends_on:
+  - AN-UI-001
+  required_sources:
+  - docs/prd/CODEX_PROMPT_NEXT_RELEASE_SR41.md
+  allowed_paths:
+  - src/antrack/utils/
+  - src/antrack/gui/
+  - tests/
+  forbidden_paths:
+  - settings.txt
+  - src/data/
+  - logs/
+  - src/logs/
+  acceptance_criteria:
+  - Round-trip des réglages
+  - Clés inconnues préservées
+  - Configuration par lot et préférences Qt accessibles depuis Tools → Settings
+  - Les changements de connexion prennent effet à la prochaine connexion volontaire
+  - Les paramètres reconnus absents du fichier peuvent être renseignés depuis le GUI
+  verification_commands:
+  - python -m pytest -q
+  - Smoke Qt sur configuration temporaire
+  stop_conditions:
+  - Changement de périmètre
+  - Mouvement réel non autorisé
+  - Données utilisateur en risque
+  design_evidence:
+    status: pass
+    code_read_required: true
+    confirmed_files_read:
+    - src/antrack/utils/settings_loader.py
+    - src/antrack/utils/paths.py
+    - src/antrack/gui/connection_ui.py
+    - src/antrack/gui/widgets/noise_measurement.py
+    assumptions_remaining:
+    - Connexion et SDR physiques en attente de raccordement.
+- lot_id: AN-VIS-001
+  title: Horizon par observateur et aperçu avant suivi
+  status: done
+  validated_request_ids:
+  - AN-VIS
+  objective: Prévoir la visibilité à partir du masque du site et estimer la faisabilité mécanique d’un passage.
+  depends_on:
+  - AN-CONFIG-001
+  required_sources:
+  - docs/prd/CODEX_PROMPT_NEXT_RELEASE_SR41.md
+  allowed_paths:
+  - src/antrack/gui/
+  - src/antrack/tracking/
+  - src/antrack/utils/
+  - tests/
+  forbidden_paths:
+  - src/data/
+  - logs/
+  - src/logs/
+  acceptance_criteria:
+  - L’éditeur accepte des points, le collage et l’import de profils. Le secteur non mesuré et la nature des estimations Lady Heather sont indiqués.
+  - Le masque ajuste visibilité, AOS, LOS, durée et prochain événement sans changer la position géométrique de la cible.
+  - Pass Preview affiche le profil du site et Before Tracking détaille les fenêtres mécaniques et leurs interruptions.
+  - La prévision d’un autre site est indépendante de l’observateur actif et des commandes de l’antenne.
+  verification_commands:
+  - python -m pytest -q
+  - Smoke Qt Windows sur réglages et données temporaires
+  stop_conditions:
+  - Mouvement réel non autorisé
+  - Données utilisateur en risque
+  design_evidence:
+    status: pass
+    code_read_required: true
+    confirmed_files_read:
+    - src/antrack/gui/calibration_ui.py
+    - src/antrack/gui/widgets/calibration.py
+    - src/antrack/tracking/observer.py
+    - src/antrack/tracking/pass_predictions.py
+    - src/antrack/tracking/motion_constraints.py
+    assumptions_remaining:
+    - Estimation mécanique avec limites locales et une course AZ d’un tour. Les limites réelles et le repositionnement relèvent d’AN-AXIS.
+    - Calcul des occultations à livrer dans AN-EPH.
+- lot_id: AN-EPH-001
+  title: Trajectoires topocentriques et occultations des sondes
+  status: done
+  validated_request_ids:
+  - AN-EPH
+  objective: Prévoir l’occultation des orbiteurs et améliorer la précision topocentrique durant un survol.
+  depends_on:
+  - AN-VIS-001
+  required_sources:
+  - docs/prd/CODEX_PROMPT_NEXT_RELEASE_SR41.md
+  allowed_paths:
+  - src/antrack/gui/
+  - src/antrack/tracking/
+  - src/antrack/utils/
+  - tests/
+  forbidden_paths:
+  - settings.txt
+  - src/data/
+  - logs/
+  - src/logs/
+  acceptance_criteria:
+  - Les requêtes Horizons sont préparées hors de la boucle Qt et du pointage.
+  - L’occultation sépare le transit devant le corps des états occulté et indéterminé. Les transitions disposent d’une borne temporelle.
+  - La fenêtre facultative de trajectoire topocentrique est datée, liée au site, interpolée localement et comparée à une référence plus fine.
+  - La lecture SPICE locale utilise un observateur topocentrique et le temps de propagation si les noyaux couvrent la sonde et le corps.
+  verification_commands:
+  - python -m pytest -q
+  - Smoke Qt Windows simulé et vérification des données publiques JPL
+  stop_conditions:
+  - Mouvement réel non autorisé
+  - Données utilisateur en risque
+  design_evidence:
+    status: pass
+    code_read_required: true
+    confirmed_files_read:
+    - src/antrack/tracking/horizons.py
+    - src/antrack/tracking/spacecrafts.py
+    - src/antrack/tracking/ephemeris_service.py
+    - src/antrack/gui/calibration_ui.py
+    assumptions_remaining:
+    - Les transitions Horizons sont bornées à la minute. Une occultation rasante plus courte peut échapper à l’échantillonnage.
+    - Les noyaux de mission locaux doivent couvrir le corps et la sonde. Le test SPICE du dépôt utilise un noyau synthétique.
+- lot_id: AN-AXIS-001
+  title: Configuration Axis et anticipation du repositionnement
+  status: user_testing
+  validated_request_ids:
+  - AN-AXIS
+  objective: Relire les registres confirmés et prévoir un trajet d’attente et de reprise dans la course mécanique.
+  depends_on:
+  - AN-VIS-001
+  - AN-EPH-001
+  required_sources:
+  - docs/prd/CODEX_PROMPT_NEXT_RELEASE_SR41.md
+  allowed_paths:
+  - src/antrack/core/axis/
+  - src/antrack/core/antenna/
+  - src/antrack/gui/
+  - src/antrack/tracking/
+  - src/antrack/utils/
+  - tests/
+  forbidden_paths:
+  - settings.txt
+  - src/data/
+  - logs/
+  - src/logs/
+  acceptance_criteria:
+  - Tableau par axe avec firmware, valeur, unité, provenance et âge.
+  - Lecture de la plage confirmée sur simulateur série. Les ordres moteur gardent la priorité.
+  - Butées 108 et 109 décodées sur chaque axe. Les limites Axis valides s’appliquent au suivi, au positionnement et à l’aperçu. Les réglages locaux prennent le relais si la lecture est indisponible.
+  - Calcul du trajet entier, de l’attente et de la reprise depuis une position non ambiguë et des limites connues.
+  - Affichage des motifs d’attente pour les sources, positions et trajets incertains.
+  - Après validation du trajet, de l’arrêt et de la reprise sur banc, déplacement automatique vers le point d’attente pendant un suivi autorisé. Affichage de Waiting target à l’arrêt jusqu’à la reprise. Stop annule l’attente et la reprise.
+  verification_commands:
+  - python -m pytest -q
+  - Smoke Qt Windows avec contrôleur simulé
+  stop_conditions:
+  - Mouvement réel non autorisé
+  - Registre de limites et unités du firmware non confirmés
+  design_evidence:
+    status: pass
+    code_read_required: true
+    confirmed_files_read:
+    - src/antrack/core/axis/axis_driver_constants.py
+    - src/antrack/core/axis/axis_driver_backend.py
+    - src/antrack/core/antenna/operational_status.py
+    - src/antrack/core/antenna/controller_qt.py
+    - src/antrack/tracking/motion_constraints.py
+    assumptions_remaining:
+    - Registres 108 et 109 raccordés selon le protocole fourni par Philippe. Lire les valeurs du matériel et confirmer la course correspondante sur banc.
+    - La planification est validée en simulation. Les garanties du trajet et de l’arrêt sur le banc restent à confirmer avant exécution automatique.
+- lot_id: AN-PUBLISH-001
+  title: Facteur Doppler et serveur de pointage
+  status: user_testing
+  validated_request_ids:
+  - AN-PUBLISH
+  objective: Calculer le facteur Doppler descendant et diffuser les instantanés du journal live aux logiciels SDR.
+  depends_on:
+  - AN-REPLAY-001
+  - AN-EPH-001
+  required_sources:
+  - docs/prd/CODEX_PROMPT_NEXT_RELEASE_SR41.md
+  - docs/POINTING_PROTOCOL.md
+  allowed_paths:
+  - src/antrack/core/
+  - src/antrack/gui/
+  - src/antrack/tracking/
+  - src/antrack/utils/
+  - tests/
+  - scripts/pointing_client.py
+  - docs/POINTING_PROTOCOL.md
+  - README.md
+  forbidden_paths:
+  - settings.txt
+  - src/data/
+  - logs/
+  - src/logs/
+  acceptance_criteria:
+  - Facteur descendant en approche et éloignement, référencé à la station et horodaté. Les termes planète et sonde exigent un calcul cohérent sur la même ligne de visée.
+  - TCP et JSON Lines UTF-8 versionné en lecture seule, désactivé par défaut. Clients bornés, pas de blocage du suivi et rejet des données périmées.
+  - Simulations identifiées, rejeu hors flux live, distances et états d’horizon et d’occultation documentés.
+  - Activation depuis les réglages, état du serveur visible et client de référence documenté.
+  verification_commands:
+  - python -m pytest -q
+  - Smoke Qt Windows et client TCP sur boucle locale
+  stop_conditions:
+  - Mouvement réel non autorisé
+  - Corruption des données utilisateur
+  design_evidence:
+    status: pass
+    code_read_required: true
+    confirmed_files_read:
+    - src/antrack/core/telemetry.py
+    - src/antrack/gui/tracking_ui.py
+    - src/antrack/gui/connection_ui.py
+    - src/antrack/tracking/ephemeris_service.py
+    - src/antrack/tracking/horizons_precision.py
+    assumptions_remaining:
+    - La séparation planète et sonde dépend de la couverture des noyaux locaux. Horizons topocentrique fournit le total seul.
+    - La correction de fréquence de bout en bout reste à valider dans le logiciel récepteur et avec une antenne connectée.
+- lot_id: AN-TIME-001
+  title: Mesure NTP et synchronisation horaire Windows
+  status: user_testing
+  validated_request_ids:
+  - AN-TIME
+  objective: Mesurer l’écart horaire du PC et permettre une correction Windows explicite, bornée et journalisée.
+  depends_on:
+  - AN-LOG-001
+  - AN-CONFIG-001
+  - AN-EPH-001
+  required_sources:
+  - docs/prd/CODEX_PROMPT_NEXT_RELEASE_SR41.md
+  - README.md
+  allowed_paths:
+  - src/antrack/core/
+  - src/antrack/gui/
+  - src/antrack/tracking/
+  - src/antrack/utils/
+  - src/antrack/main.py
+  - README.md
+  - tests/
+  forbidden_paths:
+  - settings.txt
+  - src/data/
+  - logs/
+  - src/logs/
+  acceptance_criteria:
+  - Activation globale et choix des serveurs individuels. Une désactivation annule les mesures et corrections en cours.
+  - Mesure signée et fraîche en SNTP, avec délais, refus explicites, modes de mesure et historique exportable.
+  - Correction native bornée aux états compatibles avec le suivi et le scan. Windows Time reste l’autorité sur un poste administré.
+  - Invalidation des calculs temporels périmés après un saut. Les journaux conservent les temps monotones et UTC.
+  - Protocoles optionnels et statut du serveur LAN testés en boucle locale. Démarrage de session, affichage réduit et icône configurables.
+  verification_commands:
+  - python -m pytest -q
+  - Qt Windows avec serveur SNTP en boucle locale et correction simulée
+  stop_conditions:
+  - Modification de l’horloge réelle non autorisée
+  - Autorité Windows Time ou stratégie de domaine active
+  design_evidence:
+    status: pass
+    code_read_required: true
+    confirmed_files_read:
+    - src/antrack/gui/time_ui.py
+    - src/antrack/tracking/ephemeris_service.py
+    - src/antrack/gui/settings_ui.py
+    - src/antrack/gui/main_ui.py
+    assumptions_remaining:
+    - La correction réelle doit être qualifiée sur un Windows isolé avec le privilège requis.
+    - La qualification du démarrage à la connexion et de la désinstallation relève aussi d’AN-SETUP. Sans session ouverte, Windows Time peut rester l’autorité.
+- lot_id: AN-IQ-001
+  title: Sources IQ Soapy, SDRBridge et simulation
+  status: user_testing
+  validated_request_ids:
+  - AN-IQ
+  objective: Alimenter le spectre, le waterfall et le Noise Monitor avec la source IQ choisie.
+  depends_on:
+  - AN-LOG-001
+  - AN-CONFIG-001
+  required_sources:
+  - docs/prd/CODEX_PROMPT_NEXT_RELEASE_SR41.md
+  - README.md
+  allowed_paths:
+  - src/antrack/core/instruments/
+  - src/antrack/gui/
+  - src/antrack/utils/
+  - README.md
+  - tests/
+  forbidden_paths:
+  - settings.txt
+  - src/data/
+  - logs/
+  - src/logs/
+  acceptance_criteria:
+  - Les sources Soapy, SDRBridge UDP et Simulation ont un chemin d’analyse commun et un seul lecteur actif.
+  - Les datagrammes SDBU v2 CF32 et CS16 se décodent et conservent index, séquence, epoch, révision RF et domaine de temps.
+  - Les pertes, réordonnancements, ruptures et changements RF sont détectés. Le traitement repart sur des échantillons contigus.
+  - La source distante fournit la fréquence centrale et le taux d’échantillonnage. Les affichages locaux fonctionnent en dBFS et signalent le rejeu.
+  - Le scan de précision exige une fraîcheur IQ démontrée. Le spectre et le Noise Monitor restent utilisables avec la source UDP.
+  verification_commands:
+  - python -m pytest -q
+  - SDRBridge SDBU v2 et Antrack sur boucle locale Windows
+  stop_conditions:
+  - Modification des réglages SDRBridge utilisateur pendant les essais
+  - Mouvement réel non autorisé
+  design_evidence:
+    status: pass
+    code_read_required: true
+    confirmed_files_read:
+    - src/antrack/core/instruments/sdr_client.py
+    - src/antrack/gui/instruments/sdr_ui.py
+    - src/antrack/gui/noise_measurement_ui.py
+    - src/antrack/gui/scan_ui.py
+    assumptions_remaining:
+    - La source Soapy physique et sa distribution Windows restent à qualifier sur le matériel.
+    - La fraîcheur d’acquisition après stabilisation relève de la recette AN-SCAN. Les horodatages de rejeu ou de réception UDP ne suffisent pas.
+- lot_id: AN-SCAN-001
+  title: Stabilisation de l’antenne et acquisition IQ par point
+  status: user_testing
+  validated_request_ids:
+  - AN-SCAN
+  objective: Mesurer la puissance ou le SNR sur des échantillons IQ frais et distincts après stabilisation de chaque point.
+  depends_on:
+  - AN-IQ-001
+  - AN-AXIS-001
+  required_sources:
+  - docs/prd/CODEX_PROMPT_NEXT_RELEASE_SR41.md
+  - README.md
+  allowed_paths:
+  - src/antrack/core/instruments/
+  - src/antrack/gui/
+  - src/antrack/tracking/scan_session.py
+  - src/antrack/utils/settings_schema.py
+  - README.md
+  - tests/
+  forbidden_paths:
+  - settings.txt
+  - src/data/
+  - logs/
+  - src/logs/
+  acceptance_criteria:
+  - Le scan confirme la stabilité à partir de positions distinctes et fraîches avant de démarrer une nouvelle intégration.
+  - Le mode Current Position utilise une position d’antenne fraîche pour centrer le scan.
+  - La puissance et le SNR utilisent des FFT complètes issues d’IQ contigus acquis pendant la fenêtre du point.
+  - Les paramètres d’analyse sont figés. Une rupture de flux ou un écart de position invalide le point.
+  - Un arrêt nettoie l’offset temporaire et écarte les commandes et mesures tardives de la session.
+  - Le spectre reste disponible pour les sources dont la fraîcheur d’acquisition est indémontrable.
+  - Noise avg. accepte zéro et le temps d’intégration du scan se règle indépendamment.
+  verification_commands:
+  - python -m pytest -q
+  - Recette Qt Windows sur IQ et position d’antenne simulés
+  stop_conditions:
+  - Mouvement réel non autorisé
+  - Altération des réglages ou des données utilisateur
+  design_evidence:
+    status: pass
+    code_read_required: true
+    confirmed_files_read:
+    - src/antrack/core/instruments/sdr_client.py
+    - src/antrack/core/instruments/iq_sources.py
+    - src/antrack/tracking/scan_session.py
+    - src/antrack/gui/scan_ui.py
+    - src/antrack/gui/instruments/sdr_ui.py
+    assumptions_remaining:
+    - Le matériel et le temps d’acquisition SDR physique doivent être qualifiés sur banc.
+- lot_id: AN-PEAK-001
+  title: Raffinement GRID, estimation de pic et offsets
+  status: user_testing
+  validated_request_ids:
+  - AN-PEAK
+  objective: Affiner le pic du scan à partir de mesures fraîches et identifier clairement l’offset demandé et le suivi.
+  depends_on:
+  - AN-SCAN-001
+  required_sources:
+  - docs/prd/CODEX_PROMPT_NEXT_RELEASE_SR41.md
+  - README.md
+  allowed_paths:
+  - src/antrack/tracking/scan_session.py
+  - src/antrack/tracking/scan_grid.py
+  - src/antrack/tracking/scan_cross.py
+  - src/antrack/tracking/scan_peak.py
+  - src/antrack/tracking/scan_results.py
+  - src/antrack/gui/
+  - tests/
+  - README.md
+  forbidden_paths:
+  - settings.txt
+  - src/data/
+  - logs/
+  - src/logs/
+  acceptance_criteria:
+  - GRID garde la carte mesurée en 2D et acquiert une coupe EL à l’azimut du pic. Le décalage AZ est conservé sur cible mobile.
+  - Les deux coupes de CROSS utilisent des ajustements 1D. Le fit GRID 2D s’appuie sur des mesures autour du pic.
+  - Les résultats indiquent la qualité du fit. Un sommet ambigu ou en bordure conserve le meilleur point mesuré.
+  - La carte interpolée indique les points acquis et laisse les zones insuffisamment mesurées vides.
+  - Les jauges séparent la référence, la position réelle, l’offset demandé, l’écart à la cible et le résidu à la commande.
+  - L’application et la sauvegarde de la calibration solaire restent à décider avec l’utilisateur.
+  verification_commands:
+  - python -m pytest -q
+  - Recette Qt Windows avec carte GRID et jauges sur coordonnées et IQ simulés
+  stop_conditions:
+  - Mouvement réel non autorisé
+  - Modification des réglages de calibration utilisateur
+  design_evidence:
+    status: pass
+    code_read_required: true
+    confirmed_files_read:
+    - src/antrack/tracking/scan_session.py
+    - src/antrack/tracking/scan_peak.py
+    - src/antrack/tracking/scan_results.py
+    - src/antrack/gui/scan_ui.py
+    - src/antrack/gui/tracking_ui.py
+    - src/antrack/gui/widgets/angle_gauge_widget.py
+    assumptions_remaining:
+    - Le comportement avec les lobes et le bruit du banc RF reste à qualifier.
+- lot_id: AN-MOTION-001
+  title: Diagnostic de mouvement en direct et en rejeu
+  status: user_testing
+  validated_request_ids:
+  - AN-MOTION
+  - AN-PEAK
+  objective: Analyser les mouvements et les scans RF depuis le journal et sauvegarder les résultats solaires.
+  depends_on:
+  - AN-LOG-001
+  - AN-REPLAY-001
+  - AN-PEAK-001
+  required_sources:
+  - docs/prd/CODEX_PROMPT_NEXT_RELEASE_SR41.md
+  - docs/CURRENT_STATE.md
+  allowed_paths:
+  - src/antrack/core/
+  - src/antrack/tracking/
+  - src/antrack/gui/
+  - tests/
+  - README.md
+  forbidden_paths:
+  - settings.txt
+  - src/data/
+  - logs/
+  - src/logs/
+  acceptance_criteria:
+  - Positions, consignes, vitesses, écarts et ordres utilisent le même axe temporel monotone en direct et en rejeu.
+  - Les vitesses en degrés par seconde restent distinctes des réglages de vitesse du contrôleur. Les données manquantes restent visibles.
+  - Les seuils d’observation, les dépassements, le temps de stabilisation et la répétabilité sont explicites.
+  - Chaque point de scan garde son identité, sa position, son approche observée et les preuves temporelles et quantitatives de l’acquisition IQ.
+  - L’analyse RF indique les effets identifiables, la couverture et les observations manquantes. Les scans simulés restent exclus des estimations physiques.
+  - Le résultat solaire peut être sauvegardé avec ses mesures. La correction 3D est reportée à une décision ultérieure.
+  verification_commands:
+  - python -m pytest -q
+  - Recette Qt Windows du diagnostic en direct, du rejeu et de l’export solaire simulés
+  stop_conditions:
+  - Mouvement réel non autorisé
+  - Modification des paramètres de calibration pendant les essais
+  design_evidence:
+    status: pass
+    code_read_required: true
+    confirmed_files_read:
+    - src/antrack/core/telemetry.py
+    - src/antrack/core/replay.py
+    - src/antrack/core/antenna/controller_qt.py
+    - src/antrack/tracking/positioning.py
+    - src/antrack/gui/scan_ui.py
+    - src/antrack/gui/main_ui.py
+    assumptions_remaining:
+    - Les mesures matérielles et la couverture RF multi-session restent nécessaires pour qualifier un modèle de correction.
+- lot_id: AN-SETUP-001
+  title: Installateur Windows x64 et migration de données
+  status: user_testing
+  validated_request_ids:
+  - AN-SETUP
+  objective: Produire Setup.exe et vérifier le chargement des composants et la conservation des données utilisateur.
+  depends_on:
+  - AN-CONFIG-001
+  - AN-TIME-001
+  - AN-IQ-001
+  - AN-MOTION-001
+  required_sources:
+  - docs/prd/CODEX_PROMPT_NEXT_RELEASE_SR41.md
+  - packaging/README.md
+  allowed_paths:
+  - packaging/
+  - src/antrack/main.py
+  - src/antrack/app_info.py
+  - src/antrack/installation_check.py
+  - src/antrack/utils/
+  - src/antrack/core/instruments/
+  - src/antrack/gui/favorites.py
+  - src/antrack/gui/settings_ui.py
+  - src/antrack/gui/widgets/noise_measurement.py
+  - tests/
+  - pyproject.toml
+  - README.md
+  - build/
+  - dist/
+  forbidden_paths:
+  - settings.txt
+  - src/data/
+  - src/logs/
+  - logs/
+  acceptance_criteria:
+  - Setup contient Python 3.12, Qt et les données de démarrage validées. Le build fixe les versions et produit des empreintes.
+  - Le runtime Soapy privé fixe la version du cœur et l’ABI. L’API officielle SDRplay reste un prérequis séparé.
+  - Le profil utilisateur reste hors du répertoire des binaires et survit à la mise à jour et à la désinstallation.
+  - L’import explicite depuis une copie 2.1.1 préserve la source et les fichiers existants dans le profil cible.
+  verification_commands:
+  - python -m pytest -q
+  - Recette isolée Setup avec installation, import, mise à jour et désinstallation
+  - Antrack.exe --verify-install --report check.json
+  stop_conditions:
+  - Modification d’un profil réel pendant les essais
+  - Redistribution involontaire de l’API propriétaire SDRplay
+  design_evidence:
+    status: pass
+    code_read_required: true
+    confirmed_files_read:
+    - pyproject.toml
+    - src/antrack/main.py
+    - src/antrack/utils/paths.py
+    - src/antrack/core/instruments/soapy_runtime.py
+    - packaging/build_windows.py
+    - packaging/antrack.iss
+    assumptions_remaining:
+    - La recette sur Windows vierge et la qualification des périphériques restent au lot AN-RELEASE.

@@ -62,6 +62,12 @@ class AntennaTelemetry:
     status_update_timestamp: Optional[float] = None
     signal: Optional[int] = None
     last_update_monotonic: Optional[float] = None
+    position_sample_monotonic: Optional[float] = None
+    position_sample_timestamp: Optional[float] = None
+
+    def stamp_position_sample(self, monotonic_time: float | None, unix_time: float | None) -> None:
+        self.position_sample_monotonic = monotonic_time
+        self.position_sample_timestamp = unix_time
 
     def to_dict(self) -> dict:
         return {
@@ -85,6 +91,8 @@ class AntennaTelemetry:
             "status_update_timestamp": self.status_update_timestamp,
             "signal": self.signal,
             "last_update_monotonic": self.last_update_monotonic,
+            "position_sample_monotonic": self.position_sample_monotonic,
+            "position_sample_timestamp": self.position_sample_timestamp,
         }
 
 

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import configparser
 import math
 
 import numpy as np
 
-from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtCore import QSignalBlocker, Qt, QTimer
 from PyQt5.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -35,11 +36,12 @@ from antrack.gui.widgets.level_meter import LevelMeterWidget
 from antrack.gui.widgets.spectrum_plot import SpectrumPlotWidget
 from antrack.gui.widgets.waterfall_plot import WaterfallPlotWidget
 from antrack.tools.gain_table import clamp_lna_state, lna_attenuation_db, max_lna_state_for_frequency
-from antrack.utils.settings_loader import update_and_persist_setting
+from antrack.utils.settings_loader import SettingsConflictError, update_and_persist_setting
 
 
 SMOOTHING_OPTIONS = ["Off", "Light", "Medium", "Strong"]
 SDR_HARDWARE_MAX_FREQ_HZ = 2_000_000_000.0
+_SDR_INPUTS = (("Soapy direct", "soapy"), ("SDRBridge UDP", "sdrbridge_udp"), ("Simulation", "simulation"))
 
 
 def _load_sdr_runtime():
@@ -84,6 +86,11 @@ class SdrUiMixin:
         self._sdr_last_view_center_hz = None
         self._sdr_last_view_sample_rate_hz = None
         self._sdr_display_offset_hz = 0.0
+        self._sdr_source_mode = "soapy"
+        self._sdr_remote_rf = False
+        self._sdr_full_scale = False
+        self._sdr_udp_receiving = False
+        self._sdr_input_identity = None
 
         cfg = self._sdr_settings()
         self._sdr_view_mode = str(cfg.get("view_mode", "center")).strip().lower()
@@ -96,7 +103,7 @@ class SdrUiMixin:
         if self._sdr_level_unit not in {"dbm", "db_per_hz", "s_meter"}:
             self._sdr_level_unit = "dbm"
         self._sdr_snr_mode = "absolute"
-        self._sdr_snr_integration_s = self._coerce_float(cfg.get("snr_integration_s", 2.0), 2.0, minimum=0.1)
+        self._sdr_snr_integration_s = self._coerce_float(cfg.get("snr_integration_s", 2.0), 2.0, minimum=0.0)
         self._sdr_relative_scale_mode = str(cfg.get("relative_scale_mode", "full")).strip().lower()
         if self._sdr_relative_scale_mode not in {"full", "5db", "1db"}:
             self._sdr_relative_scale_mode = "full"
@@ -117,6 +124,24 @@ class SdrUiMixin:
         controls_layout = QVBoxLayout(controls_widget)
         controls_layout.setContentsMargins(0, 0, 0, 0)
         controls_layout.setSpacing(8)
+
+        input_row = QHBoxLayout()
+        input_row.addWidget(QLabel("IQ input", controls_widget))
+        self.sdr_input_combo = QComboBox(controls_widget)
+        for label, mode in _SDR_INPUTS:
+            self.sdr_input_combo.addItem(label, mode)
+        input_row.addWidget(self.sdr_input_combo)
+        self.sdr_udp_settings_button = QPushButton("UDP settings…", controls_widget)
+        self.sdr_udp_settings_button.clicked.connect(self._show_sdr_udp_settings)
+        input_row.addWidget(self.sdr_udp_settings_button)
+        self.sdr_input_status = QLabel(controls_widget)
+        self.sdr_input_status.setTextFormat(Qt.PlainText)
+        self.sdr_input_status.setWordWrap(True)
+        input_row.addWidget(self.sdr_input_status, 1)
+        controls_layout.addLayout(input_row)
+        self._sdr_input_timer = QTimer(container)
+        self._sdr_input_timer.setInterval(500)
+        self._sdr_input_timer.timeout.connect(self._poll_sdr_input_status)
 
         self.sdr_source_combo = QComboBox(controls_widget)
         self.sdr_sample_rate_combo = QComboBox(controls_widget)
@@ -184,9 +209,10 @@ class SdrUiMixin:
         self.sdr_relative_scale_button.setMinimumWidth(56)
         self.sdr_snr_average_spin = QDoubleSpinBox(controls_widget)
         self.sdr_snr_average_spin.setDecimals(1)
-        self.sdr_snr_average_spin.setRange(0.1, 30.0)
+        self.sdr_snr_average_spin.setRange(0.0, 30.0)
         self.sdr_snr_average_spin.setSingleStep(0.1)
         self.sdr_snr_average_spin.setSuffix(" s")
+        self.sdr_snr_average_spin.setToolTip("0 s uses the latest FFT for the noise display without time averaging.")
         self.sdr_level_meter = LevelMeterWidget(controls_widget)
         self.sdr_level_meter.set_unit(self._sdr_level_unit)
         self.sdr_display_fps_label = QLabel("FPS: -", controls_widget)
@@ -233,7 +259,7 @@ class SdrUiMixin:
         source_layout.setContentsMargins(8, 10, 8, 8)
         source_layout.setHorizontalSpacing(8)
         source_layout.setVerticalSpacing(6)
-        source_layout.addWidget(QLabel("Source", source_tab), 0, 0)
+        source_layout.addWidget(QLabel("Device", source_tab), 0, 0)
         source_layout.addWidget(self.sdr_source_combo, 0, 1)
         source_layout.addWidget(QLabel("Sampling", source_tab), 0, 2)
         source_layout.addWidget(self.sdr_sample_rate_combo, 0, 3)
@@ -384,6 +410,7 @@ class SdrUiMixin:
         self.sdr_client.error.connect(lambda message: self.status_bar.showMessage(f"SDR: {message}", 5000))
         self.sdr_client.perf_updated.connect(self._on_sdr_perf_updated)
         self.sdr_client.settings_changed.connect(self._refresh_sdr_controls)
+        self.sdr_client.data_reset.connect(self._on_sdr_data_reset)
         self.sdr_client.started.connect(self._refresh_sdr_run_buttons)
         self.sdr_client.stopped.connect(self._refresh_sdr_run_buttons)
         self.sdr_client.started.connect(self._schedule_sdr_snr_display_update)
@@ -391,6 +418,7 @@ class SdrUiMixin:
         self.sdr_client.started.connect(self._on_sdr_started_refresh_level_meter)
 
         self.sdr_run_toggle_button.clicked.connect(self._on_sdr_run_toggle_clicked)
+        self.sdr_input_combo.currentIndexChanged.connect(self._on_sdr_input_changed)
         self.sdr_source_combo.currentIndexChanged.connect(self._on_sdr_source_changed)
         self.sdr_sample_rate_combo.currentIndexChanged.connect(self._on_sdr_sample_rate_changed)
         self.sdr_antenna_combo.currentTextChanged.connect(self._on_sdr_antenna_changed)
@@ -427,7 +455,7 @@ class SdrUiMixin:
         self._refresh_sdr_controls(self.sdr_client.snapshot_state())
         self._refresh_sdr_run_buttons()
         if self.sdr_auto_table_check.isChecked():
-            self._apply_auto_gain_profile()
+            self._apply_auto_gain_profile(persist=False)
         if self._sdr_snr_mode == "relative":
             self._capture_sdr_relative_reference()
         QTimer.singleShot(0, self._schedule_sdr_snr_display_update)
@@ -439,8 +467,23 @@ class SdrUiMixin:
             if widget is not None:
                 widget.deleteLater()
 
+    def _on_sdr_data_reset(self) -> None:
+        self.sdr_spectrum_plot.clear_plot()
+        self.sdr_waterfall_plot.clear_plot()
+        self._sdr_last_absolute_metrics = None
+        self._sdr_snr_reference_db = None
+        self._sdr_snr_reference_per_bin_db = None
+        noise = getattr(self, "noise_measurement_widget", None)
+        if noise is not None:
+            noise.clear_measurement()
+        self._schedule_sdr_snr_display_update()
+
     def _persist_sdr_value(self, key: str, value) -> None:
-        update_and_persist_setting(self.settings, "SDR", key, value)
+        try:
+            update_and_persist_setting(self.settings, "SDR", key, value)
+        except (SettingsConflictError, configparser.Error, OSError, ValueError) as exc:
+            self.logger.warning("Could not save SDR setting %s (%s)", key, type(exc).__name__)
+            self.status_bar.showMessage(f"Could not save SDR setting {key}.", 5000)
 
     def _sdr_settings(self) -> dict:
         if not isinstance(self.settings, dict):
@@ -478,8 +521,37 @@ class SdrUiMixin:
             )
         finally:
             self.sdr_run_toggle_button.blockSignals(False)
+        if self._sdr_source_mode == "sdrbridge_udp" and running:
+            if not self._sdr_input_timer.isActive():
+                self._sdr_input_timer.start()
+        else:
+            self._sdr_input_timer.stop()
+        if self._sdr_source_mode == "sdrbridge_udp":
+            self._poll_sdr_input_status()
 
     def _refresh_sdr_controls(self, snapshot: dict) -> None:
+        self._sdr_source_mode = str(snapshot.get("source_mode", "soapy"))
+        self._sdr_remote_rf = bool(snapshot.get("rf_control_remote", False))
+        self._sdr_full_scale = self._sdr_source_mode != "soapy" or snapshot.get("mode") == "dummy"
+        metadata = snapshot.get("udp_metadata") or {}
+        identity = (
+            self._sdr_source_mode, self._sdr_full_scale, metadata.get("stream_id"),
+            metadata.get("epoch"), metadata.get("rf_revision"),
+        )
+        if identity != self._sdr_input_identity:
+            self._sdr_input_identity = identity
+            self._sdr_freq_timer.stop()
+            self._pending_sdr_freq_mhz = None
+            self._sdr_snr_reference_db = None
+            self._sdr_snr_reference_per_bin_db = None
+            self._sdr_last_absolute_metrics = None
+            noise = getattr(self, "noise_measurement_widget", None)
+            if noise is not None:
+                noise.reset_source(absolute_unit="dBFS" if self._sdr_full_scale else "dB")
+        with QSignalBlocker(self.sdr_input_combo):
+            self.sdr_input_combo.setCurrentIndex(max(0, self.sdr_input_combo.findData(self._sdr_source_mode)))
+        self.sdr_udp_settings_button.setVisible(self._sdr_remote_rf)
+        self._refresh_sdr_input_status(snapshot)
         self._populate_source_combo(snapshot)
         self._populate_antenna_combo(snapshot)
         self._populate_sample_rate_combo(snapshot)
@@ -490,6 +562,7 @@ class SdrUiMixin:
         self._populate_power_unit_combo()
         self._populate_view_mode_combo()
         self._populate_if_mode_combo(snapshot)
+        self.sdr_level_meter.set_power_reference(self._sdr_full_scale)
         self.sdr_level_meter.set_unit(self._sdr_level_unit)
 
         try:
@@ -563,7 +636,7 @@ class SdrUiMixin:
         self._set_slider_value(self.sdr_rf_gain_slider, int(snapshot.get("rf_gain", 0)))
         self._update_gain_labels()
         self._update_gain_controls_enabled()
-        self.sdr_bias_tee_check.setEnabled(self.sdr_antenna_combo.currentText() == "Antenna B")
+        self._update_sdr_input_controls()
         self.sdr_auto_gain_dialog.widget.set_current_frequency(float(snapshot.get("center_freq_hz", 137_000_000.0)))
         self.sdr_spectrum_plot.set_max_selection_bandwidth_hz(sample_rate_hz * 0.5)
         self.sdr_spectrum_plot.set_receiver_selection(
@@ -615,6 +688,100 @@ class SdrUiMixin:
                 pass
         finally:
             self.sdr_source_combo.blockSignals(False)
+
+    def _update_sdr_input_controls(self) -> None:
+        local_device = self._sdr_source_mode == "soapy"
+        for widget in (
+            self.sdr_source_combo, self.sdr_antenna_combo, self.sdr_if_mode_combo,
+            self.sdr_auto_table_check, self.sdr_auto_table_button,
+            self.sdr_fm_notch_check, self.sdr_dab_notch_check, self.sdr_ppm_spin,
+        ):
+            widget.setEnabled(local_device)
+        self.sdr_bias_tee_check.setEnabled(local_device and self.sdr_antenna_combo.currentText() == "Antenna B")
+        self.sdr_sample_rate_combo.setEnabled(not self._sdr_remote_rf)
+        self.sdr_frequency_control.setEnabled(not self._sdr_remote_rf)
+
+    def _refresh_sdr_input_status(self, snapshot: dict) -> None:
+        if self._sdr_remote_rf:
+            receiving = bool(snapshot.get("udp_connected", False))
+            if receiving != self._sdr_udp_receiving:
+                self._sdr_udp_receiving = receiving
+                if not receiving:
+                    self._sdr_last_absolute_metrics = None
+                    noise = getattr(self, "noise_measurement_widget", None)
+                    if noise is not None:
+                        noise.clear_measurement()
+                self._schedule_sdr_snr_display_update()
+            host = snapshot.get("udp_bind_host") or "127.0.0.1"
+            port = snapshot.get("udp_bind_port") or 7355
+            endpoint = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+            labels = {
+                "stopped": "Stopped", "waiting": "Waiting for IQ", "receiving": "Receiving IQ",
+                "interrupted": "Stream interrupted", "error": "Receiver error",
+            }
+            label = labels.get(snapshot.get("udp_status"), "Waiting for IQ" if self.sdr_client.running else "Stopped")
+            metadata = snapshot.get("udp_metadata") or {}
+            if receiving and metadata.get("replay"):
+                label = "Receiving replay IQ"
+            stats = snapshot.get("udp_stats") or {}
+            loss = stats.get("missing_packets", stats.get("lost_packets", 0))
+            text = f"{label} · {endpoint}"
+            if receiving and metadata.get("sample_format"):
+                text += f" · {metadata['sample_format']}"
+            if loss:
+                text += f" · {loss} missing packets"
+            self.sdr_input_status.setText(text)
+            self.sdr_input_status.setToolTip("RF settings come from the SDBU v2 sender. Precision scans are unavailable with this source.")
+        else:
+            self._sdr_udp_receiving = False
+            simulated = self._sdr_source_mode == "simulation" or snapshot.get("mode") == "dummy"
+            self.sdr_input_status.setText("Simulated IQ" if simulated else "")
+            self.sdr_input_status.setToolTip("")
+
+    def _poll_sdr_input_status(self) -> None:
+        self._refresh_sdr_input_status(self.sdr_client.snapshot_state())
+
+    def _sdr_source_change_allowed(self) -> bool:
+        scan = getattr(self, "scan_session", None)
+        return not ((scan is not None and scan.is_running()) or getattr(self, "_scan_repeat_pending", False))
+
+    def _on_sdr_input_changed(self, index: int) -> None:
+        if index < 0:
+            return
+        mode = self.sdr_input_combo.itemData(index)
+        if not self._sdr_source_change_allowed():
+            self.status_bar.showMessage("Stop the scan before changing the SDR input.", 5000)
+            with QSignalBlocker(self.sdr_input_combo):
+                self.sdr_input_combo.setCurrentIndex(self.sdr_input_combo.findData(self._sdr_source_mode))
+            return
+        if self.sdr_client.set_source_mode(mode):
+            self._persist_sdr_value("SOURCE_MODE", mode)
+        self._refresh_sdr_controls(self.sdr_client.snapshot_state())
+
+    def _show_sdr_udp_settings(self) -> None:
+        self.show_settings()
+        dialog = getattr(self, "_settings_dialog", None)
+        if dialog is not None:
+            dialog.tabs.setCurrentWidget(dialog.file_page)
+            dialog.file_page.show_unset.setChecked(True)
+            dialog.file_page.search.setText("UDP")
+            matches = dialog.file_page.sections.findItems("SDR", Qt.MatchFixedString)
+            if matches:
+                dialog.file_page.sections.setCurrentItem(matches[0])
+
+    def _apply_sdr_input_settings(self, settings: dict) -> None:
+        if not hasattr(self, "sdr_client"):
+            return
+        if not self._sdr_source_change_allowed():
+            self.status_bar.showMessage("SDR input settings saved for the next launch. Stop the scan before switching inputs.", 6000)
+            return
+        options = settings.get("SDR", settings.get("sdr", {})) or {}
+        host = str(options.get("udp_bind_host", "127.0.0.1"))
+        port = int(options.get("udp_bind_port", 7355))
+        peer = str(options.get("udp_peer_host", "") or "").strip() or None
+        if self.sdr_client.configure_udp_source(host, port, peer_host=peer):
+            self.sdr_client.set_source_mode(str(options.get("source_mode", "soapy")))
+        self._refresh_sdr_controls(self.sdr_client.snapshot_state())
 
     def _populate_antenna_combo(self, snapshot: dict) -> None:
         antennas = [str(item) for item in snapshot.get("antennas", [])]
@@ -710,6 +877,9 @@ class SdrUiMixin:
             self.sdr_refresh_rate_combo.blockSignals(False)
 
     def _populate_power_unit_combo(self) -> None:
+        label = "dBFS" if self._sdr_full_scale else "dBm"
+        self.sdr_power_unit_combo.setItemText(0, label)
+        self.sdr_power_unit_combo.setItemText(1, f"{label}/Hz")
         try:
             self.sdr_power_unit_combo.blockSignals(True)
             self.sdr_power_unit_combo.setCurrentIndex(1 if self._sdr_power_unit == "db_per_hz" else 0)
@@ -757,7 +927,12 @@ class SdrUiMixin:
         return float(max(1e-12, sample_rate_hz / max(1, fft_size)))
 
     def _apply_sdr_power_unit_to_plots(self, snapshot: dict | None = None) -> None:
-        bin_width_hz = self._current_sdr_bin_width_hz(snapshot)
+        source = snapshot or self.sdr_client.snapshot_state()
+        bin_width_hz = self._current_sdr_bin_width_hz(source)
+        if self._sdr_full_scale:
+            bin_width_hz = float(source.get("rbw_hz", bin_width_hz))
+        self.sdr_spectrum_plot.set_power_reference(self._sdr_full_scale)
+        self.sdr_waterfall_plot.set_power_reference(self._sdr_full_scale)
         self.sdr_spectrum_plot.set_bin_width_hz(bin_width_hz)
         self.sdr_spectrum_plot.set_power_unit(self._sdr_power_unit)
         self.sdr_waterfall_plot.set_bin_width_hz(bin_width_hz)
@@ -795,12 +970,13 @@ class SdrUiMixin:
     def _update_gain_controls_enabled(self) -> None:
         auto_table = self.sdr_auto_table_check.isChecked()
         agc = self.sdr_agc_check.isChecked()
-        self.sdr_agc_check.setEnabled(not auto_table)
-        self.sdr_if_gain_slider.setEnabled((not auto_table) and (not agc))
-        self.sdr_rf_gain_slider.setEnabled(not auto_table)
+        local_device = self._sdr_source_mode == "soapy"
+        self.sdr_agc_check.setEnabled(local_device and not auto_table)
+        self.sdr_if_gain_slider.setEnabled(local_device and not auto_table and not agc)
+        self.sdr_rf_gain_slider.setEnabled(local_device and not auto_table)
 
     def _apply_pending_sdr_frequency(self) -> None:
-        if self._pending_sdr_freq_mhz is None:
+        if self._pending_sdr_freq_mhz is None or self._sdr_remote_rf:
             return
         display_frequency_hz = float(self._pending_sdr_freq_mhz) * 1e6
         frequency_hz = self._clamp_sdr_hardware_frequency_hz(display_frequency_hz - float(self._sdr_display_offset_hz))
@@ -827,6 +1003,7 @@ class SdrUiMixin:
         self._refresh_sdr_run_buttons()
 
     def stop_sdr_stream(self) -> None:
+        self._cancel_scan_for_motion_stop()
         self.sdr_client.stop()
         self._refresh_sdr_run_buttons()
 
@@ -1015,7 +1192,7 @@ class SdrUiMixin:
         self._update_sdr_real_frequency_label(float(self.sdr_client.center_freq))
 
     def _on_sdr_snr_average_changed(self, value: float) -> None:
-        self._sdr_snr_integration_s = self._coerce_float(value, 2.0, minimum=0.1)
+        self._sdr_snr_integration_s = self._coerce_float(value, 2.0, minimum=0.0)
         self._persist_sdr_value("SNR_INTEGRATION_S", self._sdr_snr_integration_s)
         self._schedule_sdr_snr_display_update()
 
@@ -1072,7 +1249,7 @@ class SdrUiMixin:
         self._persist_sdr_value("BANDWIDTH_HZ", int(round(bandwidth_hz)))
 
     def _on_sdr_overlay_frequency_changed(self, frequency_hz: float) -> None:
-        if self._sdr_view_mode == "center":
+        if self._sdr_view_mode == "center" and not self._sdr_remote_rf:
             try:
                 self.sdr_frequency_control.blockSignals(True)
                 self.sdr_frequency_control.set_value_hz(float(frequency_hz) + float(self._sdr_display_offset_hz))
@@ -1106,7 +1283,7 @@ class SdrUiMixin:
             return
         bandwidth_hz = float(max(100.0, self.sdr_client.bandwidth_hz))
         self.sdr_spectrum_plot.set_receiver_selection(frequency_hz, bandwidth_hz)
-        if self._sdr_view_mode == "center":
+        if self._sdr_view_mode == "center" and not self._sdr_remote_rf:
             self.sdr_spectrum_plot.center_view_on_frequency(frequency_hz, default_span_hz=float(self.sdr_client.sample_rate))
             self._sdr_last_view_center_hz = frequency_hz
             self._sdr_last_view_sample_rate_hz = float(self.sdr_client.sample_rate)
@@ -1116,19 +1293,22 @@ class SdrUiMixin:
         self._persist_sdr_value("RECEIVER_FREQ_HZ", int(round(frequency_hz)))
         self._schedule_sdr_snr_display_update()
 
-    def _apply_auto_gain_profile(self) -> None:
+    def _apply_auto_gain_profile(self, *, persist: bool = True) -> None:
+        if self._sdr_source_mode != "soapy":
+            return
         lna_state, if_gain = self.sdr_auto_gain_dialog.widget.get_active_pair_for_frequency(self.sdr_client.center_freq)
-        self._apply_gain_pair(lna_state=lna_state, if_gain=if_gain)
+        self._apply_gain_pair(lna_state=lna_state, if_gain=if_gain, persist=persist)
 
-    def _apply_gain_pair(self, *, lna_state: int, if_gain: int) -> None:
+    def _apply_gain_pair(self, *, lna_state: int, if_gain: int, persist: bool = True) -> None:
         rf_value = clamp_lna_state(self.sdr_client.center_freq, lna_state)
         if_value = int(max(self.sdr_if_gain_slider.minimum(), min(int(if_gain), self.sdr_if_gain_slider.maximum())))
         self.sdr_client.update_rf_gain(rf_value)
         self.sdr_client.update_if_gain(if_value)
         self._set_slider_value(self.sdr_rf_gain_slider, rf_value)
         self._set_slider_value(self.sdr_if_gain_slider, if_value)
-        self._persist_sdr_value("RF_GAIN", int(rf_value))
-        self._persist_sdr_value("IF_GAIN", int(if_value))
+        if persist:
+            self._persist_sdr_value("RF_GAIN", int(rf_value))
+            self._persist_sdr_value("IF_GAIN", int(if_value))
         self._update_gain_labels()
 
     def _on_auto_gain_profile_changed(self, _level_dbm: int) -> None:
@@ -1217,6 +1397,8 @@ class SdrUiMixin:
         self._sync_plot_scale_controls()
 
     def _compute_sdr_band_snr_average(self, *, absolute: bool = True) -> dict[str, float] | None:
+        if self._sdr_remote_rf and not self._sdr_udp_receiving:
+            return None
         data_storage = getattr(self.sdr_client, "data_storage", None)
         if data_storage is None:
             return None
@@ -1229,6 +1411,8 @@ class SdrUiMixin:
             fps = float(max(1.0, getattr(self.sdr_client, "fft_fps", 20.0)))
             frame_count = int(max(1, round(float(self._sdr_snr_integration_s) * fps)))
             traces = history.get_recent(frame_count)
+        elif self._sdr_snr_integration_s == 0.0:
+            return None
         else:
             y = getattr(data_storage, "y", None)
             if y is None:
@@ -1243,7 +1427,8 @@ class SdrUiMixin:
 
         center = float(getattr(self.sdr_client, "receiver_freq_hz", self.sdr_client.center_freq))
         bandwidth_hz = float(max(100.0, self.sdr_client.bandwidth_hz))
-        bin_width_hz = float(max(1e-12, self._current_sdr_bin_width_hz()))
+        snapshot = self.sdr_client.snapshot_state()
+        bin_width_hz = self._current_sdr_bin_width_hz(snapshot)
         metrics = compute_trace_band_power_metrics(
             traces,
             np.asarray(x, dtype=np.float64),
@@ -1253,6 +1438,11 @@ class SdrUiMixin:
         )
         if int(metrics.get("bin_count", 0.0)) <= 0:
             return None
+        if self._sdr_full_scale:
+            normalized_width = max(1e-12, float(snapshot.get("rbw_hz", bin_width_hz)))
+            correction = 10.0 * math.log10(normalized_width / bin_width_hz)
+            metrics["per_hz_db"] -= correction
+            metrics["integrated_db"] -= correction
         return metrics
 
     @staticmethod
@@ -1314,11 +1504,15 @@ class SdrUiMixin:
             return
 
         is_relative = self._sdr_snr_mode == "relative"
+        absolute_unit = "dBFS" if self._sdr_full_scale else "dBm"
+        relative_unit = "dB" if self._sdr_full_scale else absolute_unit
         if self._sdr_level_unit == "db_per_hz":
             display_value = per_hz_db
-            display_text = f"{display_value:+.2f} dBm/Hz" if is_relative else f"{display_value:.2f} dBm/Hz"
+            relative_density_unit = "dB" if self._sdr_full_scale else "dBm/Hz"
+            display_text = (f"{display_value:+.2f} {relative_density_unit}" if is_relative
+                            else f"{display_value:.2f} {absolute_unit}/Hz")
             minimum, maximum = self._current_sdr_relative_limits() if is_relative else (-130.0, -30.0)
-        elif self._sdr_level_unit == "s_meter" and not is_relative:
+        elif self._sdr_level_unit == "s_meter" and not is_relative and not self._sdr_full_scale:
             display_text = self._format_s_meter(per_hz_db)
             self.sdr_level_meter.set_display(
                 value=per_hz_db,
@@ -1330,8 +1524,9 @@ class SdrUiMixin:
             return
         else:
             display_value = integrated_db
-            display_text = f"{display_value:+.2f} dBm" if is_relative else f"{display_value:.2f} dBm"
-            minimum, maximum = self._current_sdr_relative_limits() if is_relative else (-130.0, -30.0)
+            display_text = f"{display_value:+.2f} {relative_unit}" if is_relative else f"{display_value:.2f} {absolute_unit}"
+            absolute_range = (-120.0, 0.0) if self._sdr_full_scale else (-130.0, -30.0)
+            minimum, maximum = self._current_sdr_relative_limits() if is_relative else absolute_range
 
         self.sdr_level_meter.set_display(
             value=display_value,

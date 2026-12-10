@@ -51,6 +51,7 @@ class PstRotatorBackend(BaseAntennaBackend):
         await self._ensure_async_primitives()
         if self.is_connected():
             return
+        self.telemetry.stamp_position_sample(None, None)
         self.state = AntennaConnectionState.CONNECTING
         self.last_error = None
         try:
@@ -119,6 +120,8 @@ class PstRotatorBackend(BaseAntennaBackend):
         self._drain_pending_reports()
         az = await self._query_angle("AZ")
         el = await self._query_angle("EL")
+        pair_received = az is not None and el is not None
+        partial_received = (az is not None or el is not None) and not pair_received
         self._drain_pending_reports()
         if az is not None:
             self.telemetry.az = az
@@ -129,6 +132,10 @@ class PstRotatorBackend(BaseAntennaBackend):
         else:
             el = self.telemetry.el
         self.telemetry.last_update_monotonic = time.monotonic()
+        if pair_received:
+            self.telemetry.stamp_position_sample(self.telemetry.last_update_monotonic, time.time())
+        elif partial_received:
+            self.telemetry.stamp_position_sample(None, None)
         return az, el
 
     async def get_status(self) -> dict:
@@ -219,7 +226,7 @@ class PstRotatorBackend(BaseAntennaBackend):
     def _update_telemetry_from_report(self, text: str) -> None:
         if not text:
             return
-        updated = False
+        updated = set()
         for raw_line in text.replace("\n", "\r").split("\r"):
             line = raw_line.strip()
             if not line or ":" not in line:
@@ -237,12 +244,16 @@ class PstRotatorBackend(BaseAntennaBackend):
                 continue
             if key == "AZ":
                 self.telemetry.az = value
-                updated = True
+                updated.add(key)
             elif key == "EL":
                 self.telemetry.el = value
-                updated = True
+                updated.add(key)
         if updated:
             self.telemetry.last_update_monotonic = time.monotonic()
+            if updated == {"AZ", "EL"}:
+                self.telemetry.stamp_position_sample(self.telemetry.last_update_monotonic, time.time())
+            else:
+                self.telemetry.stamp_position_sample(None, None)
 
     def _ensure_socket(self) -> None:
         if self.sock is None:

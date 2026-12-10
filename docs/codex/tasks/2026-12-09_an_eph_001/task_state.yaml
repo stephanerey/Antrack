@@ -1,0 +1,55 @@
+schema_version: 1
+task_id: 2026-12-09_an_eph_001
+status: verified
+objective: Prévoir les occultations des orbiteurs et suivre les survols avec des éphémérides topocentriques précalculées.
+scope:
+  allowed:
+  - Éphémérides Horizons et SPICE, caches, suivi de position, réglages du survol et présentation des résultats
+  - Contour plein et remplissage translucide du masque du site dans Pass Preview
+  excluded:
+  - Essais avec mouvement physique de l’antenne et le SDR
+  - Réécriture des réglages utilisateur et des données scientifiques du dépôt pendant les essais
+requirements:
+- AN-EPH
+decisions:
+- La quantité 12 de JPL Horizons fournit la visibilité par rapport au corps primaire à l’instant de réception. L’en-tête confirme le code de la sonde, le corps et le site avant installation du cache.
+- Les trajectoires d’occultation sont indexées par station, sonde et couverture. Une paire de mesures claires et occultées fournit une fourchette de 60 s. Les trous et les états sans source restent indéterminés.
+- AOS et LOS restent les transitions d’horizon. Selected Target indique séparément l’occultation et la prochaine transition. Before Tracking combine la géométrie et les contraintes locales.
+- Une fenêtre de survol UTC de 24 h au plus est facultative. Les données à 10 s sont récupérées en bloc et lues en mémoire. La distance, les angles et la vitesse radiale sont topocentriques dans cette fenêtre.
+- Les références géométriques sont vérifiées sur le service public et le repli SPICE est exercé sur un noyau synthétique avec correction de temps de propagation.
+evidence:
+- 411 tests passent sous Python 3.12.10. Le contrôle d’installation et les contrats SR 4.1.0 passent.
+- Horizons réel pour MRO sur un site de test public à 51,7° N et 4,7° E. Le 9 décembre 2026 de 00:20 à 00:23 UTC, le code U confirme une occultation par Mars. Une comparaison avec les directions et distances appariées confirme la séparation des transits et des occultations.
+- BepiColombo le 10 avril 2020, de 04:24 à 04:26 UTC, depuis un site de test à Rio. Écarts maximaux observés de 0,413 seconde d’arc, 39,4 m et 0,022 m/s à 10 s comparé à la référence à 1 s.
+- Recette Qt Windows avec un Horizons simulé. MRO est au-dessus de l’horizon et occulté par Mars, la fourchette d’émersion est affichée et les deux jauges suivent la trajectoire topocentrique à 10 s.
+- Le remplissage de l’horizon a été vérifié sous Qt Windows avec le masque plat de la Lune et un profil comportant des élévations négatives. Les courbes et les marqueurs restent au-dessus de l’aplat.
+- Les chemins de test utilisent des caches et des préférences Qt temporaires. L’empreinte SHA-256 du settings.txt utilisateur est intacte.
+sources:
+- https://ssd.jpl.nasa.gov/horizons/manual.html#obsquan
+- https://ssd-api.jpl.nasa.gov/doc/horizons.html
+- https://naif.jpl.nasa.gov/pub/naif/toolkit_docs/C/cspice/spkcpo_c.html
+- https://www.esa.int/Science_Exploration/Space_Science/BepiColombo/Earth_flyby_opens_new_science_opportunities_for_BepiColombo
+changed_files:
+- src/antrack/gui/calibration_ui.py
+- src/antrack/gui/main_ui.py
+- src/antrack/gui/spacecraft_visibility.py
+- src/antrack/gui/target_table.py
+- src/antrack/gui/tracking_ui.py
+- src/antrack/gui/widgets/calibration.py
+- src/antrack/gui/widgets/multi_track_card.py
+- src/antrack/tracking/ephemeris_service.py
+- src/antrack/tracking/horizons_occultation.py
+- src/antrack/tracking/horizons_precision.py
+- src/antrack/tracking/occultation.py
+- src/antrack/tracking/pass_predictions.py
+- src/antrack/tracking/pass_trackability.py
+- src/antrack/tracking/spacecrafts.py
+- src/antrack/utils/settings_schema.py
+verification:
+  status: pass
+  checks:
+  - pytest 3.12
+  - Smoke Qt Windows natif
+  - Contrats SR
+next_action: AN-AXIS, lecture des paramètres et repositionnement, en simulation tant que le matériel est débranché.
+stop_reason: null

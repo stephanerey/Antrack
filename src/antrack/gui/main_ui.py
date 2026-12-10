@@ -5,40 +5,55 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+from PyQt5.QtCore import QEvent, Qt, QTimer
 from PyQt5.uic import loadUi
-from PyQt5.QtWidgets import QMainWindow, QMessageBox, QStatusBar, QWidget
+from PyQt5.QtWidgets import QHBoxLayout, QMainWindow, QMessageBox, QStatusBar, QToolButton, QWidget
 
 from antrack.app_info import display_version
+from antrack.core.pointing_feed import PointingFeed
+from antrack.core.pointing_server import PointingServer
+from antrack.core.telemetry import TelemetryJournal
+from antrack.gui.application_settings_integration import ApplicationSettingsMixin
 from antrack.gui.calibration_ui import CalibrationUiMixin
+from antrack.gui.compact_ui import CompactView
 from antrack.gui.connection_ui import ConnectionUiMixin
 from antrack.gui.diagnostics_ui import DiagnosticsUiMixin
-from antrack.gui.instrument_ui import InstrumentUiMixin
+from antrack.gui.favorites import FavoriteTargets
 from antrack.gui.instruments.sdr_ui import SdrUiMixin
 from antrack.gui.noise_measurement_ui import NoiseMeasurementUiMixin
+from antrack.gui.replay_ui import ReplayTargetPanel, ReplayView
+from antrack.gui.motion_diagnostics_ui import MotionDiagnosticsPage
 from antrack.gui.scan_ui import ScanUiMixin
+from antrack.gui.settings_integration import SettingsUiMixin
+from antrack.gui.time_sync_integration import TimeSyncUiMixin
 from antrack.gui.time_ui import TimeUiMixin
 from antrack.gui.tracking_ui import TrackingUiMixin
 from antrack.gui.ephemeris_qt import EphemerisQtAdapter
 from antrack.gui.widgets.angle_gauge_widget import AngleGauge
 from antrack.gui.widgets.multi_track_card import MultiTrackTabsManager, load_fixed_references
 from antrack.tracking.ephemeris_service import EphemerisService, load_planets
+from antrack.tracking.horizon import HorizonFormatError, load_artificial_horizon
+from antrack.tracking.horizons_precision import load_precision_window
 from antrack.tracking.motion_constraints import parse_forbidden_ranges
 from antrack.tracking.observer import Observer
 from antrack.tracking.tracking import TrackedObject
-from antrack.utils.paths import get_tle_dir
+from antrack.utils.paths import get_logs_dir, get_tle_dir
+from antrack.utils.settings_schema import pointing_server_settings
 
 
 class MainUi(
     QMainWindow,
+    ApplicationSettingsMixin,
     DiagnosticsUiMixin,
     TrackingUiMixin,
     CalibrationUiMixin,
-    InstrumentUiMixin,
     SdrUiMixin,
     NoiseMeasurementUiMixin,
     ScanUiMixin,
     TimeUiMixin,
+    TimeSyncUiMixin,
     ConnectionUiMixin,
+    SettingsUiMixin,
 ):
     def __init__(self, thread_manager, settings, parent=None):
         super().__init__(parent)
@@ -50,17 +65,18 @@ class MainUi(
         self.thread_manager = thread_manager
         self.logger = logging.getLogger("MainUi")
         self.task_manager = self.thread_manager
+        self._replay_target_panel = None
+        self._replay_display_active = False
         self.setup_menu()
 
         self.connection_ready = False
         self.axis_client = None
         self.axis_polling = None
-        self.instrument = None
         self.calib_plots = None
 
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
-        self.status_bar.showMessage("Pret")
+        self.status_bar.showMessage("Ready")
 
         antenna_settings = {}
         if isinstance(self.settings, dict):
@@ -103,8 +119,8 @@ class MainUi(
             error_label_y_ratio=0.32,
         )
         self.g2 = AngleGauge(
-            start_angle_deg=-10,
-            span_angle=110,
+            start_angle_deg=-5,
+            span_angle=100,
             minor_step_deg=10,
             major_step_deg=30,
             forbidden_ranges=el_forbidden,
@@ -146,12 +162,34 @@ class MainUi(
         self._last_tel_az = None
         self._last_tel_el = None
 
+        self.setup_manual_antenna_controls()
         try:
             self.setup_tracker_tab()
-            self.setup_manual_antenna_controls()
             self._setup_calibration_tab()
         except Exception as exc:
             self.logger.error(f"setup_tracker_tab ou calibration a echoue: {exc}")
+
+        self._compact_view = CompactView(
+            self,
+            self.verticalLayout_gauges.layout(),
+            (self.g1, self.g2),
+            self.pushButton_antenna_manual,
+            status_labels=(self.label_antenna_server_status, self.label_antenna_status),
+            axis_labels=(
+                (
+                    self.label_antenna_az_status, self.label_antenna_az_setrate, self.label_antenna_az_rate,
+                    self.label_antenna_endstop_az, self.label_antenna_index_az, self.label_antenna_status_az,
+                ),
+                (
+                    self.label_antenna_el_status, self.label_antenna_el_setrate, self.label_antenna_el_rate,
+                    self.label_antenna_endstop_el, self.label_antenna_index_el, self.label_antenna_status_el,
+                ),
+            ),
+            target_label=getattr(self, "label_tracked_object", None),
+            is_connected=self.has_connection,
+        )
+        self.menuBar().addMenu("View").addAction(self._compact_view.action)
+        self._compact_view.action.toggled.connect(self._schedule_calibration_preview)
 
         self.logger.info("Interface principale initialisee")
 
@@ -192,6 +230,20 @@ class MainUi(
             self.observer = None
             self.logger.error(f"Impossible d'initialiser l'observateur: {exc}")
 
+        horizon_profile = None
+        try:
+            horizon_profile = load_artificial_horizon(self.settings)
+        except HorizonFormatError as exc:
+            self.logger.warning("Invalid artificial horizon: %s", exc)
+            self.status_bar.showMessage("Invalid artificial horizon. Using the 0° horizon.")
+
+        precision_window = None
+        try:
+            precision_window = load_precision_window(self.settings)
+        except ValueError as exc:
+            self.logger.warning("Invalid spacecraft flyby window: %s", exc)
+            self.status_bar.showMessage("Invalid spacecraft flyby window. Using the regular ephemerides.")
+
         tle_groups = None
         tle_refresh_hours = 6.0
         tle_download_timeout_s = 8.0
@@ -228,6 +280,8 @@ class MainUi(
             self.thread_manager,
             self.observer,
             self.planets,
+            horizon_profile=horizon_profile,
+            precision_window=precision_window,
             logger=self.logger,
             tle_dir=self.tle_dir,
             tle_groups=tle_groups,
@@ -241,7 +295,6 @@ class MainUi(
         )
         self.ephem = EphemerisQtAdapter(base_ephem)
         self.ephem.pose_updated.connect(self._on_pose_updated)
-        self._refresh_ephemeris_data_info()
 
         references_page = QWidget(self.tabWidget_3)
         references_page.setObjectName("tab_references")
@@ -257,50 +310,147 @@ class MainUi(
             el_forbidden_ranges=el_forbidden,
         )
 
-        for body in ["Sun", "Moon", "Mercury", "Venus", "Mars", "Jupiter", "Saturn", "Uranus", "Neptune"]:
-            self.multi_cards.add_target(tab="Solar System", obj_type="Solar System", name=body)
-
-        for sat in ["ISS", "NOAA 20", "NOAA 21", "CUBESAT", "ES'HAIL 2"]:
-            self.multi_cards.add_target(
-                tab="Artificial Satellites",
-                obj_type="Artificial Satellite",
-                name=sat,
-            )
-
-        for celestial in ["Sirius", "Polaris", "Betelgeuse"]:
-            self.multi_cards.add_target(tab="Celestial Objects", obj_type="Star", name=celestial)
+        for body in ("Sun", "Moon", "Mercury", "Venus", "Mars", "Jupiter", "Saturn", "Uranus", "Neptune", "Pluto"):
+            self.multi_cards.add_target(tab="Solar System", obj_type="Solar System", name=body, own_ephemeris=False)
 
         fixed_references = load_fixed_references(self.settings, max_references=9)
         self._fixed_references_by_name = {
             reference["name"].casefold(): reference for reference in fixed_references
         }
-        for index, reference in enumerate(fixed_references, start=1):
-            self.multi_cards.add_reference(
-                tab="References",
-                name=reference["name"],
-                description=reference["description"],
-                azimuth=reference["azimuth"],
-                elevation=reference["elevation"],
-                key=f"reference:{index}",
-            )
+        self.favorites = FavoriteTargets(defaults={"Reference": [ref["name"] for ref in fixed_references]}, parent=self)
+        self.multi_cards.bind_favorites(self.favorites, fixed_references=fixed_references, submit_task=self.thread_manager.submit_task)
+        if hasattr(self, "target_table"):
+            self.target_table.bind_favorites(self.favorites)
 
-        self.setup_instrument_ui()
         self.setup_sdr_ui()
+        self._setup_compact_view_button()
         self.setup_noise_measurement_ui()
         self.setup_scan_ui()
+        self.scan_session.state_changed.connect(self._refresh_tracking_after_scan)
+        self.telemetry = TelemetryJournal(get_logs_dir() / "sessions", logger=self.logger)
+        self.telemetry.publish("session", "antrack", {"state": "opened", "app_version": display_version()})
+        self.motion_diagnostics = MotionDiagnosticsPage(
+            journal=self.telemetry, sessions_directory=self.telemetry.path.parent, parent=self.tabWidget,
+        )
+        self.tabWidget.addTab(self.motion_diagnostics, "Motion Diagnostics")
+        self.set_server_status("DISCONNECTED")
+        self.setup_application_settings()
+        self.setup_time_sync()
+        self._start_pointing_server()
+        self._refresh_ephemeris_data_info()
+        screen = self.screen()
+        if screen is not None:
+            available = screen.availableGeometry()
+            frame = self.frameGeometry().size() - self.size()
+            self.resize(min(self.width(), available.width() - frame.width()),
+                        min(self.height(), available.height() - frame.height()))
+
+    def _start_pointing_server(self) -> None:
+        config = pointing_server_settings(self.settings)
+        self._pointing_server = None
+        self._pointing_server_error = config.error
+        if config.error:
+            self.logger.warning("Pointing server disabled: %s", config.error)
+        if config.enabled:
+            feed = PointingFeed(self.telemetry)
+            self._pointing_server = PointingServer(config.host, config.port, interval_s=config.interval_s, snapshot=feed.snapshot)
+            self._pointing_server.start()
+
+    def _setup_compact_view_button(self) -> None:
+        button = QToolButton(self.frame_top_bar)
+        button.setObjectName("compactViewButton")
+        button.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        button.setFocusPolicy(Qt.StrongFocus)
+        button.setDefaultAction(self._compact_view.action)
+
+        # The existing banner controls use fixed positions. Reserve their width in the layout.
+        last_control = getattr(self, "sdr_run_toggle_button", self.groupBox_Time)
+        margin = 8
+        layout = QHBoxLayout(self.frame_top_bar)
+        layout.setContentsMargins(last_control.geometry().right() + 1 + margin, 0, margin, 0)
+        layout.addStretch()
+        layout.addWidget(button, 0, Qt.AlignVCenter)
+
+    def _refresh_tracking_after_scan(self, state: str) -> None:
+        if state in {"completed", "stopped", "error"}:
+            self._update_tracking_ui()
+
+    def _display_replay_view(self, view: ReplayView | None) -> None:
+        active = view is not None
+        if not active and not self._replay_display_active:
+            return
+        if active and not self._replay_display_active:
+            self._cancel_scan_for_motion_stop()
+        if self._replay_target_panel is None:
+            self._replay_target_panel = ReplayTargetPanel(self.label_tracked_object, self._selected_target_info_panel)
+
+        if view is not None:
+            self._replay_target_panel.display(view)
+            for gauge, measured, setpoint, target_angle, error, scan_readout in (
+                (self.g1, view.az_measured_deg, view.az_set_deg, view.target_az_deg, view.az_error_deg, view.scan_az),
+                (self.g2, view.el_measured_deg, view.el_set_deg, view.target_el_deg, view.el_error_deg, view.scan_el),
+            ):
+                if scan_readout is not None:
+                    gauge.set_replay_values(measured, setpoint, error, scan_readout=scan_readout)
+                elif setpoint is None and target_angle is not None:
+                    gauge.set_replay_values(measured, target_angle, error, setpoint_label="Target")
+                else:
+                    gauge.set_replay_values(measured, setpoint, error)
+        else:
+            self.g1.clear_replay_values()
+            self.g2.clear_replay_values()
+
+        if active != self._replay_display_active:
+            self._replay_display_active = active
+            self.label_tracked_object.setVisible(not active)
+            self._selected_target_info_panel.setVisible(not active)
+            self._replay_target_panel.set_replay_visible(active)
+            suffix = " · Replay" if active else ""
+            self.groupBox_SelectedTarget.setTitle(f"Selected Target{suffix}")
+            self.groupBox_5.setTitle(f"Antenna Position{suffix}")
+        if hasattr(self, "_compact_view"):
+            self._compact_view.set_replay_active(
+                active,
+                tracking_state=view.tracking_state if view is not None else None,
+                target_name=view.target_name if view is not None else None,
+            )
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        configuration = getattr(self, "_application_settings", None)
+        if event.type() == QEvent.WindowStateChange and configuration is not None and configuration.minimize_to_tray:
+            QTimer.singleShot(0, self._hide_application_minimized_window)
 
     def closeEvent(self, event):
+        diagnostics = getattr(self, "motion_diagnostics", None)
+        if diagnostics is not None:
+            diagnostics.close_diagnostics()
+        pointing_server = getattr(self, "_pointing_server", None)
+        if pointing_server is not None:
+            pointing_server.close(timeout=0.25)
+        self.close_settings()
+        self.close_time_sync()
+        self.close_application_settings()
+        self.close_calibration_preview()
+        ephem = getattr(self, "ephem", None)
+        if ephem is not None:
+            ephem.close_spacecraft_refresh()
+        target_table = getattr(self, "target_table", None)
+        if target_table is not None:
+            target_table.close_browser()
+        compact = getattr(self, "_compact_view", None)
+        if compact is not None:
+            compact.close()
         try:
             self.stop_polling_threads()
         except Exception:
             pass
+        replay = getattr(self, "_session_replay", None)
+        if replay is not None:
+            replay.close()
         try:
             if hasattr(self, "multi_cards"):
                 self.multi_cards.stop_all()
-        except Exception:
-            pass
-        try:
-            self.close_instrument_ui()
         except Exception:
             pass
         try:
@@ -320,4 +470,12 @@ class MainUi(
                 self.thread_manager.shutdown(graceful=True, timeout_s=0.75)
         except Exception:
             pass
+        telemetry = getattr(self, "telemetry", None)
+        if telemetry is not None:
+            telemetry.publish("session", "antrack", {"state": "closed"})
+            if not telemetry.close(timeout=0.5):
+                self.logger.warning("Telemetry journal still draining at shutdown")
+            status = telemetry.status()
+            if status.dropped_events:
+                self.logger.warning("Telemetry session %s lost %d events", telemetry.path.name, status.dropped_events)
         super().closeEvent(event)

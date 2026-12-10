@@ -25,9 +25,16 @@ class HeatmapWidget(QWidget):
         self.plot.showGrid(x=True, y=True)
         self.plot.getViewBox().setAspectLocked(True, ratio=1.0)
         self.plot.setGeometry(0, 0, 1, 1)
-        self.image = pg.ImageItem()
+        self.image = pg.ImageItem(axisOrder="row-major")
+        colors = np.asarray([(40, 80, 180), (255, 220, 60)], dtype=np.uint8)
+        self.image.setLookupTable(pg.ColorMap((0.0, 1.0), colors).getLookupTable())
         self.plot.addItem(self.image)
         self.sample_cells = pg.ScatterPlotItem(symbol="s", size=18, pen=pg.mkPen(220, 220, 220, 100))
+        self.acquired_marker = pg.ScatterPlotItem(size=6, brush=pg.mkBrush(5, 18, 30, 150), pen=pg.mkPen("w"))
+        self.acquired_marker.setZValue(5)
+        self.estimated_marker = pg.ScatterPlotItem(symbol="d", size=12, brush=pg.mkBrush(70, 235, 245), pen=pg.mkPen("k"))
+        self.estimated_marker.setZValue(25)
+        self.estimated_marker.setToolTip("Estimated peak (cyan diamond)")
         self.planned_marker = pg.ScatterPlotItem(size=8, brush=pg.mkBrush(180, 180, 180, 90), pen=pg.mkPen(120, 120, 120, 120))
         self.current_marker = pg.ScatterPlotItem(size=13, brush=pg.mkBrush(255, 170, 40, 220), pen=pg.mkPen("k"))
         self.best_outline = QGraphicsRectItem()
@@ -39,6 +46,8 @@ class HeatmapWidget(QWidget):
         self.plot.addItem(self.planned_marker)
         self.plot.addItem(self.current_marker)
         self.plot.addItem(self.best_outline)
+        self.plot.addItem(self.acquired_marker)
+        self.plot.addItem(self.estimated_marker)
         self._grid_cell_items: list[QGraphicsRectItem] = []
 
     def resizeEvent(self, event) -> None:
@@ -55,24 +64,35 @@ class HeatmapWidget(QWidget):
         az = np.asarray(az_values, dtype=np.float64)
         el = np.asarray(el_values, dtype=np.float64)
         grid = np.asarray(grid_values, dtype=np.float32)
-        if az.size < 2 or el.size < 2 or grid.size == 0:
+        if az.ndim != 1 or el.ndim != 1 or az.size < 2 or el.size < 2 or grid.shape != (el.size, az.size):
+            return
+        valid = grid[np.isfinite(grid)]
+        if not valid.size:
             return
         self._clear_grid_cells()
-        az_sorted = np.sort(np.unique(az))
-        el_sorted = np.sort(np.unique(el))
-        dx = float(np.median(np.diff(az_sorted))) if az_sorted.size >= 2 else 1.0
-        dy = float(np.median(np.diff(el_sorted))) if el_sorted.size >= 2 else 1.0
-        x0 = float(np.min(az_sorted) - dx / 2.0)
-        x1 = float(np.max(az_sorted) + dx / 2.0)
-        y0 = float(np.min(el_sorted) - dy / 2.0)
-        y1 = float(np.max(el_sorted) + dy / 2.0)
-        nx = max(1, grid.shape[1])
-        ny = max(1, grid.shape[0])
-        self.image.setImage(grid, autoLevels=True)
+        dx = float(np.median(np.diff(az)))
+        dy = float(np.median(np.diff(el)))
+        minimum, maximum = float(valid.min()), float(valid.max())
+        levels = (minimum, maximum) if minimum < maximum else (minimum - 0.5, maximum + 0.5)
+        self.image.setImage(grid, autoLevels=False, levels=levels)
         transform = pg.QtGui.QTransform()
-        transform.scale((x1 - x0) / nx, (y1 - y0) / ny)
+        transform.scale(dx, dy)
         self.image.setTransform(transform)
-        self.image.setPos(x0, y0)
+        self.image.setPos(float(az[0] - dx / 2.0), float(el[0] - dy / 2.0))
+
+    def set_acquired_points(self, points: list[tuple[float, float]]) -> None:
+        """Overlay measured positions on the interpolated image."""
+        if not points:
+            self.acquired_marker.clear()
+            return
+        az, el = zip(*points)
+        self.acquired_marker.setData(az, el)
+
+    def set_estimated_peak(self, point: tuple[float, float] | None) -> None:
+        if point is None:
+            self.estimated_marker.clear()
+        else:
+            self.estimated_marker.setData([point[0]], [point[1]])
 
     def set_grid_cells(
         self,
@@ -81,6 +101,7 @@ class HeatmapWidget(QWidget):
         *,
         cell_width: float,
         cell_height: float,
+        levels: tuple[float, float] | None = None,
     ) -> None:
         self.image.clear()
         self._clear_grid_cells()
@@ -88,8 +109,7 @@ class HeatmapWidget(QWidget):
             return
         width = max(1e-6, float(cell_width))
         height = max(1e-6, float(cell_height))
-        val_min = float(min(values))
-        val_max = float(max(values))
+        val_min, val_max = levels if levels is not None else (min(values), max(values))
         span = val_max - val_min
         for (x, y), value in zip(points, values):
             ratio = 0.5 if span <= 1e-9 else max(0.0, min(1.0, (float(value) - val_min) / span))
@@ -179,12 +199,14 @@ class HeatmapWidget(QWidget):
         else:
             self.current_marker.clear()
 
-    def set_sample_cells(self, points: list[tuple[float, float]], values: list[float], *, size: float = 18.0) -> None:
+    def set_sample_cells(
+        self, points: list[tuple[float, float]], values: list[float], *,
+        size: float = 18.0, levels: tuple[float, float] | None = None,
+    ) -> None:
         if not points or not values or len(points) != len(values):
             self.sample_cells.clear()
             return
-        val_min = float(min(values))
-        val_max = float(max(values))
+        val_min, val_max = levels if levels is not None else (min(values), max(values))
         span = val_max - val_min
         spots = []
         for (x, y), value in zip(points, values):
@@ -206,6 +228,8 @@ class HeatmapWidget(QWidget):
         self.image.clear()
         self._clear_grid_cells()
         self.sample_cells.clear()
+        self.acquired_marker.clear()
+        self.estimated_marker.clear()
         self.planned_marker.clear()
         self.current_marker.clear()
         self.best_outline.setVisible(False)

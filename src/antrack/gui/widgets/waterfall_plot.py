@@ -29,6 +29,7 @@ class WaterfallPlotWidget(QWidget):
         self._draw_min_interval_s = 1.0 / 30.0
         self._last_transform_key = None
         self._power_unit = "db_per_bin"
+        self._full_scale = False
         self._bin_width_hz = 1.0
         self._profile_calls = 0
         self._profile_elapsed_s = 0.0
@@ -118,7 +119,7 @@ class WaterfallPlotWidget(QWidget):
         row_index = int(np.floor(float(mouse_point.y()) - float(self._hover_y0)))
         row_index = int(np.clip(row_index, 0, view.shape[0] - 1))
         power_db = float(view[row_index, bin_index])
-        unit_label = "dBm/Hz" if self._power_unit == "db_per_hz" else "dBm"
+        unit_label = self._power_unit_label()
         self.pos_label.setText(
             f"<span style='font-size: 12pt'>f={float(x[bin_index]) / 1e6:0.3f} MHz, P={power_db:0.3f} {unit_label}</span>"
         )
@@ -141,8 +142,12 @@ class WaterfallPlotWidget(QWidget):
         self.v_line.hide()
         self.h_line.hide()
 
+    def _power_unit_label(self) -> str:
+        base = "dBFS" if self._full_scale else "dBm"
+        return f"{base}/Hz" if self._power_unit == "db_per_hz" else base
+
     def _set_inactive_pos_label(self) -> None:
-        unit_label = "dBm/Hz" if self._power_unit == "db_per_hz" else "dBm"
+        unit_label = self._power_unit_label()
         self.pos_label.setText(
             "<span style='font-size: 12pt; color: #5a6670'>"
             f"f=---.--- MHz, P=---.--- {unit_label}"
@@ -216,13 +221,28 @@ class WaterfallPlotWidget(QWidget):
         self.wf_dynamic_range_db = float(self.wf_max_db - self.wf_min_db)
 
     def set_power_unit(self, unit: str) -> None:
-        self._power_unit = "db_per_hz" if str(unit).strip().lower() in {"db/hz", "db_per_hz"} else "db_per_bin"
+        normalized = "db_per_hz" if str(unit).strip().lower() in {"db/hz", "db_per_hz"} else "db_per_bin"
+        if normalized == self._power_unit:
+            return
+        self._power_unit = normalized
+        self._hover_view = None
+        self._hover_x = None
+        self._last_draw_t = 0.0
+        self._hide_cursor_overlay()
+
+    def set_power_reference(self, full_scale: bool) -> None:
+        """Use full-scale power labels for a normalized IQ source."""
+        if bool(full_scale) == self._full_scale:
+            return
+        self._full_scale = bool(full_scale)
+        self.clear_plot()
 
     def set_bin_width_hz(self, bin_width_hz: float) -> None:
         self._bin_width_hz = float(max(1e-12, abs(float(bin_width_hz))))
 
     def clear_plot(self) -> None:
         self.waterfall_img.clear()
+        self._last_draw_t = 0.0
         self._last_transform_key = None
         self._hover_view = None
         self._hover_x = None
