@@ -1,5 +1,7 @@
 # Antrack
 
+![Antrack Pass Preview showing the Moon's path, a measured site horizon, and the pointing gauges](src/antrack/manual_images/pass-preview.png)
+
 **[Download Antrack for Windows x64 (Setup.exe)](https://github.com/stephanerey/Antrack/releases/latest/download/Setup.exe)** · [SHA-256](https://github.com/stephanerey/Antrack/releases/latest/download/Setup.exe.sha256)
 
 Antrack is a Python desktop application for antenna tracking, pointing, and radio-noise scan workflows.
@@ -244,6 +246,8 @@ with the antenna position timestamps. Reception time and replay timestamps
 cannot establish that timing.
 
 ### Scan peak and map
+
+![Simulated GRID scan showing the measured points, interpolated heatmap, and fitted peak](src/antrack/manual_images/scan.png)
 
 **GRID** measures the 2D raster and then acquires an elevation cut at the peak
 azimuth. On a moving target, the cut follows the target at that azimuth offset.

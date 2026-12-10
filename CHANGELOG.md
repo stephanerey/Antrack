@@ -2,7 +2,7 @@
 
 ## [2.2.1] — 2026-12-10
 
-- The in-app manual supports bundled illustrations with offline viewing and sizes them to the help window.
+- Illustrated the user manual with six screenshots, available offline in Help. Added screenshots to the GitHub README.
 - Added the Antrack icon to the Windows application, executable, installer and shortcuts.
 - Added a startup splash with the version, author and license. Antrack is distributed under the GNU GPL v3 or later.
 - Windows Setup selects the desktop shortcut by default on a new installation or an update.

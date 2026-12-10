@@ -69,7 +69,13 @@ The gauges show **Set** for the target or requested pointing position, **Actual*
 
 **Selected Target** also shows the next known event, the relevant AOS and LOS, duration and maximum elevation when available. AOS means acquisition of signal at the site horizon crossing. LOS means loss of signal at the opposite crossing. These are predictions. The range tooltip identifies whether a displayed distance is relative to the observer (topocentric) or to Earth's centre (geocentric).
 
+![Target tab showing the spacecraft catalogue, visibility, and favorites, with the Moon active in Selected Target](manual_images/target.png)
+
+The table is browsing the spacecraft catalogue while the Moon remains the active target. The predicted angles appear under **Set** while the antenna is disconnected.
+
 Choose **Compact View** in the top bar or **View** menu to show side-by-side gauges, the selected target, connection and tracking state, and the motion, rate, limit, index and status indicators for each axis. **Emergency Stop** remains accessible there. **Full View** restores the main layout.
+
+![Compact View showing the selected target, antenna status, and side-by-side azimuth and elevation gauges](manual_images/compact-view.png)
 
 ## 4. Preview passes and configure the site horizon
 
@@ -79,6 +85,10 @@ Choose **Compact View** in the top bar or **View** menu to show side-by-side gau
 2. Choose **Forecast range**. The available periods are **1**, **2**, **5**, **7**, **30** and **365 days**. Forecast coverage is shown below the plots. A long-range forecast can take longer to calculate or fetch.
 3. Select a row in **Passes** to show that pass. Read the date, AOS, LOS, maximum elevation and duration. The table uses UTC. If a pass is already in progress or the forecast coverage is partial, some fields can be unavailable.
 4. Read the azimuth on the left scale and the elevation on the right scale of the time plot. The polar plot shows the path around the site. Markers identify the horizon crossings, peak elevation and the current position where applicable.
+
+![Pass Preview showing a time plot, a polar track, the orange site horizon, and the UTC pass table](manual_images/pass-preview.png)
+
+The orange profile shows the site horizon. In the polar plot it outlines the obstruction in each direction. The two endpoints of the track mark acquisition and loss of signal.
 
 The spacecraft forecast uses a separate ephemeris window. Check the displayed coverage before inferring that a blank period has no passes. An unavailable interval can mean the target data end before the requested date. Long forecasts for Earth satellites are also sensitive to TLE age and orbital changes.
 
@@ -147,12 +157,16 @@ In **SDR → IQ input**, select one of the sources below. Changing the source st
 
 Read the spectrum for a current frequency view and the waterfall for changes over time. Set the measurement frequency and bandwidth in the SDR controls or select the band in the spectrum. UDP and simulated power use dBFS, which is relative to digital full scale. Compare values at the same gain, bandwidth and sampling settings.
 
+![SDR tab receiving replay IQ from SDRBridge UDP, with the spectrum and waterfall visible](manual_images/sdr.png)
+
 ### Measure and compare noise
 
 1. Start the SDR and select a measurement band that fits within the sampled bandwidth. Open **Noise Monitor** and toggle the monitor on.
 2. Read the **Absolute** value, unit, and the **Relative** change from the stored reference. Use **Reset Rel.** while the reference conditions are stable to capture a new comparison baseline.
 3. Use **Noise avg.** to smooth the displayed noise value. Set it to **0.0 s** to use the latest FFT value. **Trace avg.** controls the SDR spectrum independently. These settings affect the displays. Scan points independently integrate fresh IQ.
 4. Use the time window, Y-axis controls and statistics controls for inspection. Select an audio output and **Test Tone** before using audible feedback.
+
+![Noise Monitor showing absolute and relative levels, a stored reference, and a change in the time trace](manual_images/noise-monitor.png)
 
 SDRBridge can replay material as a live UDP stream for spectrum and noise viewing. Monitor the packet counters and stream status when a trace appears discontinuous.
 
@@ -171,6 +185,8 @@ Precision scans need a connected antenna with fresh position feedback and a runn
 When scanning, the gauges display **Set** (target or scan centre), **Actual** (antenna feedback), **Offset** (commanded scan displacement), **Error** (Actual minus Set) and **Residual** (Actual minus the position requested with the offset). For instance, a +1.30° offset with accurate motion should produce an error near +1.30° and a residual near zero.
 
 ### Read, fit and save the result
+
+![Completed simulated GRID scan with an interpolated heatmap, elevation cut, and peak quality report](manual_images/scan.png)
 
 - **Auto fit** estimates the GRID peak from an interior local quadratic fit and the elevation cut. Cross uses the two one-dimensional cuts. Review **Post Process** for quality, the elevation cut azimuth, and any reason the result falls back to the best measured point. Select **Best measured sample** to use a recorded point directly.
 - **Interpolate map** fills supported patches between measured raster points for display. White rings identify the measured samples. The fitted peak is marked in cyan when available. A smooth image does not add RF evidence between acquired points.
