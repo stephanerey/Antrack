@@ -20,9 +20,13 @@ class IQRead:
     capture_started_monotonic: float | None = None
     capture_ended_monotonic: float | None = None
     first_sample_index: int | None = None
+    received_monotonic: float | None = None
 
 
 SIMULATION_CLOCK = "simulation_monotonic"
+UDP_RECEIVE_CLOCK = "sdrbridge_udp_receive_monotonic"
+SOAPY_READ_CLOCK = "soapy_read_monotonic"
+ESTIMATED_SCAN_CLOCKS = frozenset((UDP_RECEIVE_CLOCK, SOAPY_READ_CLOCK))
 
 
 class IQSource(Protocol):
@@ -57,10 +61,10 @@ class LocalIQSource:
         block = self._read_block()
         if block is None:
             return None
-        if started is None:
-            return IQRead(block)
         first_sample_index = self._sample_index
         self._sample_index += int(block.size)
+        if started is None:
+            return IQRead(block, first_sample_index=first_sample_index, received_monotonic=time.monotonic())
         return IQRead(
             block,
             capture_started_monotonic=started,
@@ -86,7 +90,12 @@ class SDRBridgeIQSource:
 
     def read(self) -> IQRead | None:
         block = self.receiver.read_block()
-        return IQRead(block.samples, block) if block is not None else None
+        if block is None:
+            return None
+        return IQRead(
+            block.samples, block, first_sample_index=block.first_sample_index,
+            received_monotonic=block.received_monotonic,
+        )
 
     def close(self) -> None:
         self.receiver.close()

@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import socket
 import struct
@@ -9,6 +10,8 @@ import pytest
 from PyQt5.QtWidgets import QApplication
 
 from antrack.core.instruments import sdr_client
+from antrack.core.instruments.iq_sources import UDP_RECEIVE_CLOCK
+from antrack.core.instruments.scan_measurement import ScanAcquisitionError
 from antrack.core.instruments.sdrbridge_udp import SDBUIQBlock, SDBUSampleFormat, SDBUTimeDomain
 
 
@@ -109,6 +112,84 @@ def test_udp_remote_controls_wait_and_preserve_local_frequency(no_soapy_access):
     assert client.center_freq == local_center
     assert client.snapshot_state()["source_label"] == "Simulation"
     assert client.snapshot_state()["precision_scan_available"] is True
+
+
+def test_scan_requires_live_udp_and_distinguishes_replay_and_retuning(no_soapy_access, monkeypatch):
+    client = _udp_client()
+    monkeypatch.setattr(type(client), "running", property(lambda _self: True))
+    params = dict(bandwidth_hz=25_000, band_offset_hz=0, integration_s=0.1, metric="band_power")
+    with pytest.raises(ScanAcquisitionError, match="Waiting for live"):
+        client.freeze_scan_measurement(**params)
+    initial = _remote_block()
+    client._accept_udp_block(replace(initial, replay=True))
+    with pytest.raises(ScanAcquisitionError, match="replaying"):
+        client.freeze_scan_measurement(**params)
+    client._accept_udp_block(replace(initial, discontinuity=True, change_reason="configuration_change"))
+    settings = client.freeze_scan_measurement(**params)
+    client._accept_udp_block(replace(initial, discontinuity=True, change_reason="sample_gap"))
+    client.validate_scan_measurement(settings)  # no integration in progress
+    client._accept_udp_block(replace(initial, rf_revision=11))
+    with pytest.raises(ScanAcquisitionError, match="changed"):
+        client.validate_scan_measurement(settings)
+    client._check_udp_interruption(monotonic() + 1)
+    with pytest.raises(ScanAcquisitionError, match="Waiting for live"):
+        client.freeze_scan_measurement(**params)
+
+
+def test_live_udp_scan_integrates_new_iq_and_retries_one_lost_packet(no_soapy_access, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    client = _udp_client()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reserve:
+        reserve.bind(("127.0.0.1", 0))
+        address = reserve.getsockname()
+    client.configure_udp_source(*address)
+    sequence = 0
+    header = struct.Struct(">4sBBHHBBIQQQQIIQII")
+
+    def send(amplitude):
+        nonlocal sequence
+        samples = np.full(512, amplitude, dtype="<c8").tobytes()
+        packet = header.pack(b"SDBU", 2, 2, 0, 72, 0, 0, 7, 1, sequence, sequence * 512,
+                             0, 10, 96_000, 1_420_000_000, 512, 0) + samples
+        sender.sendto(packet, address)
+        sequence += 1
+        app.processEvents()
+        sleep(0.004)
+
+    try:
+        client.start()
+        deadline = monotonic() + 2
+        while (client._udp_receiver is None or not client._udp_receiver.address) and monotonic() < deadline:
+            sleep(0.005)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender, ThreadPoolExecutor(1) as worker:
+            while not client.snapshot_state()["scan_available"] and monotonic() < deadline:
+                send(0.9)
+            settings = client.freeze_scan_measurement(
+                bandwidth_hz=25_000, band_offset_hz=0, integration_s=0.05, metric="band_power",
+            )
+            assert settings.time_source == UDP_RECEIVE_CLOCK
+            values = []
+            for amplitude in (0.25, 0.5):
+                settled = monotonic()
+                measurement = worker.submit(
+                    client.measure_scan_point, settings, not_before_monotonic=settled, cancel_requested=lambda: False,
+                )
+                inject_loss = not values
+                while not measurement.done() and monotonic() - settled < 3:
+                    point = client._scan_point
+                    if inject_loss and point is not None and point._started is not None:
+                        sequence += 1
+                        inject_loss = False
+                    send(0.9 if inject_loss else amplitude)
+                result = measurement.result(timeout=2)
+                assert result.started_monotonic >= settled + 0.1
+                assert result.sample_count == settings.sample_count
+                values.append(result.value)
+            assert client.snapshot_state()["udp_stats"]["lost_packets"] == 1
+            assert values[1] - values[0] == pytest.approx(6.0206, abs=0.01)
+    finally:
+        client.close()
 
 
 def test_soapy_timeout_does_not_fabricate_iq(monkeypatch):

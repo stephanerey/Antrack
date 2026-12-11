@@ -110,19 +110,26 @@ def test_pose_rejects_pre_move_or_status_only_timestamps(scan, position):
     assert failure.value.code == "pose_stale"
 
 
+@pytest.mark.parametrize("source", [
+    {"source_mode": "simulation", "scan_available": True, "precision_scan_available": True},
+    {"source_mode": "sdrbridge_udp", "scan_available": True, "precision_scan_available": False},
+    {"source_mode": "soapy", "scan_available": True, "precision_scan_available": False},
+])
 @pytest.mark.parametrize(("timestamp", "current_controller", "can_start"), [
     (99.99, True, True),
     (99.0, True, False),
     (99.99, False, False),
 ])
-def test_current_position_scan_uses_fresh_center_from_current_controller(scan, monkeypatch, timestamp, current_controller, can_start):
+def test_current_position_scan_uses_fresh_center_from_current_controller(
+    scan, monkeypatch, timestamp, current_controller, can_start, source,
+):
     ui, config, _, _, positions = scan
     if not current_controller:
         ui._journal_position_controller = SimpleNamespace(backend_name="mock-axis")
     positions.append(_position(timestamp, 1, azimuth=75.0))
     config.update(center_az_deg=5.0, center_el_deg=10.0, band_offset_hz=0.0, bandwidth_hz=25_000.0,
                   integration_s=0.25, metric="band_power")
-    ui.sdr_client.snapshot_state = lambda: {"precision_scan_available": True, "running": True}
+    ui.sdr_client.snapshot_state = lambda: {**source, "running": True}
     ui.sdr_client.freeze_scan_measurement = lambda **_settings: object()
     actions = []
     ui.ephem = SimpleNamespace(stop_object=lambda _key: actions.append("stop ephemeris"))
@@ -190,6 +197,31 @@ def test_measurement_uses_frozen_settings_and_confirms_pose_after_iq(scan):
     assert evidence["value"] == 1.25
     assert evidence["last_pose"]["sample_monotonic_s"] == 100.10
     assert evidence["pose_samples"] == 3
+
+
+@pytest.mark.parametrize(("middle", "failure"), [(20.0, None), (21.0, "pose_unstable"), (None, "pose_gap")])
+def test_scan_rechecks_intermediate_journal_positions_after_fft(scan, middle, failure):
+    ui, config, _, clock, positions = scan
+
+    def acquire(_settings, *, not_before_monotonic, cancel_requested, validate_pose):
+        clock.now = 100.08
+        validate_pose()
+        return ScanIQMeasurement(1.25, 100.05, 100.08, 300, 3, "simulation_monotonic", -25.0, 1.25)
+
+    _prepare_measurement(scan, acquire)
+    if middle is not None:
+        positions.append(_position(100.06, 3, azimuth=middle))
+    positions.append(_position(100.08, 4))
+    for event in positions:
+        event.kind = "antenna"
+        event.received_monotonic = event.measured_monotonic
+    ui.telemetry.recent_events = lambda **_kwargs: tuple(positions)
+    if failure:
+        with pytest.raises(_ScanPoseError) as error:
+            ui._scan_measure(config)
+        assert error.value.code == failure
+    else:
+        assert ui._scan_measure(config)["pose_samples"] == 3
 
 
 def test_measurement_is_discarded_if_antenna_telemetry_stops_before_iq_ends(scan):

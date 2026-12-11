@@ -1,5 +1,12 @@
 # Antrack changelog
 
+## [2.2.2] — 2026-12-11
+
+- Enabled scans with live SDRBridge SDBU v2 and Soapy direct. Each point drains buffered IQ after settling and opens a separate integration window. Antrack retries the point once if a UDP packet is lost during integration.
+- Labeled live scan timing as estimated in the interface and exports. Precision pointing diagnostics still require a qualified acquisition clock. Recorded UDP IQ remains available for spectrum and noise monitoring.
+- Fixed the Windows bundled Soapy adapter so it accepts the stream activation parameters supplied by Antrack. The native Windows bundle and the scan workflow were verified with a simulated receiver. Reception with a physical RSPdx remains to be checked.
+- Used position readings from the telemetry journal to check intermediate antenna reports during integration. Missing readings and movement outside tolerance still invalidate the measurement.
+
 ## [2.2.1] — 2026-12-10
 
 - Illustrated the user manual with six screenshots, available offline in Help. Added screenshots to the GitHub README.
@@ -45,6 +52,7 @@
 
 - First phase of the Python application refactor, covering paths, logging and threads.
 
+[2.2.2]: https://github.com/stephanerey/Antrack/compare/2.2.1...2.2.2
 [2.2.1]: https://github.com/stephanerey/Antrack/compare/2.2.0...2.2.1
 [2.2.0]: https://github.com/stephanerey/Antrack/compare/2.1.1...2.2.0
 [2.1.1]: https://github.com/stephanerey/Antrack/compare/2.1.0...2.1.1

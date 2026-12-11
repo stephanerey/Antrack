@@ -7,6 +7,8 @@ import json
 from math import isfinite
 from pathlib import Path
 
+from antrack.core.instruments.iq_sources import ESTIMATED_SCAN_CLOCKS
+
 
 def _number(value) -> float | None:
     return float(value) if type(value) in (int, float) and isfinite(value) else None
@@ -66,7 +68,7 @@ def scan_point_record(sample: dict, *, scan_id: str | None, index: int, metric: 
         and settled <= started < ended <= final_position_time
         and type(valid_count) is int and valid_count > 0
         and type(windows) is int and windows >= 3
-        and isinstance(time_source, str) and bool(time_source)
+        and isinstance(time_source, str) and bool(time_source) and time_source not in ESTIMATED_SCAN_CLOCKS
     )
     approach = iq.get("approach") or {}
     return {
@@ -106,8 +108,9 @@ def scan_result_record(
     qualified_count = valid_iq_samples = 0
     for index, sample in enumerate(samples, 1):
         point = scan_point_record(sample, scan_id=scan_id, index=index, metric=metric, unit=unit)
-        if point["qualified_iq"]:
+        if isinstance(point["iq_time_source"], str) and point["iq_time_source"]:
             sources.add(point["iq_time_source"])
+        if point["qualified_iq"]:
             qualified_count += 1
             valid_iq_samples += point["valid_iq_samples"]
     qualified = bool(samples) and len(sources) == 1 and qualified_count == len(samples)

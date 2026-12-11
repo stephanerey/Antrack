@@ -1,4 +1,5 @@
 import math
+from dataclasses import replace
 from threading import Thread
 from time import monotonic
 
@@ -6,7 +7,9 @@ import numpy as np
 import pytest
 
 from antrack.core.instruments import scan_measurement, sdr_client
-from antrack.core.instruments.iq_sources import IQRead, SIMULATION_CLOCK
+from antrack.core.instruments.iq_sources import (
+    IQRead, LocalIQSource, SIMULATION_CLOCK, SOAPY_READ_CLOCK, UDP_RECEIVE_CLOCK,
+)
 from antrack.core.instruments.scan_measurement import (
     ScanAcquisitionError,
     ScanIQCollector,
@@ -96,6 +99,60 @@ def test_soapy_without_verified_time_cannot_open_precision_window(monkeypatch):
             bandwidth_hz=25_000, band_offset_hz=0, integration_s=0.1, metric="band_power",
         )
     assert error.value.code == "unverified_source"
+
+
+@pytest.mark.parametrize("clock", [UDP_RECEIVE_CLOCK, SOAPY_READ_CLOCK])
+def test_receive_guard_requires_both_elapsed_time_and_discarded_samples(clock):
+    opened = monotonic() - 0.4
+    settings = replace(_settings(), time_source=clock)
+    point = ScanIQCollector(settings, opened)
+
+    def offer(offset, index, count, value):
+        point.offer(IQRead(np.full(count, value, np.complex64), first_sample_index=index,
+                           received_monotonic=opened + offset))
+
+    offer(-0.1, 0, 256, 100)  # pre-open backlog cannot satisfy the guard
+    offer(0.11, 256, 103, 100)  # a slow block arriving after the time guard
+    point.notify_packet_gap()
+    offer(0.12, 359, 24, 1)
+    offer(0.115, 383, 24, 1)  # already reordered by SDBU sample index
+    point.notify_packet_gap()
+    result = point.integrate(lambda: None)
+    assert result.value == pytest.approx(0.0)
+    assert result.started_monotonic == opened + 0.12
+    assert result.ended_monotonic >= result.started_monotonic
+
+    point = ScanIQCollector(settings, opened)
+    offer(0.01, 0, 1024, 100)
+    offer(0.02, 1024, 1024, 100)  # buffered burst must still wait for the clock
+    offer(0.11, 2048, 48, 1)
+    assert point.integrate(lambda: None).value == pytest.approx(0.0)
+
+
+def test_soapy_reads_have_local_reception_time_only(monkeypatch):
+    source = LocalIQSource(lambda: np.ones(16, np.complex64))
+    first, second = source.read(), source.read()
+    assert first.first_sample_index == 0 and second.first_sample_index == 16
+    assert first.received_monotonic <= second.received_monotonic
+    assert first.capture_started_monotonic is first.capture_ended_monotonic is None
+    monkeypatch.setattr(sdr_client, "SoapySDR", None)
+    client = sdr_client.SdrClient(settings={"SDR": {"source_mode": "soapy"}})
+    client.mode = "hardware"
+    assert not client.snapshot_state()["scan_available"]
+    client._cache_iq_block(first.samples)
+    assert client.snapshot_state()["scan_available"]
+    assert not client.snapshot_state()["precision_scan_available"]
+    settings = client.freeze_scan_measurement(
+        bandwidth_hz=25_000, band_offset_hz=0, integration_s=0.1, metric="band_power",
+    )
+    assert settings.time_source == SOAPY_READ_CLOCK
+    monkeypatch.setattr(type(client), "running", property(lambda _self: True))
+    client.validate_scan_measurement(settings)
+    old_gain = client.rf_gain
+    client.update_rf_gain(old_gain + 1)
+    client.update_rf_gain(old_gain)
+    with pytest.raises(ScanAcquisitionError, match="changed"):
+        client.validate_scan_measurement(settings)
 
 
 def test_running_simulation_and_frozen_generation():

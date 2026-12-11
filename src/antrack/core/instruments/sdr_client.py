@@ -67,11 +67,14 @@ from antrack.core.dsp import (
 )
 from antrack.core.dsp.snr import compute_band_power_metrics
 from antrack.core.instruments.iq_sources import (
+    ESTIMATED_SCAN_CLOCKS,
     IQRead,
     IQSource,
     LocalIQSource,
     SDRBridgeIQSource,
     SIMULATION_CLOCK,
+    SOAPY_READ_CLOCK,
+    UDP_RECEIVE_CLOCK,
 )
 from antrack.core.instruments.scan_measurement import (
     MAX_SCAN_FFT_SIZE,
@@ -108,7 +111,7 @@ SMOOTHING_PRESETS = {
 SDR_SOURCE_MODES = ("soapy", "sdrbridge_udp", "simulation")
 DEFAULT_SDRBRIDGE_BIND_HOST = "127.0.0.1"
 DEFAULT_SDRBRIDGE_BIND_PORT = 7355
-_UDP_INTERRUPTION_S = 0.75
+_LIVE_IQ_MAX_AGE_S = 0.75
 
 
 class SdrClient(QObject):
@@ -159,6 +162,7 @@ class SdrClient(QObject):
         self._latest_spectrum_db: np.ndarray | None = None
         self._latest_timestamp = 0.0
         self._data_generation = 0
+        self._scan_generation = 0
         self._iq_sequence = 0
         self._display_sequence = 0
         self._rf_tune_requested = threading.Event()
@@ -889,13 +893,14 @@ class SdrClient(QObject):
                     continue
                 now = time.monotonic()
                 if block is None:
-                    self._fail_scan_point("source_timeout", "The SDR reader returned no IQ during the scan point.")
                     if self.source_mode == "sdrbridge_udp":
                         self._check_udp_interruption(now)
                     else:
+                        self._fail_scan_point("source_timeout", "The SDR reader returned no IQ during the scan point.")
                         self._reset_if_iq_exists()
                 elif block.remote is not None:
                     self._accept_udp_block(block.remote)
+                    self._offer_scan_iq(block, generation)
                 else:
                     self._offer_scan_iq(block, generation)
                     self._cache_iq_block(block.samples, generation=generation)
@@ -936,9 +941,14 @@ class SdrClient(QObject):
         ))
         changed = new_rf != old_rf
         resumed = self._udp_status != "receiving"
-        if changed or resumed or block.discontinuity:
-            self._reset_acquisition()
+        reset = changed or resumed or block.discontinuity
         with self._state_lock:
+            if reset:
+                # A transport gap invalidates the current FFT, but does not
+                # change the RF settings of later points in the same scan.
+                self._reset_acquisition_locked(
+                    packet_gap=not (changed or resumed) and block.change_reason == "sample_gap",
+                )
             if changed:
                 self.sample_rate = float(block.sample_rate_hz)
                 self.center_freq = float(block.center_frequency_hz)
@@ -966,15 +976,17 @@ class SdrClient(QObject):
                 "received_monotonic": block.received_monotonic,
             }
             self._udp_status = "receiving"
+        if reset:
+            self.data_reset.emit()
         self._cache_iq_block(block.samples)
-        if changed or resumed:
+        if changed or resumed or previous.get("replay") != block.replay:
             self._emit_settings_changed()
 
     def _check_udp_interruption(self, now: float) -> None:
         if self._udp_status != "receiving":
             return
         last_received = self._udp_metadata.get("received_monotonic")
-        if last_received is not None and now - last_received >= _UDP_INTERRUPTION_S:
+        if last_received is not None and now - last_received >= _LIVE_IQ_MAX_AGE_S:
             self._udp_status = "interrupted"
             self._reset_acquisition()
             self._emit_status("SDRBridge UDP interrupted. Waiting for new IQ samples.")
@@ -1207,10 +1219,15 @@ class SdrClient(QObject):
             self._reset_acquisition_locked()
         self.data_reset.emit()
 
-    def _reset_acquisition_locked(self) -> None:
+    def _reset_acquisition_locked(self, *, packet_gap: bool = False) -> None:
         if self._scan_point is not None:
-            self._scan_point.fail("stream_changed", "The SDR stream changed during the scan point.")
+            if packet_gap:
+                self._scan_point.notify_packet_gap()
+            else:
+                self._scan_point.fail("stream_changed", "The SDR stream changed during the scan point.")
         self._data_generation += 1
+        if not packet_gap:
+            self._scan_generation += 1
         self._latest_iq = None
         self._latest_timestamp = 0.0
         self._iq_history_size = 0
@@ -1562,7 +1579,7 @@ class SdrClient(QObject):
             normalized = "auto"
         if normalized == self.if_mode:
             return
-        self.if_mode = normalized
+        self._set_rf_control("if_mode", normalized)
         if self.mode == "hardware" and self._sdr is not None and normalized != "auto":
             self._write_setting(["if_mode", "ifMode", "if_khz", "ifKhz"], normalized)
         self._emit_settings_changed()
@@ -1622,8 +1639,17 @@ class SdrClient(QObject):
         self._refresh_plot_interval()
         self._emit_settings_changed()
 
+    def _set_rf_control(self, attribute: str, value: int | float | str | bool) -> None:
+        """Invalidate frozen Soapy measurements even if a control is later restored."""
+        with self._state_lock:
+            if self.mode == "hardware" and getattr(self, attribute) != value:
+                self._scan_generation += 1
+                if self._scan_point is not None:
+                    self._scan_point.fail("stream_changed", "Soapy receiver settings changed during the scan.")
+            setattr(self, attribute, value)
+
     def update_if_gain(self, value: int) -> None:
-        self.if_gain = int(value)
+        self._set_rf_control("if_gain", int(value))
         if self.mode == "hardware" and self._sdr is not None:
             if not self._apply_component_gain("IFGR", self.if_gain):
                 try:
@@ -1633,13 +1659,13 @@ class SdrClient(QObject):
         self._emit_settings_changed()
 
     def update_rf_gain(self, value: int) -> None:
-        self.rf_gain = int(value)
+        self._set_rf_control("rf_gain", int(value))
         if self.mode == "hardware" and self._sdr is not None:
             self._apply_component_gain("RFGR", self.rf_gain)
         self._emit_settings_changed()
 
     def update_agc(self, enabled: bool) -> None:
-        self.agc = bool(enabled)
+        self._set_rf_control("agc", bool(enabled))
         if self.mode == "hardware" and self._sdr is not None:
             try:
                 self._sdr.setGainMode(SOAPY_SDR_RX, 0, self.agc)
@@ -1648,7 +1674,7 @@ class SdrClient(QObject):
         self._emit_settings_changed()
 
     def set_antenna(self, antenna: str) -> None:
-        self.antenna = str(antenna or "")
+        self._set_rf_control("antenna", str(antenna or ""))
         if self.mode == "hardware" and self._sdr is not None and self.antenna:
             try:
                 self._sdr.setAntenna(SOAPY_SDR_RX, 0, self.antenna)
@@ -1686,22 +1712,22 @@ class SdrClient(QObject):
         self._emit_settings_changed()
 
     def set_bias_tee(self, enabled: bool) -> None:
-        self.bias_tee = bool(enabled)
+        self._set_rf_control("bias_tee", bool(enabled))
         self._write_setting(["biasT_ctrl", "biasTEnable", "biasT"], self.bias_tee)
         self._emit_settings_changed()
 
     def set_fm_notch(self, enabled: bool) -> None:
-        self.fm_notch = bool(enabled)
+        self._set_rf_control("fm_notch", bool(enabled))
         self._write_setting(["rfnotch_ctrl", "rfNotch_ctrl", "rf_notch", "fmnotch_ctrl"], self.fm_notch)
         self._emit_settings_changed()
 
     def set_dab_notch(self, enabled: bool) -> None:
-        self.dab_notch = bool(enabled)
+        self._set_rf_control("dab_notch", bool(enabled))
         self._write_setting(["dabnotch_ctrl", "dabNotch_ctrl", "dab_notch"], self.dab_notch)
         self._emit_settings_changed()
 
     def set_ppm(self, value: float) -> None:
-        self.ppm = float(value)
+        self._set_rf_control("ppm", float(value))
         self._apply_frequency_correction()
         self._emit_settings_changed()
 
@@ -1729,7 +1755,7 @@ class SdrClient(QObject):
         last_received = metadata.get("received_monotonic")
         connected = (
             self._udp_status == "receiving" and last_received is not None
-            and time.monotonic() - last_received < _UDP_INTERRUPTION_S
+            and time.monotonic() - last_received < _LIVE_IQ_MAX_AGE_S
         )
         return {
             "udp_bind_host": self.udp_bind_host,
@@ -1741,12 +1767,22 @@ class SdrClient(QObject):
             "udp_metadata": metadata,
         }
 
-    def _precision_scan_timing(self) -> tuple[str | None, str]:
+    def _scan_timing(self) -> tuple[str | None, str]:
         if self.source_mode == "simulation":
             return SIMULATION_CLOCK, ""
         if self.source_mode == "sdrbridge_udp":
-            return None, "SDRBridge UDP does not provide a verified acquisition clock for precision scans."
-        return None, "SoapySDR does not provide a verified acquisition clock for precision scans."
+            received = self._udp_metadata.get("received_monotonic")
+            if (self._udp_status != "receiving" or received is None
+                    or time.monotonic() - received >= _LIVE_IQ_MAX_AGE_S):
+                return None, "Waiting for live SDRBridge UDP samples. Check the sender and UDP settings."
+            if self._udp_metadata.get("replay"):
+                return None, "SDRBridge is replaying recorded IQ. Switch to live input before scanning."
+            return UDP_RECEIVE_CLOCK, ""
+        if self.mode != "hardware":
+            return None, "Soapy direct has no active receiver. Connect a radio or select Simulation."
+        if self._latest_iq is None or time.monotonic() - self._latest_timestamp >= _LIVE_IQ_MAX_AGE_S:
+            return None, "Waiting for live samples from the Soapy receiver."
+        return SOAPY_READ_CLOCK, ""
 
     def snapshot_state(self) -> dict[str, Any]:
         sources = list(self.hwinfo.get("sources", []))
@@ -1754,13 +1790,19 @@ class SdrClient(QObject):
         label_index = self.source_index if self.source_mode == "soapy" else 0
         if sources and 0 <= int(label_index) < len(sources):
             source_label = str(sources[int(label_index)].get("label", ""))
-        scan_clock, scan_unavailable_reason = self._precision_scan_timing()
+        scan_clock, scan_unavailable_reason = self._scan_timing()
+        estimated = scan_clock in ESTIMATED_SCAN_CLOCKS
         return {
             "mode": self.mode,
             "source_mode": self.source_mode,
             "rf_control_remote": self.source_mode == "sdrbridge_udp",
-            "precision_scan_available": scan_clock is not None,
-            "precision_scan_unavailable_reason": scan_unavailable_reason,
+            "scan_available": scan_clock is not None,
+            "scan_time_source": scan_clock,
+            "scan_unavailable_reason": scan_unavailable_reason,
+            "precision_scan_available": scan_clock is not None and not estimated,
+            "precision_scan_unavailable_reason": (
+                "Live IQ timing is estimated from local reception." if estimated else scan_unavailable_reason
+            ),
             "sample_rate_hz": float(self.sample_rate),
             "center_freq_hz": float(self.center_freq),
             "receiver_freq_hz": float(self.receiver_freq_hz),
@@ -1820,7 +1862,7 @@ class SdrClient(QObject):
                 "invalid_settings", f"Scan integration must be between 0 and {MAX_SCAN_INTEGRATION_S:g} seconds.",
             )
         with self._state_lock:
-            time_source, reason = self._precision_scan_timing()
+            time_source, reason = self._scan_timing()
             if time_source is None:
                 raise ScanAcquisitionError("unverified_source", reason)
             if not (math.isfinite(self.sample_rate) and self.sample_rate > 0
@@ -1831,7 +1873,7 @@ class SdrClient(QObject):
             if metric == "snr_absolute" and not math.isfinite(self.noise_floor_ref_db):
                 raise ScanAcquisitionError("invalid_settings", "Absolute SNR requires a finite reference noise level.")
             return ScanMeasurementSettings(
-                generation=self._data_generation,
+                generation=self._scan_generation,
                 time_source=time_source,
                 metric=metric,
                 bandwidth_hz=bandwidth_hz,
@@ -1847,8 +1889,9 @@ class SdrClient(QObject):
     def _check_scan_generation(self, settings: ScanMeasurementSettings) -> None:
         if not self.running:
             raise ScanAcquisitionError("stream_stopped", "Start the SDR before taking a scan measurement.")
-        if settings.generation != self._data_generation or self._precision_scan_timing()[0] != settings.time_source:
-            raise ScanAcquisitionError("stream_changed", "The SDR source or RF setup changed during the scan.")
+        clock, reason = self._scan_timing()
+        if settings.generation != self._scan_generation or clock != settings.time_source:
+            raise ScanAcquisitionError("stream_changed", reason or "The SDR source or RF setup changed during the scan.")
 
     def validate_scan_measurement(self, settings: ScanMeasurementSettings) -> None:
         """Check that a scan's frozen capture stream is still running and unchanged."""
@@ -1863,7 +1906,8 @@ class SdrClient(QObject):
     def _offer_scan_iq(self, block: IQRead, generation: int) -> None:
         with self._state_lock:
             point = self._scan_point
-            if point is not None and point.settings.generation == generation == self._data_generation:
+            if (point is not None and point.settings.generation == self._scan_generation
+                    and generation == self._data_generation):
                 point.offer(block)
 
     def measure_scan_point(
@@ -1892,7 +1936,19 @@ class SdrClient(QObject):
             point = ScanIQCollector(settings, time.monotonic())
             self._scan_point = point
         try:
-            measurement = point.integrate(check_point)
+            try:
+                measurement = point.integrate(check_point)
+            except ScanAcquisitionError as exc:
+                if exc.code != "packet_gap" or settings.time_source != UDP_RECEIVE_CLOCK:
+                    raise
+                # One complete retry at the same verified pose. Never splice
+                # samples across a gap or retry a retune, stop or source change.
+                check_point()
+                with self._state_lock:
+                    self._check_scan_generation(settings)
+                    point = ScanIQCollector(settings, time.monotonic())
+                    self._scan_point = point
+                measurement = point.integrate(check_point)
             self.validate_scan_measurement(settings)
             check_point()
             return measurement

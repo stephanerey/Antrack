@@ -243,11 +243,11 @@ class _Device:
             raise RuntimeError(_text(self._api._Device_lastError()) or "Could not initialize the SDR stream.")
         return handle
 
-    def activateStream(self, stream: int) -> None:
-        self._api._check(self._api._Device_activateStream(self._handle, stream, 0, 0, 0))
+    def activateStream(self, stream: int, flags: int = 0, timeNs: int = 0, numElems: int = 0) -> None:
+        self._api._check(self._api._Device_activateStream(self._handle, stream, flags, timeNs, numElems))
 
-    def deactivateStream(self, stream: int) -> None:
-        self._api._check(self._api._Device_deactivateStream(self._handle, stream, 0, 0))
+    def deactivateStream(self, stream: int, flags: int = 0, timeNs: int = 0) -> None:
+        self._api._check(self._api._Device_deactivateStream(self._handle, stream, flags, timeNs))
 
     def closeStream(self, stream: int) -> None:
         self._api._check(self._api._Device_closeStream(self._handle, stream))

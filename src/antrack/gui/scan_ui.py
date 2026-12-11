@@ -32,6 +32,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from antrack.core.instruments.scan_measurement import RECEIVE_GUARD_S
 from antrack.gui.replay_ui import block_live_command_during_replay
 from antrack.gui.widgets.heatmap_widget import HeatmapWidget
 from antrack.tracking.axis_limits import guarded_axis_errors
@@ -155,6 +156,10 @@ class ScanUiMixin:
         self.scan_repeat_interval_spin.setSuffix(" s")
         self.scan_repeat_checkbox.setChecked(True)
         self.scan_progress_label = QLabel("-", config_group)
+        self.scan_timing_label = QLabel(config_group)
+        if getattr(self, "sdr_client", None) is not None:
+            self.sdr_client.settings_changed.connect(self._refresh_scan_timing)
+            self._refresh_scan_timing(self.sdr_client.snapshot_state())
         self.scan_eta_label = QLabel("Points: 0 / 0 | Elapsed: 00:00 | Remaining: calculating... | End: --", config_group)
         self.scan_orbit_scan_label = QLabel("-", config_group)
         self.scan_next_wait_label = QLabel("-", config_group)
@@ -208,7 +213,8 @@ class ScanUiMixin:
         config_layout.addWidget(QLabel("Next"), 4, 4)
         config_layout.addLayout(next_wait_row, 4, 5)
         config_layout.addLayout(repeat_row, 5, 0, 1, 3)
-        config_layout.addWidget(self.scan_interpolate_checkbox, 5, 3, 1, 3)
+        config_layout.addWidget(self.scan_interpolate_checkbox, 5, 3)
+        config_layout.addWidget(self.scan_timing_label, 5, 4, 1, 2)
         config_layout.addWidget(self.scan_eta_label, 6, 0, 1, 6)
         config_layout.setColumnStretch(1, 1)
         config_layout.setColumnStretch(3, 1)
@@ -483,6 +489,27 @@ class ScanUiMixin:
         self.scan_metric_combo.currentIndexChanged.connect(self._on_scan_preview_controls_changed)
         self.scan_auto_export_checkbox.toggled.connect(self._on_scan_auto_export_toggled)
         self.scan_interpolate_checkbox.toggled.connect(self._on_scan_interpolate_toggled)
+
+    def _refresh_scan_timing(self, source: dict) -> None:
+        mode = source.get("source_mode")
+        hint = ""
+        if mode == "simulation":
+            text = "Simulated IQ"
+        elif mode == "sdrbridge_udp" and (source.get("udp_metadata") or {}).get("replay"):
+            text = "UDP replay · view only"
+            hint = "Switch SDRBridge to live input before scanning."
+        elif mode == "soapy" and source.get("mode") != "hardware":
+            text = "Soapy · no receiver"
+            hint = "Connect a radio or select Simulation."
+        else:
+            name = "UDP" if mode == "sdrbridge_udp" else "Soapy"
+            text = f"{name} · estimated timing"
+            hint = (
+                f"Each point discards at least {RECEIVE_GUARD_S * 1000:g} ms of IQ after settling. "
+                "Timing uses local reception. Extra buffering can delay samples."
+            )
+        self.scan_timing_label.setText(text)
+        self.scan_timing_label.setToolTip(hint)
 
     def _build_scan_config(self) -> dict:
         center_mode = self._scan_combo_value(self.scan_center_mode_combo, "tracking_relative")
@@ -908,7 +935,7 @@ EL +1  o--o--o--o--o
             "session_id", "scan_id", "sample_index", "strategy", "center_mode", "metric",
             "span_deg", "step_deg", "az", "el", "value", "timestamp", "phase", "axis",
             "theoretical_az", "theoretical_el", "offset_az", "offset_el",
-            "relative_az_deg", "relative_el_deg",
+            "relative_az_deg", "relative_el_deg", "iq_time_source",
         ]
 
     @staticmethod
@@ -936,6 +963,7 @@ EL +1  o--o--o--o--o
             "offset_el": sample.get("offset_el", ""),
             "relative_az_deg": sample.get("relative_az_deg", ""),
             "relative_el_deg": sample.get("relative_el_deg", ""),
+            "iq_time_source": (sample.get("iq_evidence") or {}).get("time_source", ""),
         }
 
     def _write_scan_auto_export_sample(self, sample: dict) -> None:
@@ -1337,12 +1365,12 @@ EL +1  o--o--o--o--o
 
     def _prepare_scan_session(self, config: dict) -> bool:
         source = self.sdr_client.snapshot_state()
-        if not source.get("precision_scan_available", False):
-            reason = source.get("precision_scan_unavailable_reason") or "The selected SDR input cannot provide fresh scan samples."
-            QMessageBox.warning(self, "Scan", reason)
-            return False
         if not source.get("running", False):
             QMessageBox.warning(self, "Scan", "Start the SDR before running a scan.")
+            return False
+        if not source.get("scan_available", source.get("precision_scan_available", False)):
+            reason = source.get("scan_unavailable_reason") or "Wait for live SDR samples before scanning."
+            QMessageBox.warning(self, "Scan", reason)
             return False
         if not self.has_connection():
             QMessageBox.warning(self, "Scan", "Connect the antenna before starting a scan.")
@@ -1559,7 +1587,9 @@ EL +1  o--o--o--o--o
     def _scan_read_pose(self, point: dict, config: dict) -> dict[str, float | int]:
         self._check_scan_active(config)
         events = self.telemetry.latest_many("antenna", "target")
-        now = time.monotonic()
+        return self._scan_pose_from_events(point, config, events, time.monotonic())
+
+    def _scan_pose_from_events(self, point: dict, config: dict, events: dict, now: float) -> dict:
         position = self._scan_fresh_antenna_position(events.get("antenna"), config, now)
         if position["sample_monotonic_s"] <= config["_scan_motion_applied_monotonic_s"]:
             raise _ScanPoseError("pose_stale", "Awaiting a fresh antenna position after the scan move.")
@@ -1904,9 +1934,8 @@ EL +1  o--o--o--o--o
         pose = config["_scan_pose_evidence"]
         pose_samples = 1
 
-        def validate_pose() -> None:
+        def accept_pose(current: dict) -> None:
             nonlocal pose, pose_samples
-            current = self._scan_read_pose(point, config)
             elapsed = current["sample_monotonic_s"] - pose["sample_monotonic_s"]
             sequence_step = current["sample_sequence"] - pose["sample_sequence"]
             if elapsed == 0.0 and sequence_step == 0:
@@ -1915,6 +1944,24 @@ EL +1  o--o--o--o--o
                 raise _ScanPoseError("pose_gap", "An antenna position was missed during scan integration.")
             pose = current
             pose_samples += 1
+
+        def validate_pose() -> None:
+            current = self._scan_read_pose(point, config)
+            # FFT processing can span several antenna reports. Recheck each
+            # intervening reading against the target known at that instant.
+            history = getattr(self.telemetry, "recent_events", None)
+            if (current["sample_sequence"] > pose["sample_sequence"] + 1 and history is not None
+                    and current["sample_monotonic_s"] - pose["sample_monotonic_s"] <= config["pose_max_age_s"]):
+                events = {}
+                for event in history(duration_s=config["pose_max_age_s"] + _TARGET_MAX_AGE_S):
+                    if event.kind == "target":
+                        events["target"] = event
+                    elif event.kind == "antenna":
+                        sequence = event.payload.get("position_sample_sequence")
+                        if isinstance(sequence, int) and pose["sample_sequence"] < sequence < current["sample_sequence"]:
+                            events["antenna"] = event
+                            accept_pose(self._scan_pose_from_events(point, config, events, event.received_monotonic))
+            accept_pose(current)
 
         measurement = sdr_client.measure_scan_point(
             config["_scan_iq_settings"], not_before_monotonic=settled_at,

@@ -221,8 +221,8 @@ level. **Trace avg.** controls spectrum smoothing independently.
 
 The UDP and simulated inputs show normalized power in dBFS. Antrack clears
 incomplete FFT windows across packet losses and stream or RF changes.
-The spectrum and Noise Monitor can use the UDP stream while precision scans
-require sample timing that proves the acquisition is fresh after stabilization.
+Live **SDRBridge UDP** and **Soapy direct** both support scans. SDRBridge
+replay is available for the spectrum and Noise Monitor only.
 
 ## Scan measurement
 
@@ -239,11 +239,13 @@ stay within tolerance through the first reading at or after the last IQ
 sample. The IQ budget is twice the duration rounded to whole FFT windows plus
 0.5 s, with a minimum of 1 s.
 
-Precision scanning is currently available with **Simulation**. **Soapy direct**
-and **SDRBridge UDP** continue to support live displays. Precision measurements
-with those inputs require verified acquisition timestamps that can be compared
-with the antenna position timestamps. Reception time and replay timestamps
-cannot establish that timing.
+**Estimated timing** means the live scan uses the PC's reception clock.
+After settling, Antrack waits at least 100 ms and discards at least 100 ms
+of samples before integrating. It retries a point once after a UDP packet
+gap. A retune, stream restart or persistent loss interrupts the scan.
+Radio and network buffering can delay IQ, so these results are excluded
+from precision pointing diagnostics. **Simulation** uses its own generation
+clock. The sample CSV records the timing source in `iq_time_source`.
 
 ### Scan peak and map
 

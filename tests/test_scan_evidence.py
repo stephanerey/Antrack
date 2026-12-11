@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from antrack.core.instruments.iq_sources import SOAPY_READ_CLOCK, UDP_RECEIVE_CLOCK
 from antrack.gui import scan_ui
 from antrack.tracking.scan_evidence import point_approach, scan_point_record, scan_result_record, write_solar_result
 
@@ -36,6 +37,25 @@ def test_scan_evidence_uses_timed_capture_and_real_readback():
     point = scan_point_record(sample, scan_id="sun", index=1, metric="band_power", unit="dBFS")
     assert not point["qualified_iq"]
     assert point["valid_iq_samples"] is None
+
+
+@pytest.mark.parametrize("source", [UDP_RECEIVE_CLOCK, SOAPY_READ_CLOCK])
+def test_live_scan_timing_is_preserved_without_qualifying_capture(source):
+    sample = _solar_sample()
+    sample["iq_evidence"]["time_source"] = source
+    point = scan_point_record(sample, scan_id="sun", index=1, metric="band_power", unit="dBFS")
+    summary = scan_result_record(
+        {"samples": [sample]}, scan_id="sun", context={}, metric="band_power", unit="dBFS",
+    )
+    for record in (point, summary):
+        assert record["iq_time_source"] == source
+        assert not record["qualified_iq"]
+        assert record["valid_iq_samples"] is None
+    assert point["time_basis"] != "iq_capture_monotonic"
+    row = scan_ui.ScanUiMixin._scan_sample_csv_row(
+        sample, config={}, session_id="s", scan_id=1, sample_index=1,
+    )
+    assert row["iq_time_source"] == source
 
 
 def test_point_approach_handles_azimuth_wrap_and_unknown_direction():

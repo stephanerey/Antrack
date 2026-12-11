@@ -166,6 +166,7 @@ class ScanSession(QObject):
                     "theoretical_el",
                     "offset_az",
                     "offset_el",
+                    "iq_time_source",
                 ],
             )
             writer.writeheader()
@@ -181,6 +182,7 @@ class ScanSession(QObject):
                         "theoretical_el": sample.get("theoretical_el"),
                         "offset_az": sample.get("offset_az"),
                         "offset_el": sample.get("offset_el"),
+                        "iq_time_source": (sample.get("iq_evidence") or {}).get("time_source"),
                     }
                 )
         return path

@@ -1,4 +1,4 @@
-# Antrack 2.2.1 User Manual
+# Antrack 2.2.2 User Manual
 
 Antrack predicts where an astronomical target is, points an antenna through a compatible controller, and records the pointing and RF measurements. You can browse targets, preview passes, inspect saved sessions, and try the SDR displays with the antenna disconnected.
 
@@ -172,14 +172,16 @@ SDRBridge can replay material as a live UDP stream for spectrum and noise viewin
 
 ## 8. Measure and export a scan
 
-Precision scans need a connected antenna with fresh position feedback and a running source whose IQ acquisition time can be compared with antenna position time. **Simulation** provides qualified IQ timing for the scan workflow. **Soapy direct** and **SDRBridge UDP** support live spectrum and noise measurements. Precision scan availability for those sources requires acquisition timestamp qualification. Packet arrival time and replay timestamps alone do not establish that samples were acquired after the antenna stabilized.
+Connect the antenna and confirm fresh position feedback. In **SDR**, start **Soapy direct** with a connected receiver or **SDRBridge UDP** with a live SDBU v2 sender. Wait for the spectrum to appear. **Receiving replay IQ** means SDRBridge is playing a recording. Switch it to live input before scanning. To test with synthetic IQ, select **Simulation** explicitly.
+
+**Estimated timing** in the Scan tab means the PC timestamps incoming IQ. After the antenna settles, Antrack waits at least 100 ms and discards at least 100 ms of incoming samples before it starts integrating. The two checks run together. Extra buffering in the receiver or network can still delay samples. Increase **Settle (s)** if necessary. The map and peak fit remain available. Precision pointing diagnostics exclude these measurements. Sample CSV and solar JSON exports record the timing source in `iq_time_source`.
 
 ### Plan and run
 
 1. In **Scan → Scan Configuration**, choose **Tracking relative** for offsets around a target already being tracked. Use **Current position** for a fixed scan around the latest measured antenna pointing. A tracking-relative scan requires active tracking and valid target ephemerides.
 2. Choose **GRID** for a two-dimensional raster. It follows the raster with an elevation cut at the peak azimuth. **Cross (experimental)** takes one cut per axis. Spiral and adaptive modes are also marked experimental in the application.
 3. Set the span, angular step and measurement band. Choose **Band power** or a supported experimental SNR metric. Begin with a span and step that cover the expected beam with enough physical samples on both sides of the maximum. Verify that the whole requested region is reachable.
-4. Set **Settle (s)** for the stable-position dwell, then **Integration (s)** for the acquisition window that follows. At each point, Antrack requires fresh stable position readings and opens a new IQ window. Each measurement needs at least three complete, non-overlapping FFT windows. Integration and motion checks keep the preceding point's data out of the next measurement. Expect points with unstable motion, stale feedback, gaps or insufficient IQ to fail or be unavailable.
+4. Set **Settle (s)** for the stable-position dwell, then **Integration (s)** for the measurement window. Each point starts with an empty IQ buffer and needs at least three complete, non-overlapping FFT windows. If a UDP packet is lost during integration, Antrack discards that window and retries once at the same position. Repeated loss, unstable motion, stale feedback, a stream restart or an RF change can interrupt the scan.
 5. Press **Start** in the Scan tab. Check progress and the estimate for completion. Use **Pause**, **Resume** and **Stop** as needed. Uncheck **Repeat While Tracking** for a single pass through a tracking-relative scan. Use **Auto export CSV** only when you want automatic files from a sequence.
 
 When scanning, the gauges display **Set** (target or scan centre), **Actual** (antenna feedback), **Offset** (commanded scan displacement), **Error** (Actual minus Set) and **Residual** (Actual minus the position requested with the offset). For instance, a +1.30° offset with accurate motion should produce an error near +1.30° and a residual near zero.
@@ -239,7 +241,7 @@ The project includes a Python reference client. From a source checkout, run `py 
 ### Common symptoms
 
 - **No pointing feedback.** Confirm the mode, endpoint, power and physical link. In AxisDriver, check the COM port, baud rate and both addresses. Compare the firmware, position age, index and alarm in **Axis Parameters**. If the link is unreliable, use **RS485 Monitor** and verify that no other program is using the port.
-- **Track or scan is blocked.** Inspect connection, target validity, reference, motor alarm, forbidden ranges and travel. **Pass Preview → Before Tracking** explains preview holds. For scans, check the SDR source and timestamp capability, then confirm fresh position data and an active tracker for **Tracking relative**. If a replay is open, close it and return to the live view before issuing movement commands.
+- **Track or scan is blocked.** Inspect connection, target validity, reference, motor alarm, forbidden ranges and travel. **Pass Preview → Before Tracking** explains preview holds. For scans, check for live SDR samples, fresh position data and an active tracker for **Tracking relative**. If a replay is open, close it and return to the live view before issuing movement commands.
 - **Pass list stops before the requested date.** Read the UTC coverage shown under the plots. Check current ephemerides and network access, the chosen date range and the site profile. If you recently applied an artificial horizon, restart Antrack and confirm **Active site**.
 - **A spacecraft has no rows or distance.** Select the object, wait for its current trajectory to load and check its source and coverage. For a configured flyby, inspect the precise window and the loaded table. Horizons data sufficient to compute position can still lack occultation or a planet/spacecraft Doppler breakdown.
 - **UDP input is silent.** Start both the SDRBridge sender and Antrack's SDR, match destination and listening address and port, use SDBU v2, and check that the port can be bound and the packets can reach it. On separate machines, choose the interface and check the Windows firewall on the receiving PC.

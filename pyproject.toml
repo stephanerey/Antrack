@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "antrack"
-version = "2.2.1"
+version = "2.2.2"
 authors = [{name = "Stéphane Rey"}]
 license = "GPL-3.0-or-later"
 description = "Antenna tracking and control application"

@@ -731,7 +731,10 @@ class SdrUiMixin:
             if loss:
                 text += f" · {loss} missing packets"
             self.sdr_input_status.setText(text)
-            self.sdr_input_status.setToolTip("RF settings come from the SDBU v2 sender. Precision scans are unavailable with this source.")
+            self.sdr_input_status.setToolTip(
+                "RF settings come from the SDBU v2 sender. Live scans use estimated reception timing. "
+                "Recorded IQ is for monitoring only."
+            )
         else:
             self._sdr_udp_receiving = False
             simulated = self._sdr_source_mode == "simulation" or snapshot.get("mode") == "dummy"

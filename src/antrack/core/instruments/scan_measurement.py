@@ -13,7 +13,7 @@ import numpy as np
 
 from antrack.core.dsp import compute_power_spectrum_db, frequency_axis, make_window
 from antrack.core.dsp.snr import db_to_linear_power, linear_power_to_db
-from antrack.core.instruments.iq_sources import IQRead
+from antrack.core.instruments.iq_sources import ESTIMATED_SCAN_CLOCKS, IQRead
 
 
 MIN_SCAN_FFT_WINDOWS = 3
@@ -21,6 +21,9 @@ MAX_SCAN_FFT_SIZE = 262_144
 MAX_SCAN_INTEGRATION_S = 30.0
 _MAX_PENDING_SAMPLES = 8_388_608  # 64 MiB of complex64 independent of integration time.
 _CHECK_INTERVAL_S = 0.020
+# Drain both queued bursts and slow arrivals. This reduces buffer carry-over,
+# but cannot turn a receiver clock into a hardware acquisition timestamp.
+RECEIVE_GUARD_S = 0.1
 
 
 class ScanAcquisitionError(RuntimeError):
@@ -54,7 +57,8 @@ class ScanMeasurementSettings:
     @property
     def timeout_s(self) -> float:
         # Allow for frame rounding, scheduling, and FFT processing.
-        return max(1.0, 2.0 * self.sample_count / self.sample_rate_hz + 0.5)
+        guard = RECEIVE_GUARD_S if self.time_source in ESTIMATED_SCAN_CLOCKS else 0.0
+        return guard + max(1.0, 2.0 * self.sample_count / self.sample_rate_hz + 0.5)
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,12 +88,20 @@ class ScanIQCollector:
         self._error: ScanAcquisitionError | None = None
         self._started: float | None = None
         self._ended: float | None = None
+        self._receive_timed = settings.time_source in ESTIMATED_SCAN_CLOCKS
+        self._discard_samples = math.ceil(settings.sample_rate_hz * RECEIVE_GUARD_S)
 
     def fail(self, code: str, message: str) -> None:
         with self._condition:
             if self._error is None:
                 self._error = ScanAcquisitionError(code, message)
                 self._condition.notify_all()
+
+    def notify_packet_gap(self) -> None:
+        with self._condition:
+            # No FFT spans a gap while draining or once all IQ is in hand.
+            if 0 < self._received < self.settings.sample_count:
+                self.fail("packet_gap", "SDRBridge UDP lost samples during the scan point.")
 
     def offer(self, block: IQRead) -> None:
         with self._condition:
@@ -98,6 +110,21 @@ class ScanIQCollector:
             started = block.capture_started_monotonic
             ended = block.capture_ended_monotonic
             sample_index = block.first_sample_index
+            if self._receive_timed:
+                received = block.received_monotonic
+                if received is None or not math.isfinite(received):
+                    self.fail("missing_receive_time", "The SDR block has no local reception time.")
+                    return
+                if received < self.opened_monotonic + RECEIVE_GUARD_S or self._discard_samples > 0:
+                    if self._started is not None:
+                        self.fail("discontinuity", "A delayed SDR packet crossed the scan window boundary.")
+                    elif received >= self.opened_monotonic:
+                        self._discard_samples -= int(block.samples.size)
+                    return
+                # SDBU reorders by sample index. Ordered blocks may have arrived
+                # in reverse order, or in one burst with identical host times.
+                started = received if self._ended is None else self._ended
+                ended = max(started, received)
             if (started is None or ended is None or sample_index is None
                     or not math.isfinite(started) or not math.isfinite(ended)
                     or started > ended or sample_index < 0):
@@ -150,8 +177,12 @@ class ScanIQCollector:
         window_power = float(np.sum(window)) ** 2
         windows_done = 0
         filled = 0
+        next_check = 0.0
         while windows_done < settings.fft_windows:
-            check_point()
+            now = time.monotonic()
+            if now >= next_check:
+                check_point()
+                next_check = now + _CHECK_INTERVAL_S
             samples = self._next_block()
             if samples is None:
                 continue
