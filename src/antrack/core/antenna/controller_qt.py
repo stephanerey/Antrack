@@ -130,6 +130,11 @@ class AntennaControllerQt(QObject):
     def supports_manual_jog(self) -> bool:
         return self.backend.supports_manual_jog()
 
+    def manual_jog_block_reason(self, axis: str, direction: str) -> str | None:
+        if isinstance(self.backend, AxisDriverBackend):
+            return self.backend.manual_jog_block_reason(axis, direction)
+        return None
+
     def supports_absolute_targets(self) -> bool:
         return self.backend.supports_absolute_targets()
 

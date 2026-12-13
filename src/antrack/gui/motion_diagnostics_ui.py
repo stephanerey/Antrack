@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from concurrent.futures import CancelledError
 from dataclasses import dataclass
+from datetime import UTC
 from pathlib import Path
 from threading import Event, Thread
 from time import monotonic
@@ -33,7 +34,7 @@ from PyQt5.QtWidgets import (
 from antrack.core.motion_diagnostics import MotionDiagnostics, analyze_motion
 from antrack.core.replay import ReplaySession
 from antrack.core.telemetry import TelemetryEvent, TelemetryJournal, iter_session
-from antrack.tracking.motion_pointing_model import PointingAnalysis, analyze_pointing
+from antrack.tracking.motion_pointing_model import PointingAnalysis, PointingResidual, PointingValidation, analyze_pointing
 
 
 _LIVE_REFRESH_MS = 1000
@@ -103,6 +104,24 @@ def _pointing_events(
         yield from journal.recent_events()
 
 
+def _validation_events(
+    paths: tuple[Path, ...], active_path: Path, cancelled: Event,
+) -> Iterator[TelemetryEvent]:
+    for path in paths:
+        if path == active_path:
+            raise ValueError("Choose a closed session for validation.")
+        last = None
+        for event in iter_session(path):
+            if cancelled.is_set():
+                raise CancelledError()
+            last = event
+            if event.kind in ("scan_measurement", "scan_result"):
+                yield event
+        if last is None or last.kind != "session" or last.payload.get("state") != "closed" or not last.valid:
+            raise ValueError(f"Validation archive {path.name} is missing its closing session record.")
+        yield last
+
+
 def _cell(value, digits: int = 2) -> str:
     if value is None:
         return _UNAVAILABLE
@@ -156,9 +175,11 @@ class MotionDiagnosticsPage(QWidget):
         self._motion_job: tuple[tuple, Event] | None = None
         self._pointing_job: tuple[int, Event] | None = None
         self._pointing_archives: tuple[Path, ...] = ()
+        self._validation_archives: tuple[Path, ...] = ()
         self._command_times: tuple[float, ...] = ()
         self._cursor_s = 0.0
         self._play_epoch: tuple[float, float] | None = None
+        self._follow_time_range = True
 
         self._results = _WorkerResults()
         self._results.motion.connect(self._motion_finished, Qt.QueuedConnection)
@@ -183,6 +204,8 @@ class MotionDiagnosticsPage(QWidget):
         self.window_combo = QComboBox()
         for label, seconds in (("30 s", 30), ("2 min", 120), ("5 min", 300), ("15 min", 900)):
             self.window_combo.addItem(label, seconds)
+        self.reset_view_button = QPushButton("Reset View")
+        self.reset_view_button.setToolTip("Fit the plots and resume automatic time scrolling.")
         self.source_label = QLabel("Waiting for motion telemetry")
         self.source_label.setTextFormat(Qt.PlainText)
         self.source_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -206,6 +229,7 @@ class MotionDiagnosticsPage(QWidget):
         controls.addWidget(QLabel("Window"))
         controls.addWidget(self.window_combo)
         controls.addWidget(self.rate_mode_combo)
+        controls.addWidget(self.reset_view_button)
         controls.addWidget(self.source_label, 1)
         self.pages = QTabWidget()
         self.pages.addTab(self._build_timeline(), "Timeline")
@@ -217,9 +241,10 @@ class MotionDiagnosticsPage(QWidget):
 
         self.live_button.clicked.connect(self.use_live)
         self.open_button.clicked.connect(self._choose_session)
-        self.axis_combo.currentIndexChanged.connect(self._draw_motion)
-        self.rate_mode_combo.currentIndexChanged.connect(self._draw_motion)
+        self.axis_combo.currentIndexChanged.connect(self._rescale_motion_axes)
+        self.rate_mode_combo.currentIndexChanged.connect(self._rescale_motion_axes)
         self.window_combo.currentIndexChanged.connect(self._window_changed)
+        self.reset_view_button.clicked.connect(self._reset_timeline_view)
         self.play_button.clicked.connect(self._toggle_playback)
         self.play_slider.valueChanged.connect(self._seek_slider)
         self.pages.currentChanged.connect(self._page_changed)
@@ -231,6 +256,7 @@ class MotionDiagnosticsPage(QWidget):
         accent = self.palette().color(QPalette.Link)
         self.canvas = pg.GraphicsLayoutWidget()
         self.canvas.setBackground(background)
+        self.canvas.setToolTip("Scroll to zoom. Drag to pan. In Live, changing the time range holds the visible data. Reset View resumes automatic scrolling.")
         self.position_plot = self.canvas.addPlot(row=0, col=0)
         self.rate_plot = self.canvas.addPlot(row=1, col=0)
         self.error_plot = self.canvas.addPlot(row=2, col=0)
@@ -239,7 +265,8 @@ class MotionDiagnosticsPage(QWidget):
         self._cursors = []
         for plot in self._plots:
             plot.setMenuEnabled(False)
-            plot.setMouseEnabled(x=False, y=False)
+            plot.setMouseEnabled(x=True, y=plot is not self.command_plot)
+            plot.getViewBox().sigRangeChangedManually.connect(self._timeline_range_changed)
             plot.hideButtons()
             plot.showGrid(x=True, y=plot is not self.command_plot, alpha=0.2)
             plot.getAxis("left").setWidth(68)
@@ -321,12 +348,208 @@ class MotionDiagnosticsPage(QWidget):
         layout = QVBoxLayout(page)
         layout.addLayout(buttons)
         layout.addWidget(self.pointing_status)
-        layout.addWidget(self.pointing_table, 1)
+        self.pointing_views = QTabWidget()
+        self.pointing_views.addTab(self.pointing_table, "Findings")
+        self.pointing_views.addTab(self._build_correction_preview(), "Correction Preview")
+        self.pointing_views.addTab(self._build_independent_validation(), "Independent Validation")
+        layout.addWidget(self.pointing_views, 1)
         self.add_pointing_button.clicked.connect(self._choose_pointing_archives)
         self.clear_pointing_button.clicked.connect(self._clear_pointing_archives)
         self.analyze_pointing_button.clicked.connect(self._start_pointing_job)
         self.clear_pointing_button.setEnabled(False)
         return page
+
+    def _build_independent_validation(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        controls = QHBoxLayout()
+        self.add_validation_button = QPushButton("Add validation archives…")
+        self.clear_validation_button = QPushButton("Clear validation")
+        self.run_validation_button = QPushButton("Validate model")
+        controls.addWidget(self.add_validation_button)
+        controls.addWidget(self.clear_validation_button)
+        controls.addStretch()
+        controls.addWidget(self.run_validation_button)
+        layout.addLayout(controls)
+        self.validation_selection = QLabel()
+        self.validation_selection.setTextFormat(Qt.PlainText)
+        self.validation_selection.setWordWrap(True)
+        layout.addWidget(self.validation_selection)
+        self.validation_summary = QLabel()
+        self.validation_summary.setTextFormat(Qt.PlainText)
+        self.validation_summary.setWordWrap(True)
+        layout.addWidget(self.validation_summary)
+        self.validation_table = _table(("UTC", "AZ (°)", "EL (°)", "Before (°)", "After (°)", "Target / scan"))
+        layout.addWidget(self.validation_table, 1)
+        self.add_validation_button.clicked.connect(self._choose_validation_archives)
+        self.clear_validation_button.clicked.connect(self._clear_validation_archives)
+        self.run_validation_button.clicked.connect(lambda: self._start_pointing_job(validate=True))
+        self._update_validation_controls()
+        self._show_independent_validation(None)
+        return page
+
+    def _choose_validation_archives(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileNames(
+            self, "Add closed validation sessions", str(self._sessions_directory), "Antrack sessions (*.jsonl)",
+        )
+        if chosen:
+            paths = tuple(Path(path).resolve() for path in chosen)
+            self._validation_archives = tuple(dict.fromkeys((*self._validation_archives, *paths)))
+            self._update_validation_controls()
+            self._show_independent_validation(None)
+
+    def _clear_validation_archives(self) -> None:
+        self._validation_archives = ()
+        self._update_validation_controls()
+        self._show_independent_validation(None)
+
+    def _update_validation_controls(self) -> None:
+        count = len(self._validation_archives)
+        idle = self._pointing_job is None
+        self.add_validation_button.setEnabled(idle)
+        self.clear_validation_button.setEnabled(idle and count > 0)
+        self.run_validation_button.setEnabled(idle and count > 0)
+        self.validation_selection.setText(
+            f"{count} validation archive{'s' if count != 1 else ''} selected."
+            if count else "Choose closed sessions recorded separately from the training scans."
+        )
+        self.validation_selection.setToolTip("\n".join(str(path) for path in self._validation_archives))
+
+    def _show_independent_validation(self, result: PointingValidation | None) -> None:
+        if result is None:
+            self.validation_summary.setText(
+                "Training uses the current source and the archives added above."
+                " Validation uses the closed archives selected here."
+            )
+            _fill_table(self.validation_table, ())
+            return
+
+        comparison = result.comparison
+        if comparison is None:
+            self.validation_summary.setText(" ".join(result.notes))
+            _fill_table(self.validation_table, ())
+            return
+        rows = comparison.residuals
+        sessions = f"{result.session_count} separate session{'s' if result.session_count != 1 else ''}"
+        self.validation_summary.setText("\n".join((
+            f"{len(rows)} of {result.scan_count} scans usable from {sessions} "
+            f"at {comparison.rf_frequency_hz / 1e6:,.3f} MHz.\n"
+            f"Weighted RMS error {comparison.before_rmse_deg:.3f}° before · "
+            f"{comparison.after_rmse_deg:.3f}° estimated after.",
+            *result.notes,
+        )))
+        _fill_table(self.validation_table, (
+            (
+                row.captured_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S"), row.az_deg, row.el_deg,
+                f"{row.before_deg:.3f}", f"{row.after_deg:.3f}", f"{row.target} · {row.scan_id[:12]}",
+            )
+            for row in rows
+        ))
+        for index, row in enumerate(rows):
+            item = self.validation_table.item(index, self.validation_table.columnCount() - 1)
+            item.setToolTip(f"Session {row.session_id}\nScan {row.scan_id}")
+
+    def _build_correction_preview(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        self.correction_summary = QLabel("Analyze RF scans to preview a pointing correction.")
+        self.correction_summary.setTextFormat(Qt.PlainText)
+        self.correction_summary.setWordWrap(True)
+        layout.addWidget(self.correction_summary)
+
+        foreground = self.palette().color(QPalette.Text)
+        accent = self.palette().color(QPalette.Link)
+        self.correction_plot = pg.PlotWidget(background=self.palette().color(QPalette.Window))
+        self.correction_plot.setMenuEnabled(False)
+        self.correction_plot.setLabel("bottom", "Scan azimuth", units="°")
+        self.correction_plot.setLabel("left", "Pointing error", units="°")
+        self.correction_plot.showGrid(x=True, y=True, alpha=0.2)
+        for axis in ("left", "bottom"):
+            self.correction_plot.getAxis(axis).setTextPen(foreground)
+            self.correction_plot.getAxis(axis).enableAutoSIPrefix(False)
+        self.correction_before = pg.ScatterPlotItem(
+            symbol="o", size=8, pen=pg.mkPen(foreground), brush=None,
+            hoverable=True, tip=self._correction_sample_tip,
+        )
+        self.correction_after = pg.ScatterPlotItem(
+            symbol="d", size=7, pen=None, brush=accent,
+            hoverable=True, tip=self._correction_sample_tip,
+        )
+        self.correction_plot.addItem(self.correction_before)
+        self.correction_plot.addItem(self.correction_after)
+
+        chart = QWidget()
+        chart_layout = QVBoxLayout(chart)
+        chart_layout.setContentsMargins(0, 0, 0, 0)
+        legend = QHBoxLayout()
+        legend.addWidget(QLabel("○  Measured before"))
+        estimated_key = QLabel("◆  Estimated after")
+        estimated_key.setStyleSheet(f"color: {accent.name()}")
+        legend.addWidget(estimated_key)
+        legend.addStretch()
+        chart_layout.addLayout(legend)
+        chart_layout.addWidget(self.correction_plot, 1)
+
+        self.correction_table = _table(("UTC", "AZ (°)", "EL (°)", "Before (°)", "After (°)", "Target / scan"))
+        self.correction_details = QSplitter(Qt.Vertical)
+        self.correction_details.addWidget(chart)
+        self.correction_details.addWidget(self.correction_table)
+        self.correction_details.setStretchFactor(0, 3)
+        self.correction_details.setStretchFactor(1, 2)
+        self.correction_details.setSizes([270, 166])
+        self.correction_details.hide()
+        layout.addWidget(self.correction_details, 1)
+        return page
+
+    @staticmethod
+    def _correction_sample_tip(_x: float, _y: float, row: PointingResidual) -> str:
+        sector = row.sector_start_deg
+        return (
+            f"{row.target} · {row.captured_at.astimezone(UTC):%Y-%m-%d %H:%M:%S UTC}\n"
+            f"AZ {row.az_deg:.2f}° · EL {row.el_deg:.2f}°\n"
+            f"Measured {row.before_deg:.3f}° · estimated {row.after_deg:.3f}°\n"
+            f"Excluded azimuth sector {sector}°–{sector + 90}°\n"
+            f"Scan {row.scan_id}\nSession {row.session_id}"
+        )
+
+    def _show_correction_preview(self, result: PointingAnalysis | None) -> None:
+        preview = result.preview if result is not None else None
+        self.correction_details.setVisible(preview is not None)
+        if preview is None:
+            message = "Analyze RF scans to preview a pointing correction."
+            if result is not None and result.rows:
+                message = f"Correction preview unavailable. {result.rows[0].detail}"
+            self.correction_summary.setText(message)
+            self.correction_summary.setToolTip("")
+            self.correction_before.clear()
+            self.correction_after.clear()
+            _fill_table(self.correction_table, ())
+            return
+
+        rows = preview.residuals
+        self.correction_summary.setText(
+            f"Weighted RMS error {preview.before_rmse_deg:.3f}° before · "
+            f"{preview.after_rmse_deg:.3f}° estimated after · "
+            f"{len(rows)} scans at {preview.rf_frequency_hz / 1e6:,.3f} MHz\n"
+            "Each estimate excludes the scan’s 90° azimuth sector from the fit. Read-only preview."
+        )
+        self.correction_summary.setToolTip(f"Pointing context {preview.pointing_context}")
+        azimuth = [sample.az_deg for sample in rows]
+        self.correction_before.setData(azimuth, [sample.before_deg for sample in rows], data=rows)
+        self.correction_after.setData(azimuth, [sample.after_deg for sample in rows], data=rows)
+        self.correction_plot.setXRange(0.0, 360.0, padding=0)
+        self.correction_plot.enableAutoRange(y=True)
+        _fill_table(self.correction_table, (
+            (
+                sample.captured_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S"),
+                sample.az_deg, sample.el_deg, f"{sample.before_deg:.3f}", f"{sample.after_deg:.3f}",
+                f"{sample.target} · {sample.scan_id[:12]}",
+            )
+            for sample in rows
+        ))
+        for index, sample in enumerate(rows):
+            item = self.correction_table.item(index, self.correction_table.columnCount() - 1)
+            item.setToolTip(self._correction_sample_tip(0.0, 0.0, sample))
 
     def _choose_session(self) -> None:
         selected, _ = QFileDialog.getOpenFileName(
@@ -367,8 +590,7 @@ class MotionDiagnosticsPage(QWidget):
         self.playback_controls.setVisible(path is not None)
         self._set_playback_enabled(False)
         self._clear_pointing_result()
-        self._draw_motion()
-        self._refresh_motion()
+        self._reset_timeline_view()
 
     def _request_key(self) -> tuple:
         window_s = float(self.window_combo.currentData())
@@ -376,7 +598,7 @@ class MotionDiagnosticsPage(QWidget):
         return self._generation, window_s, interval
 
     def _refresh_motion(self) -> None:
-        if self._closed or self._source_failed or self._motion_job is not None:
+        if self._closed or self._source_failed or self._motion_job is not None or self._live_view_held():
             return
         if self.pages.currentIndex() != 0 and self._source_path is None:
             return
@@ -409,7 +631,7 @@ class MotionDiagnosticsPage(QWidget):
     @pyqtSlot(object, object, str)
     def _motion_finished(self, key: tuple, view: _MotionView | None, error: str) -> None:
         self._motion_job = None
-        if self._closed:
+        if self._closed or self._live_view_held():
             return
         generation, requested_window, _ = key
         if generation == self._generation:
@@ -437,11 +659,33 @@ class MotionDiagnosticsPage(QWidget):
 
     def _window_changed(self) -> None:
         self._view = None
-        self._refresh_motion()
+        self._reset_timeline_view()
 
     def _page_changed(self, page: int) -> None:
+        self.reset_view_button.setVisible(page == 0)
         if page == 0:
             self._refresh_motion()
+
+    def _timeline_range_changed(self, axes: list[bool]) -> None:
+        if axes[0]:
+            self._follow_time_range = False
+            if self._live_view_held():
+                self.source_label.setText("Live journal · view held")
+
+    def _live_view_held(self) -> bool:
+        return self._source_path is None and self._view is not None and not self._follow_time_range
+
+    def _rescale_motion_axes(self) -> None:
+        for plot in (self.position_plot, self.rate_plot, self.error_plot):
+            plot.getViewBox().enableAutoRange(y=True)
+        self._draw_motion()
+
+    def _reset_timeline_view(self) -> None:
+        self._follow_time_range = True
+        if self._source_path is None and self._view is not None:
+            self.source_label.setText("Live journal")
+        self._rescale_motion_axes()
+        self._refresh_motion()
 
     def _draw_motion(self) -> None:
         data = self._view.motion if self._view is not None else None
@@ -498,7 +742,7 @@ class MotionDiagnosticsPage(QWidget):
             notes = (*notes, f"Orders table shows the latest {_TABLE_ROWS} records in this window.")
         self.motion_notes.setText("  •  ".join(notes))
         self.motion_notes.setToolTip("\n".join(notes))
-        if data is not None:
+        if data is not None and self._follow_time_range:
             interval = self._view.interval or (data.start_s, data.end_s)
             start, end = interval
             self.position_plot.setXRange(start, max(start + 0.01, end), padding=0)
@@ -565,6 +809,8 @@ class MotionDiagnosticsPage(QWidget):
 
     def _clear_pointing_result(self) -> None:
         _fill_table(self.pointing_table, ())
+        self._show_correction_preview(None)
+        self._show_independent_validation(None)
         if self._pointing_archives:
             self.pointing_status.setText(f"{len(self._pointing_archives)} additional archive(s) selected.")
         else:
@@ -589,13 +835,14 @@ class MotionDiagnosticsPage(QWidget):
         self.clear_pointing_button.setEnabled(False)
         self._clear_pointing_result()
 
-    def _start_pointing_job(self) -> None:
+    def _start_pointing_job(self, *, validate: bool = False) -> None:
         if self._closed or self._pointing_job is not None:
             return
         journal, live = self._journal, self._source_path is None
         paths = self._pointing_archives
         if self._source_path is not None:
             paths = tuple(dict.fromkeys((self._source_path, *paths)))
+        validation_paths = self._validation_archives if validate else ()
         generation = self._generation
         cancellation = Event()
         self._pointing_job = generation, cancellation
@@ -604,9 +851,16 @@ class MotionDiagnosticsPage(QWidget):
         self.analyze_pointing_button.setEnabled(False)
         self.add_pointing_button.setEnabled(False)
         self.clear_pointing_button.setEnabled(False)
+        self._update_validation_controls()
+        if validation_paths:
+            self.validation_summary.setText("Reading independent scan evidence…")
 
         def work(cancelled: Event) -> PointingAnalysis:
-            return analyze_pointing(_pointing_events(journal, live, paths, cancelled))
+            validation = (
+                _validation_events(validation_paths, journal.path.resolve(), cancelled)
+                if validation_paths else None
+            )
+            return analyze_pointing(_pointing_events(journal, live, paths, cancelled), validation_events=validation)
 
         Thread(
             target=_run_local_job, args=(generation, work, cancellation, self._results.pointing.emit),
@@ -621,15 +875,20 @@ class MotionDiagnosticsPage(QWidget):
         self.analyze_pointing_button.setEnabled(True)
         self.add_pointing_button.setEnabled(True)
         self.clear_pointing_button.setEnabled(bool(self._pointing_archives))
+        self._update_validation_controls()
         if generation != self._generation:
             return
         if result is None:
             self.pointing_status.setText("Cannot read scan evidence." if error else "No scan evidence.")
             self.pointing_status.setToolTip(error)
+            if error:
+                self.validation_summary.setText(error)
             return
         _fill_table(self.pointing_table, (
             (row.name, row.value, row.unit, row.status, row.detail) for row in result.rows
         ))
+        self._show_correction_preview(result)
+        self._show_independent_validation(result.validation)
         count = f"{result.eligible_scan_count}/{result.scan_count} scans usable"
         self.pointing_status.setText("  •  ".join((count, *result.notes)))
         self.pointing_status.setToolTip(self.pointing_status.text())

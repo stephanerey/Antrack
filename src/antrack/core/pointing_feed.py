@@ -56,7 +56,10 @@ def _doppler(data: dict, reason: str | None) -> dict:
         radial = _number(fields.get("radial_velocity_km_s"))
         if factor is None or radial is None:
             return dict(factor=None, radial_velocity_km_s=None, reason=_text(fields.get("reason")) or fallback)
-        return dict(factor=factor, radial_velocity_km_s=radial, reason=None)
+        valid = dict(factor=factor, radial_velocity_km_s=radial, reason=None)
+        if term_source := _text(fields.get("source")):
+            valid["source"] = term_source
+        return valid
 
     total = term(values, reason or "range_rate_unavailable")
     planet = values.get("planet")

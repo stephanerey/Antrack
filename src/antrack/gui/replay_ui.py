@@ -243,7 +243,7 @@ class ReplayTargetPanel(QWidget):
         display_values = {
             "Azimuth": _format_angle(view.target_az_deg),
             "Elevation": _format_angle(view.target_el_deg),
-            "Distance (km)": self._decimal(payload.get("dist_km"), ".0f"),
+            "Distance (km)": (self._decimal(payload.get("dist_km"), ",.0f") or _UNAVAILABLE).replace(",", " "),
             "RA": self._coordinate(payload.get("ra_hms"), ("h", "m", "s")),
             "DEC": self._coordinate(payload.get("dec_dms"), ("°", "′", "″")),
             "Distance (AU)": self._decimal(payload.get("dist_au"), ".4g"),

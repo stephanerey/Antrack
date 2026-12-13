@@ -31,6 +31,7 @@ from antrack.core.dsp.snr import (
     compute_trace_band_power_metrics,
 )
 from antrack.gui.dialogs.auto_gain_table import AutoGainTableDialog
+from antrack.gui.instruments.iq_timing_ui import IQTimingDialog
 from antrack.gui.widgets.frequency_control import FrequencyControlWidget
 from antrack.gui.widgets.level_meter import LevelMeterWidget
 from antrack.gui.widgets.spectrum_plot import SpectrumPlotWidget
@@ -134,6 +135,9 @@ class SdrUiMixin:
         self.sdr_udp_settings_button = QPushButton("UDP settings…", controls_widget)
         self.sdr_udp_settings_button.clicked.connect(self._show_sdr_udp_settings)
         input_row.addWidget(self.sdr_udp_settings_button)
+        self.sdr_iq_timing_button = QPushButton("IQ Timing…", controls_widget)
+        self.sdr_iq_timing_button.clicked.connect(self._show_sdr_iq_timing)
+        input_row.addWidget(self.sdr_iq_timing_button)
         self.sdr_input_status = QLabel(controls_widget)
         self.sdr_input_status.setTextFormat(Qt.PlainText)
         self.sdr_input_status.setWordWrap(True)
@@ -771,6 +775,15 @@ class SdrUiMixin:
             matches = dialog.file_page.sections.findItems("SDR", Qt.MatchFixedString)
             if matches:
                 dialog.file_page.sections.setCurrentItem(matches[0])
+
+    def _show_sdr_iq_timing(self) -> None:
+        dialog = getattr(self, "_sdr_iq_timing_dialog", None)
+        if dialog is None:
+            dialog = IQTimingDialog(self.sdr_client, self)
+            self._sdr_iq_timing_dialog = dialog
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
     def _apply_sdr_input_settings(self, settings: dict) -> None:
         if not hasattr(self, "sdr_client"):
@@ -1552,6 +1565,8 @@ class SdrUiMixin:
         QTimer.singleShot(400, self._schedule_sdr_snr_display_update)
 
     def close_sdr_ui(self) -> None:
+        if getattr(self, "_sdr_iq_timing_dialog", None) is not None:
+            self._sdr_iq_timing_dialog.close()
         if getattr(self, "sdr_auto_gain_dialog", None) is not None:
             self.sdr_auto_gain_dialog.close()
         if getattr(self, "sdr_client", None) is not None:

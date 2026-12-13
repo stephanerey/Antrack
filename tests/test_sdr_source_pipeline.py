@@ -225,20 +225,30 @@ def test_live_loopback_source_produces_fft_and_releases_socket_on_mode_change(no
     try:
         client.start()
         assert wait_for(lambda: client._udp_receiver is not None and client._udp_receiver.address is not None)
+        client.iq_timing.start()
         header = struct.Struct(">4sBBHHBBIQQQQIIQII")
         samples = np.full(128, 0.25j, dtype="<c8").tobytes()
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
             for sequence in range(8):
                 packet = header.pack(
-                    b"SDBU", 2, 2, 0, 72, 0, 0, 7, 1, sequence, sequence * 128, 0,
+                    b"SDBU", 2, 2, 3, 72, 1, 0, 7, 1, sequence, sequence * 128, round(sequence * 128e9 / 96_000),
                     10, 96_000, 1_420_000_000, 128, 0,
                 ) + samples
                 sender.sendto(packet, ("127.0.0.1", port))
         assert wait_for(lambda: client.data_storage.y is not None)
+        assert wait_for(lambda: sum(row.event == "iq" for row in client.iq_timing.rows()) == 8)
         assert client.snapshot_state()["udp_stats"]["delivered_packets"] == 8
         assert client.snapshot_state()["udp_metadata"]["sample_format"] == "CF32"
+        rows = tuple(row for row in client.iq_timing.rows() if row.event == "iq")
+        assert [row.block.first_sample_index for row in rows] == list(range(0, 1024, 128))
+        assert rows[0].block.hardware_timestamp
+        assert rows[0].block.clock_domain == "device_relative"
+        assert rows[0].block.timestamp_ns == 0
+        assert rows[0].block.received_monotonic_ns > 0
+        assert not client.snapshot_state()["precision_scan_available"]
 
         assert client.set_source_mode("simulation")
+        assert client.iq_timing.status().reason == "stream_stopped"
         assert not client.running
         assert client.data_storage.y is None
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as bound_again:

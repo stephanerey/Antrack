@@ -16,6 +16,7 @@ from skyfield.positionlib import ICRF
 
 from antrack.tracking.doppler import doppler_payload, projected_range_rate
 from antrack.tracking.horizon import ArtificialHorizon
+from antrack.tracking.horizons_doppler import HORIZONS_DOPPLER_TERMS_SOURCE, HorizonsDopplerCache
 from antrack.tracking.horizons_occultation import OccultationTrajectoryCache
 from antrack.tracking.horizons_precision import (
     FlybyDiagnostics, HorizonsLiveRangeRateCache, HorizonsPrecisionCache, ObserverSite, PrecisionWindow,
@@ -35,6 +36,7 @@ from antrack.utils.paths import (
 
 
 _HORIZONS_LIVE_RATE_SOURCE = "JPL Horizons · topocentric · 10 s"
+_HORIZONS_FLYBY_RATE_SOURCE = "JPL Horizons · flyby · 10 s"
 
 
 class SimpleSignal:
@@ -197,6 +199,7 @@ class EphemerisService:
         self._occultation_cache = None
         self._precision_cache = None
         self._live_range_rate_cache = None
+        self._horizons_doppler_cache = None
         site = None
         longitude, latitude, elevation = (getattr(self.observer, key, None) for key in ("longitude", "latitude", "altitude"))
         if all(value is not None and math.isfinite(value) for value in (longitude, latitude, elevation)):
@@ -211,6 +214,7 @@ class EphemerisService:
                 elevation_m=site.elevation_m,
             )
             self._live_range_rate_cache = HorizonsLiveRangeRateCache(self._sc_repo.horizons, site, logger=self.logger)
+            self._horizons_doppler_cache = HorizonsDopplerCache(self._sc_repo.horizons, logger=self.logger)
         if precision_window is not None:
             provider = self._sc_repo.horizons if self._sc_repo is not None else None
             self._precision_cache = HorizonsPrecisionCache(provider, precision_window, site, logger=self.logger)
@@ -351,6 +355,14 @@ class EphemerisService:
             pass
         return []
 
+    def solar_system_ephemeris(self):
+        """Share the local planetary kernel and Horizons transport with the map."""
+        from antrack.tracking.solar_system import SolarSystemEphemeris
+
+        return SolarSystemEphemeris(
+            self.planets, getattr(self.observer, "timescale", None), self._sc_repo,
+        )
+
     def queue_spacecraft_refresh(self, names, *, priority: int = 0) -> None:
         repo = self._sc_repo
         if repo is not None:
@@ -378,6 +390,9 @@ class EphemerisService:
         live_range_rate = getattr(self, "_live_range_rate_cache", None)
         if live_range_rate is not None:
             live_range_rate.close()
+        doppler_cache = getattr(self, "_horizons_doppler_cache", None)
+        if doppler_cache is not None:
+            doppler_cache.close()
         if self._sc_repo is not None:
             self._sc_repo.horizons.close_track_queue()
         self._spacecraft_refresh_executor.shutdown(wait=False, cancel_futures=True)
@@ -431,8 +446,7 @@ class EphemerisService:
             "dist_au": sample.distance_au, "dist_km": sample.distance_au * AU_KM,
             "range_rate_km_s": sample.range_rate_km_s, "distance_reference": "topocentric",
             "ephemeris_source": "Horizons · 10 s", "precision_status": "ready",
-            "doppler": doppler_payload(when, sample.range_rate_km_s, source="JPL Horizons · flyby · 10 s",
-                                       quality="interpolated", is_spacecraft=True),
+            "doppler": self._horizons_spacecraft_doppler(name, t, when, sample, _HORIZONS_FLYBY_RATE_SOURCE),
             "data_error": None,
         }
 
@@ -700,6 +714,15 @@ class EphemerisService:
             doppler_source = (payload.get("doppler") or {}).get("source")
             if spacecraft_refresh_due and site_cache is not None and doppler_source in (None, _HORIZONS_LIVE_RATE_SOURCE):
                 site_cache.queue_refresh(name, t_now.utc_datetime(), self._spacecraft_geometry_executor.submit)
+            doppler_cache = getattr(self, "_horizons_doppler_cache", None)
+            if (key == "primary" and doppler_cache is not None
+                    and doppler_source in (_HORIZONS_LIVE_RATE_SOURCE, _HORIZONS_FLYBY_RATE_SOURCE)):
+                range_cache = self._precision_cache if doppler_source == _HORIZONS_FLYBY_RATE_SOURCE else site_cache
+                sample = range_cache.sample_at(name, t_now.utc_datetime()) if range_cache is not None else None
+                if sample is not None:
+                    doppler_cache.queue_refresh(
+                        name, float(t_now.tdb), sample.distance_au, self._spacecraft_geometry_executor.submit,
+                    )
             payload['name'] = name
             el = payload.get('el')
 
@@ -1116,9 +1139,20 @@ class EphemerisService:
         cache = getattr(self, "_live_range_rate_cache", None)
         sample = cache.sample_at(name, when) if cache is not None else None
         if sample is not None:
-            return doppler_payload(when, sample.range_rate_km_s, source=_HORIZONS_LIVE_RATE_SOURCE,
-                                   quality="interpolated", is_spacecraft=True)
+            return self._horizons_spacecraft_doppler(name, t, when, sample, _HORIZONS_LIVE_RATE_SOURCE)
         return doppler_payload(when, is_spacecraft=True)
+
+    def _horizons_spacecraft_doppler(self, name, t, when, sample, source) -> dict:
+        cache = getattr(self, "_horizons_doppler_cache", None)
+        receiver = self._vantage() if cache is not None else None
+        terms = cache.terms_at(name, t, sample, receiver) if receiver is not None else None
+        return doppler_payload(
+            when, sample.range_rate_km_s, source=source, quality="interpolated", is_spacecraft=True,
+            primary_name=terms.primary_name if terms is not None else None,
+            planet_rate_km_s=terms.planet_km_s if terms is not None else None,
+            spacecraft_rate_km_s=terms.spacecraft_km_s if terms is not None else None,
+            terms_source=HORIZONS_DOPPLER_TERMS_SOURCE if terms is not None else None,
+        )
 
     def _compute_payload(self, obj_type: str, name: str, t) -> dict:
         az = el = dist_km = dist_au = None

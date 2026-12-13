@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from antrack.gui.scan_ui import ScanUiMixin
+from antrack.tracking import scan_session
 from antrack.tracking.scan_cross import estimate_cross_offset, generate_cross_points
 from antrack.tracking.scan_grid import generate_grid_points
 from antrack.tracking.scan_peak import (
@@ -190,6 +191,25 @@ def test_scan_session_recovers_synthetic_offset():
     assert all("theoretical_az" in sample for sample in result["samples"])
     assert all("offset_az" in sample for sample in result["samples"])
     assert all("relative_az_deg" in sample for sample in result["samples"])
+
+
+def test_completed_solar_grid_fits_the_raster_without_refinement(monkeypatch):
+    def beam_fit(samples, *, solar_diameter_deg):
+        assert solar_diameter_deg == 0.53
+        assert len(samples) == 9 and all(sample["phase"] == "main" for sample in samples)
+        return {"status": "unresolved", "reason": "Fixture"}
+
+    monkeypatch.setattr(scan_session, "fit_solar_beam", beam_fit)
+    session = ScanSession(move_to=lambda _az, _el: None, measure=lambda _config: -10.0)
+    session._run({
+        "strategy": "grid", "center_az_deg": 130.0, "center_el_deg": 40.0,
+        "span_deg": 1.0, "step_deg": 0.5, "settle_s": 0.0,
+        "_scan_solar_disk": (0.53, "nominal diameter"),
+    })
+    assert session.latest_result["solar_beam"] == {
+        "status": "unresolved", "reason": "Fixture", "disk_source": "nominal diameter",
+    }
+    assert session.latest_result["elevation_samples"]
 
 
 def test_parabolic_peak_recovers_known_sub_step_maximum():

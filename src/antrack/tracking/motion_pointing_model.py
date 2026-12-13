@@ -10,6 +10,7 @@ import math
 
 import numpy as np
 
+from antrack.core.instruments.iq_sources import ESTIMATED_SCAN_CLOCKS
 from antrack.core.telemetry import TelemetryEvent
 
 
@@ -40,6 +41,39 @@ class PointingFinding:
 
 
 @dataclass(frozen=True, slots=True)
+class PointingResidual:
+    scan_id: str
+    session_id: str
+    target: str
+    captured_at: datetime
+    az_deg: float
+    el_deg: float
+    before_deg: float
+    after_deg: float
+
+    @property
+    def sector_start_deg(self) -> int:
+        return int(self.az_deg // 90) * 90
+
+
+@dataclass(frozen=True, slots=True)
+class PointingPreview:
+    pointing_context: str
+    rf_frequency_hz: int
+    before_rmse_deg: float
+    after_rmse_deg: float
+    residuals: tuple[PointingResidual, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PointingValidation:
+    scan_count: int
+    session_count: int
+    comparison: PointingPreview | None
+    notes: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class PointingAnalysis:
     scan_count: int
     eligible_scan_count: int
@@ -50,6 +84,8 @@ class PointingAnalysis:
     fit_rmse_deg: float | None
     rows: tuple[PointingFinding, ...]
     notes: tuple[str, ...]
+    preview: PointingPreview | None = None
+    validation: PointingValidation | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +93,7 @@ class _Observation:
     context: tuple[str, int]
     captured_at: datetime
     session: str
+    scan_id: str
     target: str
     az: float
     el: float
@@ -98,6 +135,7 @@ def _observation(event: TelemetryEvent) -> tuple[_Observation | None, str | None
         not event.valid
         or payload.get("qualified_iq") is not True
         or not isinstance(clock, str) or not clock.strip()
+        or clock in ESTIMATED_SCAN_CLOCKS
         or "replay" in clock.casefold()
         or type(valid_iq_samples) is not int or valid_iq_samples <= 0
         or payload.get("center_mode") != "tracking_relative"
@@ -132,6 +170,7 @@ def _observation(event: TelemetryEvent) -> tuple[_Observation | None, str | None
         (context, round(frequency)),
         event.measured_at or event.received_at,
         event.session_id,
+        payload["scan_id"],
         target,
         az % 360.0,
         el,
@@ -180,18 +219,25 @@ def _rmse(residual: np.ndarray, weights: np.ndarray) -> float:
     return float(np.sqrt(np.average(np.sum(residual ** 2, axis=1), weights=weights ** 2)))
 
 
+@dataclass(frozen=True, slots=True)
+class _GeometryFit:
+    coefficients: np.ndarray
+    uncertainty: np.ndarray
+    held_out_offsets: np.ndarray
+
+
 def _fit_geometry(
     az: np.ndarray, el: np.ndarray, offsets: np.ndarray, weights: np.ndarray, cell_count: int,
-) -> tuple[np.ndarray | None, np.ndarray | None, float | None, str]:
+) -> tuple[_GeometryFit | None, float | None, str]:
     if cell_count < _MIN_CELLS or _circular_span(az) < _MIN_AZ_SPAN_DEG or np.ptp(el) < _MIN_EL_SPAN_DEG:
-        return None, None, None, (
+        return None, None, (
             "Need qualified peaks in at least 12 independent sky positions spanning "
             "180° in azimuth and 35° in elevation."
         )
     model = _design(az, el)
     fit = _least_squares(model, offsets, weights)
     if fit is None:
-        return None, None, None, "Sky coverage does not separate the geometry terms."
+        return None, None, "Sky coverage does not separate the geometry terms."
     coefficients, weighted = fit
 
     # Hold out AZ quadrants to prevent repeated nearby points from validating
@@ -204,19 +250,19 @@ def _fit_geometry(
         train = ~test
         fold = _least_squares(model[train], offsets[train], weights[train])
         if fold is None:
-            return None, None, None, "Need more elevation diversity in each azimuth sector."
+            return None, None, "Need more elevation diversity in each azimuth sector."
         fits.append(fold[0])
         held_out[test] = model[test] @ fold[0]
     validation = _rmse(offsets - held_out, weights)
     baseline = _rmse(offsets, weights)
     if validation >= baseline * 0.90:
-        return None, None, validation, "The model did not improve pointing residuals in held-out azimuth sectors."
+        return None, validation, "The model did not improve pointing residuals in held-out azimuth sectors."
     residual = (offsets - model @ coefficients) * weights[:, None]
     variance = float(np.sum(residual ** 2) / max(1, 2 * cell_count - coefficients.size))
     covariance_diagonal = np.diag(np.linalg.pinv(weighted.T @ weighted))
     fit_error = np.sqrt(np.maximum(0.0, variance * covariance_diagonal))
     sector_spread = np.max(np.abs(np.asarray(fits) - coefficients), axis=0)
-    return coefficients, np.maximum(fit_error, sector_spread), validation, ""
+    return _GeometryFit(coefficients, np.maximum(fit_error, sector_spread), held_out), validation, ""
 
 
 def _paired_readings(rows: list[_Observation]) -> tuple[list[float], list[float], list[float]]:
@@ -293,11 +339,21 @@ def _periodic_signature(
     return PointingFinding(name, None, "deg", "No resolved pattern", "No replicated AZ harmonic at 180°, 120° or 90°.")
 
 
-def analyze_pointing(events: Iterable[TelemetryEvent]) -> PointingAnalysis:
-    """Analyze the latest comparable antenna/site/calibration frame and RF tuning."""
+@dataclass(slots=True)
+class _ScanEvidence:
+    scans: set[tuple[str, str]]
+    sessions: set[str]
+    observations: list[_Observation]
+    excluded: Counter[str]
+    completed_count: int
+
+
+def _scan_evidence(events: Iterable[TelemetryEvent]) -> _ScanEvidence:
     scans: set[tuple[str, str]] = set()
+    sessions: set[str] = set()
     completed: dict[tuple[str, str], TelemetryEvent] = {}
     for event in events:
+        sessions.add(event.session_id)
         if event.kind not in {"scan_measurement", "scan_result"}:
             continue
         scan_id = event.payload.get("scan_id")
@@ -317,6 +373,123 @@ def analyze_pointing(events: Iterable[TelemetryEvent]) -> PointingAnalysis:
         else:
             observations.append(point)
     observations.sort(key=lambda row: row.captured_at)
+    return _ScanEvidence(scans, sessions, observations, excluded, len(completed))
+
+
+def _scan_weights(rows: list[_Observation]) -> np.ndarray:
+    cells = Counter(row.cell for row in rows)
+    return np.array([1.0 / math.sqrt(cells[row.cell]) for row in rows])
+
+
+def _scan_offsets(rows: list[_Observation]) -> np.ndarray:
+    return np.column_stack((
+        [row.delta_az * math.cos(math.radians(row.el)) for row in rows],
+        [row.delta_el for row in rows],
+    ))
+
+
+def _compare_residuals(
+    rows: list[_Observation], offsets: np.ndarray, residual: np.ndarray, weights: np.ndarray,
+) -> PointingPreview:
+    context, frequency = rows[0].context
+    return PointingPreview(
+        context, frequency, _rmse(offsets, weights), _rmse(residual, weights),
+        tuple(
+            PointingResidual(
+                row.scan_id, row.session, row.target, row.captured_at, row.az, row.el,
+                math.hypot(*before), math.hypot(*after),
+            )
+            for row, before, after in zip(rows, offsets, residual, strict=True)
+        ),
+    )
+
+
+def _turn(a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> float:
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+
+def _training_envelopes(rows: list[_Observation]) -> Iterable[tuple[float, tuple[tuple[float, float], ...]]]:
+    """Build the measured envelopes by unwrapping AZ at the largest unsampled gap."""
+    az = sorted({row.az for row in rows})
+    gaps = [second - first for first, second in zip(az, (*az[1:], az[0] + 360))]
+    largest = max(gaps)
+
+    def boundary(points: Iterable[tuple[float, float]]) -> list[tuple[float, float]]:
+        edge: list[tuple[float, float]] = []
+        for point in points:
+            while len(edge) >= 2 and _turn(edge[-2], edge[-1], point) <= 0:
+                edge.pop()
+            edge.append(point)
+        return edge[:-1]
+
+    for index, gap in enumerate(gaps):
+        if math.isclose(gap, largest, rel_tol=0.0, abs_tol=1e-8):
+            origin = az[(index + 1) % len(az)]
+            points = sorted({((row.az - origin) % 360, row.el) for row in rows})
+            envelope = boundary(points) + boundary(reversed(points))
+            if len(envelope) >= 3:
+                yield origin, (*envelope, envelope[0])
+
+
+def _inside_envelope(row: _Observation, origin: float, envelope: tuple[tuple[float, float], ...]) -> bool:
+    point = ((row.az - origin) % 360, row.el)
+    return all(_turn(a, b, point) >= -1e-8 for a, b in zip(envelope, envelope[1:]))
+
+
+def _validate_independent(
+    events: Iterable[TelemetryEvent], training: _ScanEvidence,
+    selected: list[_Observation], fit: _GeometryFit | None,
+) -> PointingValidation:
+    check = _scan_evidence(events)
+    scan_count, session_count = len(check.scans), len(check.sessions)
+    if training.sessions & check.sessions or (
+        {scan_id for _, scan_id in training.scans} & {scan_id for _, scan_id in check.scans}
+    ):
+        return PointingValidation(scan_count, session_count, None, (
+            "Validation and training share a session or scan ID. Choose separate recordings.",
+        ))
+    if fit is None:
+        return PointingValidation(scan_count, session_count, None, (
+            "A training fit that passes the held-out azimuth-sector check is required.",
+        ))
+    envelopes = tuple(_training_envelopes(selected))
+    context = selected[0].context
+    usable = []
+    rejected = check.excluded
+    if incomplete := scan_count - check.completed_count:
+        rejected["missing completed scan"] += incomplete
+    for row in check.observations:
+        if row.context != context:
+            rejected["different pointing context or RF frequency"] += 1
+            continue
+        if not any(_inside_envelope(row, origin, boundary) for origin, boundary in envelopes):
+            rejected["outside the measured training sky envelope"] += 1
+            continue
+        usable.append(row)
+    if len(usable) > _MAX_SCANS_PER_CONTEXT:
+        rejected["older usable scan beyond the analysis limit"] = len(usable) - _MAX_SCANS_PER_CONTEXT
+        usable = usable[-_MAX_SCANS_PER_CONTEXT:]
+    notes = []
+    if rejected:
+        notes.append("Excluded scans include " + ", ".join(f"{count} {reason}" for reason, count in rejected.items()) + ".")
+    if not usable:
+        return PointingValidation(scan_count, session_count, None, (
+            "No compatible validation scans within the measured training sky envelope.", *notes,
+        ))
+    az = np.array([row.az for row in usable])
+    el = np.array([row.el for row in usable])
+    offsets = _scan_offsets(usable)
+    residual = offsets - _design(az, el) @ fit.coefficients
+    comparison = _compare_residuals(usable, offsets, residual, _scan_weights(usable))
+    return PointingValidation(scan_count, session_count, comparison, tuple(notes))
+
+
+def analyze_pointing(
+    events: Iterable[TelemetryEvent], *, validation_events: Iterable[TelemetryEvent] | None = None,
+) -> PointingAnalysis:
+    """Analyze the latest comparable RF setup and optionally evaluate separate sessions."""
+    evidence = _scan_evidence(events)
+    observations = evidence.observations
     contexts = {row.context for row in observations}
     context = observations[-1].context if observations else None
     selected = [row for row in observations if row.context == context][-_MAX_SCANS_PER_CONTEXT:]
@@ -325,22 +498,20 @@ def analyze_pointing(events: Iterable[TelemetryEvent]) -> PointingAnalysis:
     el = np.array([row.el for row in selected])
     az_span = _circular_span(az)
     el_span = float(np.ptp(el)) if el.size else 0.0
-    cells = Counter(row.cell for row in selected)
-    weights = np.array([1.0 / math.sqrt(cells[row.cell]) for row in selected])
-    offsets = np.column_stack((
-        [row.delta_az * math.cos(math.radians(row.el)) for row in selected],
-        [row.delta_el for row in selected],
-    ))
-    coefficients, uncertainty, rmse, reason = _fit_geometry(az, el, offsets, weights, len(cells))
+    cells = {row.cell for row in selected}
+    weights = _scan_weights(selected)
+    offsets = _scan_offsets(selected)
+    fit, rmse, reason = _fit_geometry(az, el, offsets, weights, len(cells))
     findings = []
     for index, (name, detail) in enumerate(_MODEL_TERMS):
-        value = float(coefficients[index]) if coefficients is not None else None
-        if value is None:
+        if fit is None:
             findings.append(PointingFinding(name, None, "deg", "Needs evidence", reason))
-        elif abs(value) <= max(0.01, 2.0 * uncertainty[index]):
-            findings.append(PointingFinding(name, None, "deg", "Unresolved term", "The coefficient is smaller than its resolution or varies across sectors."))
         else:
-            findings.append(PointingFinding(name, value, "deg", "Exploratory", detail))
+            value = float(fit.coefficients[index])
+            if abs(value) <= max(0.01, 2.0 * fit.uncertainty[index]):
+                findings.append(PointingFinding(name, None, "deg", "Unresolved term", "The coefficient is smaller than its resolution or varies across sectors."))
+            else:
+                findings.append(PointingFinding(name, value, "deg", "Exploratory", detail))
 
     repeated, az_pairs, el_pairs = _paired_readings(selected)
     if len(repeated) >= 3:
@@ -360,9 +531,12 @@ def analyze_pointing(events: Iterable[TelemetryEvent]) -> PointingAnalysis:
         )
         findings.append(PointingFinding(f"{axis} backlash", value, "deg", "Exploratory" if value is not None else "Needs evidence", detail))
 
-    if coefficients is not None:
-        residual = offsets - _design(az, el) @ coefficients
+    preview = None
+    if fit is not None:
+        residual = offsets - _design(az, el) @ fit.coefficients
         findings.append(_periodic_signature(selected, az, el, residual[:, 0]))
+        held_out_residual = offsets - fit.held_out_offsets
+        preview = _compare_residuals(selected, offsets, held_out_residual, weights)
     else:
         findings.append(PointingFinding(
             "Position-linked periodic signature", None, "deg", "Needs evidence",
@@ -375,13 +549,20 @@ def analyze_pointing(events: Iterable[TelemetryEvent]) -> PointingAnalysis:
     notes = [
         "Coefficients describe additive pointing corrections for this RF setup. Correlated physical causes need independent checks."
     ]
-    if legacy := len(scans) - len(completed):
+    if legacy := len(evidence.scans) - evidence.completed_count:
         notes.append(f"{legacy} scans have point records only. A qualified result is required for pointing analysis.")
-    if excluded:
-        notes.append("Excluded scan results include " + ", ".join(f"{count} {reason}" for reason, count in excluded.items()) + ".")
+    if evidence.excluded:
+        notes.append(
+            "Excluded scan results include "
+            + ", ".join(f"{count} {reason}" for reason, count in evidence.excluded.items()) + "."
+        )
     if len(contexts) > 1:
         notes.append("Only the latest comparable antenna/site/calibration frame and RF tuning are analyzed together.")
+    validation = (
+        _validate_independent(validation_events, evidence, selected, fit)
+        if validation_events is not None else None
+    )
     return PointingAnalysis(
-        len(scans), len(selected), len(scans) - len(selected), len(contexts),
-        az_span, el_span, rmse, tuple(findings), tuple(notes),
+        len(evidence.scans), len(selected), len(evidence.scans) - len(selected), len(contexts),
+        az_span, el_span, rmse, tuple(findings), tuple(notes), preview, validation,
     )

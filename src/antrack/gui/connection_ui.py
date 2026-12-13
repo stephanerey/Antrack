@@ -671,6 +671,9 @@ class ConnectionUiMixin:
 
         self._refresh_tracking_permission_ui(permission)
         self._handle_active_tracking_permission(permission)
+        refresh_jog = getattr(self, "_refresh_manual_jog_buttons", None)
+        if callable(refresh_jog):
+            refresh_jog()
 
     def _refresh_tracking_permission_ui(self, permission: TrackingPermission | None = None):
         current_permission = permission or self.tracking_permission()

@@ -16,7 +16,10 @@ def _solar_sample():
         "iq_evidence": {
             "started_monotonic": 102.01, "ended_monotonic": 102.25,
             "fft_windows": 3, "sample_count": 3072, "time_source": "simulation_monotonic",
-            "last_pose": {"az_deg": 1.01, "el_deg": 35.01, "sample_monotonic_s": 102.3},
+            "last_pose": {
+                "az_deg": 1.01, "el_deg": 35.01, "sample_monotonic_s": 102.3,
+                "theoretical_az_deg": 0.0, "theoretical_el_deg": 35.0,
+            },
             "approach": {"az": 1, "el": -1, "basis": "net_mechanical_position_change"},
         },
     }
@@ -73,6 +76,7 @@ def test_solar_save_exports_frozen_target_and_point_evidence(tmp_path, monkeypat
         "config": {"center_mode": "tracking_relative"},
         "samples": [_solar_sample()],
         "peak_estimate": {"theoretical_az": 1.0, "fit_quality": {"status": "accepted", "rmse_db": 0.1}},
+        "solar_beam": {"status": "accepted", "beam_major_deg": 0.85, "beam_minor_deg": 0.60},
     }
     summary = scan_result_record(
         result, scan_id="sun", context={"target_name": "Sun", "target_type": "Solar System"},
@@ -111,5 +115,8 @@ def test_solar_save_exports_frozen_target_and_point_evidence(tmp_path, monkeypat
     assert export["result"]["qualified_iq"] is True
     assert export["result"]["valid_iq_samples"] == 3072
     assert export["samples"][0]["point_id"] == "sun:1"
+    assert export["samples"][0]["theoretical_az_deg"] == 0.0
+    assert export["samples"][0]["theoretical_el_deg"] == 35.0
+    assert export["result"]["solar_beam"] == result["solar_beam"]
     with pytest.raises(FileExistsError):
         write_solar_result(destination, summary, result["samples"])

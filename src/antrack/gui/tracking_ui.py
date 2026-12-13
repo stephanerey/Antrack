@@ -16,6 +16,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from antrack.core.antenna.operational_status import antenna_forced_return_axes
 from antrack.gui.ui_styles import (
     green_label_color,
     lightgrey_label_color,
@@ -51,6 +52,13 @@ _DOPPLER_DETAILS = {
     "common_sightline_unavailable": "The two velocity terms are unavailable on a common line of sight and epoch.",
     "not_applicable": "This target has no planet or probe term.",
 }
+
+_MANUAL_JOG_BUTTONS = (
+    ("pushButton_antenna_manual_left", "az", "CCW"),
+    ("pushButton_antenna_manual_right", "az", "CW"),
+    ("pushButton_antenna_manual_up", "el", "UP"),
+    ("pushButton_antenna_manual_bottom", "el", "DOWN"),
+)
 
 
 class TrackingUiMixin:
@@ -88,13 +96,7 @@ class TrackingUiMixin:
         if goto_btn is not None:
             goto_btn.clicked.connect(self.on_manual_goto_clicked)
 
-        button_bindings = (
-            ("pushButton_antenna_manual_left", "az", "CCW"),
-            ("pushButton_antenna_manual_right", "az", "CW"),
-            ("pushButton_antenna_manual_up", "el", "UP"),
-            ("pushButton_antenna_manual_bottom", "el", "DOWN"),
-        )
-        for attr_name, axis, direction in button_bindings:
+        for attr_name, axis, direction in _MANUAL_JOG_BUTTONS:
             button = getattr(self, attr_name, None)
             if button is None:
                 continue
@@ -221,10 +223,6 @@ class TrackingUiMixin:
             "lineEdit_azimuth_goto_rate",
             "lineEdit_elevation_goto_rate",
             "pushButton_antenna_manual_goto",
-            "pushButton_antenna_manual_up",
-            "pushButton_antenna_manual_left",
-            "pushButton_antenna_manual_bottom",
-            "pushButton_antenna_manual_right",
         )
 
     def _apply_manual_mode_ui(self):
@@ -233,6 +231,26 @@ class TrackingUiMixin:
             widget = getattr(self, attr_name, None)
             if widget is not None:
                 widget.setEnabled(enabled)
+        self._refresh_manual_jog_buttons()
+
+    def _manual_jog_block_reason(self, axis: str, direction: str) -> str | None:
+        checker = getattr(getattr(self, "axis_client", None), "manual_jog_block_reason", None)
+        return checker(axis, direction) if callable(checker) else None
+
+    def _refresh_manual_jog_buttons(self) -> None:
+        enabled = bool(getattr(self, "_manual_control_mode", False))
+        for name, axis, direction in _MANUAL_JOG_BUTTONS:
+            button = getattr(self, name, None)
+            if button is None:
+                continue
+            reason = self._manual_jog_block_reason(axis, direction)
+            if reason and self._manual_jog_state.get(axis) == direction:
+                if axis.upper() in antenna_forced_return_axes(self.axis_client):
+                    self._manual_jog_state[axis] = None
+                else:
+                    self._stop_manual_jog(axis)
+            button.setEnabled(enabled and reason is None)
+            button.setToolTip(reason or "")
 
     def _set_default_manual_rates(self) -> None:
         antenna = self._antenna_settings()
@@ -339,6 +357,9 @@ class TrackingUiMixin:
         if not getattr(self, "_manual_control_mode", False):
             return
         if not self.has_connection():
+            return
+        if self._manual_jog_block_reason(axis, direction):
+            self._refresh_manual_jog_buttons()
             return
         if not getattr(self.axis_client, "supports_manual_jog", lambda: True)():
             QMessageBox.information(
@@ -1045,7 +1066,8 @@ class TrackingUiMixin:
                 label.setToolTip(_DOPPLER_DETAILS.get(term.get("reason"), "Doppler unavailable."))
                 continue
             label.setText(f"{factor:.10f}")
-            detail = [value for value in (term.get("body"), doppler.get("source"), doppler.get("sample_utc")) if value]
+            source = term.get("source") or doppler.get("source")
+            detail = [value for value in (term.get("body"), source, doppler.get("sample_utc")) if value]
             radial = term.get("radial_velocity_km_s")
             if isinstance(radial, (int, float)) and isfinite(radial):
                 detail.insert(0, f"{radial:+.6f} km/s (positive away)")
@@ -1060,6 +1082,7 @@ class TrackingUiMixin:
             az = payload.get("az")
             el = payload.get("el")
             dist_km = _distance_or_none(payload.get("dist_km"))
+            distance_km_text = f"{dist_km:,.0f}".replace(",", " ") if dist_km is not None else None
             ra_hms = payload.get("ra_hms")
             dec_dms = payload.get("dec_dms")
             dist_au = _distance_or_none(payload.get("dist_au"))
@@ -1084,13 +1107,11 @@ class TrackingUiMixin:
                 )
             if hasattr(self, "distance_label"):
                 self.distance_label.setText(
-                    f"Distance: {dist_km:.0f} km" if dist_km is not None else "Distance: N/A"
+                    f"Distance: {distance_km_text} km" if distance_km_text is not None else "Distance: N/A"
                 )
                 self.distance_label.setToolTip(distance_reference if dist_km is not None else "")
             if hasattr(self, "label_object_distance_km"):
-                self.label_object_distance_km.setText(
-                    f"{dist_km:.0f}" if dist_km is not None else "-"
-                )
+                self.label_object_distance_km.setText(distance_km_text or "-")
                 self.label_object_distance_km.setStyleSheet("")
                 self.label_object_distance_km.setToolTip(distance_reference if dist_km is not None else "")
 

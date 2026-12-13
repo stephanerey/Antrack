@@ -23,6 +23,7 @@ from antrack.gui.instruments.sdr_ui import SdrUiMixin
 from antrack.gui.noise_measurement_ui import NoiseMeasurementUiMixin
 from antrack.gui.replay_ui import ReplayTargetPanel, ReplayView
 from antrack.gui.motion_diagnostics_ui import MotionDiagnosticsPage
+from antrack.gui.solar_system_ui import SolarSystemPage
 from antrack.gui.scan_ui import ScanUiMixin
 from antrack.gui.settings_integration import SettingsUiMixin
 from antrack.gui.time_sync_integration import TimeSyncUiMixin
@@ -329,6 +330,10 @@ class MainUi(
         self.scan_session.state_changed.connect(self._refresh_tracking_after_scan)
         self.telemetry = TelemetryJournal(get_logs_dir() / "sessions", logger=self.logger)
         self.telemetry.publish("session", "antrack", {"state": "opened", "app_version": display_version()})
+        self.solar_system = SolarSystemPage(
+            base_ephem.solar_system_ephemeris(), base_ephem.sc_list_spacecrafts, self.favorites, parent=self.tabWidget,
+        )
+        self.tabWidget.addTab(self.solar_system, "Solar System")
         self.motion_diagnostics = MotionDiagnosticsPage(
             journal=self.telemetry, sessions_directory=self.telemetry.path.parent, parent=self.tabWidget,
         )
@@ -422,6 +427,9 @@ class MainUi(
             QTimer.singleShot(0, self._hide_application_minimized_window)
 
     def closeEvent(self, event):
+        solar_system = getattr(self, "solar_system", None)
+        if solar_system is not None:
+            solar_system.dispose()
         diagnostics = getattr(self, "motion_diagnostics", None)
         if diagnostics is not None:
             diagnostics.close_diagnostics()

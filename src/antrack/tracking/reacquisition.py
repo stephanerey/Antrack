@@ -14,6 +14,7 @@ _SECONDS_PER_MINUTE = 60.0
 _Ranges = tuple[tuple[float, float], ...]
 _Route = Literal["unknown", "directed", "shortest"]
 _Status = Literal["hold", "wait", "reposition"]
+_SimulationPhase = Literal["positioning", "settling", "waiting", "tracking"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +77,78 @@ class ReacquisitionPlan:
     move_time_upper_s: float | None = None
     latest_start_min: float | None = None
     follow_path: tuple[ReacquisitionWaypoint, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ReacquisitionFrame:
+    at_min: float
+    az_raw_deg: float
+    el_raw_deg: float
+    phase: _SimulationPhase
+
+
+def reacquisition_simulation(
+    plan: ReacquisitionPlan, start_az_deg: float, start_el_deg: float, guarantees: MotionGuarantees,
+    *, start_min: float,
+) -> tuple[ReacquisitionFrame, ...]:
+    """Make display positions from a feasible plan and its original mechanical pose.
+
+    Each stage has its own checkpoints so a long wait does not hide a short move
+    on the scrubber. The positioning schedule uses AZ then EL at the planned
+    minimum speeds. The predicted tracking points keep their mechanical AZ turn.
+    """
+    if (plan.status == "hold" or not plan.waypoints or not plan.follow_path
+            or plan.latest_start_min is None or plan.acquisition_min is None
+            or not isfinite(start_min) or start_min > plan.latest_start_min):
+        return ()
+    wait_point = plan.waypoints[-1]
+    start = (start_az_deg, start_el_deg)
+    wait = (wait_point.az_raw_deg, wait_point.el_raw_deg)
+    frames: list[ReacquisitionFrame] = []
+
+    def stage(
+        phase: _SimulationPhase, begin_min: float, end_min: float,
+        start_pose: tuple[float, float], end_pose: tuple[float, float],
+    ) -> None:
+        duration_min = end_min - begin_min
+        if duration_min <= 1e-9:
+            return
+        delta_az = end_pose[0] - start_pose[0]
+        delta_el = end_pose[1] - start_pose[1]
+        for step in range(16):
+            fraction = step / 16
+            frames.append(ReacquisitionFrame(
+                begin_min + duration_min * fraction,
+                start_pose[0] + delta_az * fraction,
+                start_pose[1] + delta_el * fraction,
+                phase,
+            ))
+
+    settled_min = start_min
+    if plan.status == "reposition":
+        if (not guarantees.az_min_rate_deg_s or not guarantees.el_min_rate_deg_s
+                or guarantees.settle_s is None):
+            return ()
+        az_minutes = abs(wait[0] - start[0]) / (guarantees.az_min_rate_deg_s * _SECONDS_PER_MINUTE)
+        el_minutes = abs(wait[1] - start[1]) / (guarantees.el_min_rate_deg_s * _SECONDS_PER_MINUTE)
+        az_end = min(plan.acquisition_min, start_min + az_minutes)
+        move_end = min(plan.acquisition_min, az_end + el_minutes)
+        settled_min = min(plan.acquisition_min, move_end + guarantees.settle_s / _SECONDS_PER_MINUTE)
+        az_arrival = (wait[0], start[1])
+        stage("positioning", start_min, az_end, start, az_arrival)
+        stage("positioning", az_end, move_end, az_arrival, wait)
+        stage("settling", move_end, settled_min, wait, wait)
+    stage("waiting", settled_min, plan.acquisition_min, wait, wait)
+    follow = plan.follow_path
+    # Retain actual planned points rather than drawing a shortcut through a
+    # long follow trajectory. Preserve the handoff and final feasible sample.
+    stride = max(1, ceil(len(follow) / 256))
+    displayed = follow[::stride]
+    if displayed[-1] != follow[-1]:
+        displayed = (*displayed, follow[-1])
+    frames.extend(ReacquisitionFrame(point.at_min, point.az_raw_deg, point.el_raw_deg, "tracking")
+                  for point in displayed)
+    return tuple(frames)
 
 
 @dataclass(frozen=True, slots=True)

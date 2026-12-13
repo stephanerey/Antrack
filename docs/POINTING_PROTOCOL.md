@@ -80,10 +80,15 @@ and ordinary station caches interpolate a 10-second ephemeris window.
 [JPL Horizons observer quantities](https://ssd.jpl.nasa.gov/horizons/manual.html#output-quantities-observer-table)
 
 The optional `planet` and `spacecraft` terms provide radial velocities and
-their corresponding diagnostic factors. They require local SPICE coverage for
-the probe and its primary and a common station-to-probe sightline and
-light-time convention. The two radial terms sum to the total radial
-velocity. Use the top-level factor for frequency correction. A null term with
-`common_sightline_unavailable` means the total may still be available from a
-topocentric trajectory.
+their corresponding diagnostic factors along the same station-to-probe
+sightline. Antrack can use local SPICE coverage or short Horizons ICRF vector
+tables for a recognized orbiter. Horizons vector velocities use the probe's
+retarded emission epoch and the station's reception epoch. Antrack checks
+the reconstructed sightline against the Horizons topocentric ephemeris and
+checks that the two radial velocities sum to the total within 1 m/s.
+A term can carry its own `source`
+when it is derived from different data than the total. Use the top-level
+factor for frequency correction. A null term with
+`common_sightline_unavailable` means the total may still be available from
+the topocentric trajectory.
 [NAIF SPICE observer and light-time model](https://naif.jpl.nasa.gov/pub/naif/toolkit_docs/C/cspice/spkcvo_c.html)

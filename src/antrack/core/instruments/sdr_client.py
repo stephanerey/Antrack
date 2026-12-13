@@ -76,6 +76,7 @@ from antrack.core.instruments.iq_sources import (
     SOAPY_READ_CLOCK,
     UDP_RECEIVE_CLOCK,
 )
+from antrack.core.instruments.iq_timing import IQTimingRecorder
 from antrack.core.instruments.scan_measurement import (
     MAX_SCAN_FFT_SIZE,
     MAX_SCAN_INTEGRATION_S,
@@ -90,6 +91,7 @@ from antrack.core.instruments.soapy_runtime import load_soapy, runtime_status
 SoapySDR = load_soapy()
 SOAPY_SDR_CF32 = getattr(SoapySDR, "SOAPY_SDR_CF32", None)
 SOAPY_SDR_RX = getattr(SoapySDR, "SOAPY_SDR_RX", None)
+SOAPY_SDR_HAS_TIME = 1 << 2
 
 
 SAMPLE_RATE_PRESETS_HZ = [
@@ -152,6 +154,7 @@ class SdrClient(QObject):
         self._next_display_due_t = 0.0
         self._read_timeout_us = 100_000
         self._state_lock = threading.RLock()
+        self.iq_timing = IQTimingRecorder()
         self._scan_point: ScanIQCollector | None = None
         self._latest_iq: np.ndarray | None = None
         self._iq_history: np.ndarray | None = None
@@ -880,9 +883,14 @@ class SdrClient(QObject):
                 self._apply_pending_rf_tune()
                 with self._state_lock:
                     generation = self._data_generation
+                    rf_generation = self._scan_generation
+                read_started_ns = time.monotonic_ns()
+                overflows = self._perf_overflows
                 try:
                     block = source.read()
                 except Exception as exc:
+                    if self.iq_timing.recording:
+                        self._record_iq_read(read_started_ns, time.monotonic_ns(), rf_generation, None, "read_error")
                     self._fail_scan_point("stream_error", f"The SDR reader failed during the scan point: {exc}")
                     if self.source_mode == "sdrbridge_udp":
                         raise
@@ -891,7 +899,8 @@ class SdrClient(QObject):
                     self._reset_if_iq_exists()
                     time.sleep(0.05)
                     continue
-                now = time.monotonic()
+                read_ended_ns = time.monotonic_ns()
+                now = read_ended_ns / 1_000_000_000
                 if block is None:
                     if self.source_mode == "sdrbridge_udp":
                         self._check_udp_interruption(now)
@@ -904,6 +913,11 @@ class SdrClient(QObject):
                 else:
                     self._offer_scan_iq(block, generation)
                     self._cache_iq_block(block.samples, generation=generation)
+                if self.iq_timing.recording:
+                    event = "iq"
+                    if block is None:
+                        event = "overflow" if self._perf_overflows > overflows else "no_data"
+                    self._record_iq_read(read_started_ns, read_ended_ns, rf_generation, block, event)
                 if block is not None:
                     self._maybe_publish_inline()
                 if now - self._last_perf_emit >= self._perf_emit_interval_s:
@@ -914,6 +928,7 @@ class SdrClient(QObject):
             self.logger.exception("SDR runtime error: %s", exc)
             self._emit_error(f"SDR runtime error: {exc}")
         finally:
+            self.iq_timing.stop("stream_stopped")
             self._spectrum_wakeup.set()
             if self._udp_receiver is not None:
                 self._udp_stats = asdict(self._udp_receiver.stats)
@@ -1157,9 +1172,14 @@ class SdrClient(QObject):
         if self.if_mode != "auto":
             self._write_setting(["if_mode", "ifMode", "if_khz", "ifKhz"], self.if_mode)
 
-    def _read_next_block(self) -> np.ndarray | None:
-        if self.mode != "hardware":
-            return self._generate_dummy_iq_block()
+    def _record_iq_read(self, started_ns: int, ended_ns: int, generation: int, block: IQRead | None, event: str) -> None:
+        source = "simulation_fallback" if self.source_mode == "soapy" and self.mode != "hardware" else self.source_mode
+        self.iq_timing.record(
+            started_ns, ended_ns, source=source, generation=generation, sample_rate_hz=float(self.sample_rate),
+            center_frequency_hz=float(self.center_freq), block=block, event=event,
+        )
+
+    def _read_next_block(self) -> IQRead | None:
         if self._sdr is None:
             self._open_selected_source()
             if self._sdr is None:
@@ -1173,8 +1193,17 @@ class SdrClient(QObject):
             stream_result = self._sdr.readStream(self._stream, [buffer], self.buff_size, timeoutUs=int(self._read_timeout_us))
         except TypeError:
             stream_result = self._sdr.readStream(self._stream, [buffer], self.buff_size)
+        received_monotonic = time.monotonic()
         if stream_result.ret > 0:
-            return buffer[: int(stream_result.ret)].copy()
+            flags = getattr(stream_result, "flags", None)
+            has_time = flags is not None and flags & SOAPY_SDR_HAS_TIME
+            timestamp_ns = getattr(stream_result, "timeNs", None) if has_time else None
+            return IQRead(
+                buffer[: int(stream_result.ret)].copy(),
+                received_monotonic=received_monotonic,
+                driver_flags=int(flags) if flags is not None else None,
+                driver_timestamp_ns=int(timestamp_ns) if timestamp_ns is not None else None,
+            )
         if stream_result.ret == self._timeout_code:
             self._fail_scan_point("source_timeout", "The SDR driver timed out during the scan point.")
             self._perf_timeouts += 1

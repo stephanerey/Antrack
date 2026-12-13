@@ -55,6 +55,9 @@ def test_integrates_only_exact_fresh_samples_through_complete_windows(metric, ex
     assert result.ended_monotonic == pytest.approx(opened + 0.004, abs=1e-6, rel=0)
     assert result.sample_count == 48
     assert result.fft_windows == 3
+    assert result.first_block.first_sample_index == 48
+    assert result.last_block.first_sample_index == 66
+    assert result.first_block.clock_domain == "simulation_monotonic"
 
 
 @pytest.mark.parametrize("next_index", [0, 17])

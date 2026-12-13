@@ -14,7 +14,7 @@ from PyQt5.QtCore import QSignalBlocker, Qt, QTimer
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import (
     QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout,
-    QHBoxLayout, QHeaderView, QLabel, QPushButton, QSizePolicy, QSplitter, QTabWidget,
+    QHBoxLayout, QHeaderView, QLabel, QPushButton, QSizePolicy, QSlider, QSplitter, QTabWidget,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -25,7 +25,13 @@ from antrack.tracking.pass_predictions import (
     FORECAST_DAYS, SECONDS_PER_DAY, PassForecast, PassWindow, build_window_track, forecast_passes,
 )
 from antrack.tracking.pass_trackability import PreviewLimits, TrackabilityWindow, assess_pass_track
-from antrack.tracking.reacquisition import MotionEnvelope, MotionGuarantees, MotionPose, ReacquisitionPlan, plan_reacquisition
+from antrack.tracking.reacquisition import (
+    MotionEnvelope, MotionGuarantees, MotionPose, ReacquisitionFrame, ReacquisitionPlan,
+    plan_reacquisition, reacquisition_simulation,
+)
+from antrack.tracking.reacquisition_execution import (
+    ReacquisitionContract, ReacquisitionExecution, ReacquisitionStep, VirtualReacquisitionAxis,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,7 +203,40 @@ class CalibrationUiMixin:
             self.pass_reacquisition_refresh.setObjectName("refreshPassReacquisition")
             self.pass_reacquisition_refresh.setEnabled(False)
             plan_row.addWidget(self.pass_reacquisition_refresh, 0, Qt.AlignTop)
+            self.pass_reacquisition_simulate = QPushButton("Simulate")
+            self.pass_reacquisition_simulate.setToolTip("Inspect the predicted motion and handoff in Before Tracking.")
+            self.pass_reacquisition_simulate.setEnabled(False)
+            plan_row.addWidget(self.pass_reacquisition_simulate, 0, Qt.AlignTop)
             assessment_layout.addLayout(plan_row)
+
+            self.pass_simulation_panel = QWidget(assessment)
+            simulation_layout = QVBoxLayout(self.pass_simulation_panel)
+            simulation_layout.setContentsMargins(0, 0, 0, 0)
+            simulation_layout.setSpacing(3)
+            self.pass_simulation_readout = QLabel()
+            self.pass_simulation_readout.setWordWrap(True)
+            self.pass_simulation_readout.setTextFormat(Qt.PlainText)
+            simulation_layout.addWidget(self.pass_simulation_readout)
+            simulation_controls = QHBoxLayout()
+            self.pass_simulation_position = QSlider(Qt.Horizontal)
+            self.pass_simulation_position.setAccessibleName("Position in the simulated motion")
+            self.pass_simulation_position.setToolTip(
+                "Scrub through motion, settling, waiting and tracking. The UTC readout gives the predicted time."
+            )
+            simulation_controls.addWidget(self.pass_simulation_position, 1)
+            self.pass_rehearsal_run = QPushButton("Run Rehearsal")
+            self.pass_rehearsal_run.setToolTip("Exercise move, wait and handoff against simulated axis feedback.")
+            self.pass_rehearsal_fault = QPushButton("Inject Stale Feedback")
+            self.pass_rehearsal_fault.setToolTip("Make the simulator return an expired position.")
+            self.pass_rehearsal_fault.setEnabled(False)
+            simulation_controls.addWidget(self.pass_rehearsal_run)
+            simulation_controls.addWidget(self.pass_rehearsal_fault)
+            self.pass_simulation_stop = QPushButton("Stop Simulation")
+            simulation_controls.addWidget(self.pass_simulation_stop)
+            simulation_layout.addLayout(simulation_controls)
+            self.pass_simulation_panel.hide()
+            assessment_layout.addWidget(self.pass_simulation_panel)
+
             self.pass_assessment_table = self._preview_table(("Start (UTC)", "End (UTC)", "Duration", "Status", "Reason"))
             self.pass_assessment_table.setObjectName("passTrackabilityTable")
             assessment_layout.addWidget(self.pass_assessment_table, 1)
@@ -226,10 +265,23 @@ class CalibrationUiMixin:
             self._reacquisition_job = None
             self._reacquisition_attempt = None
             self._reacquisition_plan = None
+            self._reacquisition_frames: tuple[ReacquisitionFrame, ...] = ()
+            self._rehearsal_contract: ReacquisitionContract | None = None
+            self._rehearsal_execution: ReacquisitionExecution | None = None
+            self._rehearsal_axis: VirtualReacquisitionAxis | None = None
+            self._rehearsal_index = -1
+            self._rehearsal_timer = QTimer(self)
+            self._rehearsal_timer.setInterval(80)
+            self._rehearsal_timer.timeout.connect(self._advance_reacquisition_rehearsal)
             self._reacquisition_timer = QTimer(self)
             self._reacquisition_timer.setInterval(500)
             self._reacquisition_timer.timeout.connect(self._poll_reacquisition_preview)
             self.pass_reacquisition_refresh.clicked.connect(lambda: self._poll_reacquisition_preview(refresh=True))
+            self.pass_reacquisition_simulate.clicked.connect(lambda: self._poll_reacquisition_preview(simulate=True))
+            self.pass_simulation_position.valueChanged.connect(self._display_reacquisition_frame)
+            self.pass_simulation_stop.clicked.connect(self._stop_reacquisition_simulation)
+            self.pass_rehearsal_run.clicked.connect(self._run_reacquisition_rehearsal)
+            self.pass_rehearsal_fault.clicked.connect(lambda: self._advance_reacquisition_rehearsal(stale=True))
             self._pass_preview_tabs.currentChanged.connect(self._schedule_reacquisition_preview)
             self.pass_range_combo.currentIndexChanged.connect(self._queue_pass_forecast)
             self.pass_site_button.clicked.connect(self._choose_preview_site)
@@ -639,6 +691,7 @@ class CalibrationUiMixin:
         ), ""
 
     def _show_reacquisition_hold(self, reason: str) -> None:
+        self._clear_reacquisition_simulation()
         self.pass_reacquisition_status.setText(f"Preview only · Hold. {reason}")
         self.pass_reacquisition_status.setToolTip("")
 
@@ -659,8 +712,9 @@ class CalibrationUiMixin:
             self._poll_reacquisition_preview()
         else:
             self._reacquisition_timer.stop()
+            self._clear_reacquisition_simulation()
 
-    def _poll_reacquisition_preview(self, *, refresh: bool = False) -> None:
+    def _poll_reacquisition_preview(self, *, refresh: bool = False, simulate: bool = False) -> None:
         result = self._reacquisition_track
         if result is None:
             return
@@ -669,7 +723,7 @@ class CalibrationUiMixin:
         except (AttributeError, IndexError, TypeError, ValueError):
             snapshot, reason = None, "The live mechanical source is unavailable."
         self.pass_reacquisition_refresh.setEnabled(snapshot is not None)
-        key = (self._calibration_generation, snapshot.identity) if snapshot is not None else None
+        key = (self._calibration_generation, id(result), snapshot.identity) if snapshot is not None else None
         job = self._reacquisition_job
         if job is not None:
             job_key, future = job
@@ -692,6 +746,7 @@ class CalibrationUiMixin:
                 self._show_reacquisition_hold("The antenna state changed. Waiting for the previous estimate to finish.")
             return
         if refresh or self._reacquisition_attempt != key:
+            self._clear_reacquisition_simulation()
             self._reacquisition_plan = None
             self._reacquisition_attempt = key
             try:
@@ -704,10 +759,11 @@ class CalibrationUiMixin:
             self.pass_reacquisition_status.setText("Preview only · Calculating repositioning estimate…")
             self.pass_reacquisition_status.setToolTip("")
         elif self._reacquisition_plan is not None and self._reacquisition_plan[0] == key:
-            self._display_reacquisition_plan(result, snapshot, self._reacquisition_plan[1])
+            self._display_reacquisition_plan(result, snapshot, self._reacquisition_plan[1], simulate=simulate)
 
     def _display_reacquisition_plan(
-        self, result: _PreviewResult, snapshot: _ReacquisitionSnapshot, plan: ReacquisitionPlan,
+        self, result: _PreviewResult, snapshot: _ReacquisitionSnapshot, plan: ReacquisitionPlan, *,
+        simulate: bool = False,
     ) -> None:
         if plan.status == "hold":
             self._show_reacquisition_hold(plan.reason)
@@ -716,6 +772,10 @@ class CalibrationUiMixin:
         now_min = (result.timescale.now().tt - origin) * 1440.0
         deadline = plan.latest_start_min
         if not isfinite(now_min) or deadline is None or now_min > deadline:
+            if self._rehearsal_execution is not None and not simulate:
+                self.pass_rehearsal_run.setEnabled(False)
+                self.pass_reacquisition_status.setText("Preview only · The plan has expired for a new rehearsal.")
+                return
             self._show_reacquisition_hold("The estimate has expired. Refresh the plan.")
             return
 
@@ -738,6 +798,117 @@ class CalibrationUiMixin:
             f"{plan.reason}\nLimits source: {snapshot.source}\nLatest start {utc(plan.latest_start_min)}."
             f"\nFeasible through {utc(plan.feasible_until_min)}."
         )
+        if simulate:
+            self._reacquisition_frames = reacquisition_simulation(
+                plan, snapshot.az_raw, snapshot.el_raw, snapshot.guarantees, start_min=now_min,
+            )
+            if self._reacquisition_frames:
+                self._rehearsal_contract = ReacquisitionContract(plan, snapshot.envelope, snapshot.guarantees)
+                slider = self.pass_simulation_position
+                with QSignalBlocker(slider):
+                    slider.setRange(0, len(self._reacquisition_frames) - 1)
+                    slider.setValue(0)
+                self._display_reacquisition_frame(0)
+                self.pass_rehearsal_run.setEnabled(True)
+                self.pass_simulation_panel.show()
+        self.pass_reacquisition_simulate.setEnabled(not self._reacquisition_frames)
+
+    def _display_reacquisition_frame(self, index: int) -> None:
+        result = self._reacquisition_track
+        if result is None or not 0 <= index < len(self._reacquisition_frames):
+            return
+        frame = self._reacquisition_frames[index]
+        label = {
+            "positioning": "Positioning", "settling": "Settling",
+            "waiting": "Waiting target", "tracking": "Tracking predicted pass",
+        }[frame.phase]
+        self._set_simulation_readout(
+            "Simulation", label, frame.at_min, frame.az_raw_deg, frame.el_raw_deg,
+        )
+
+    def _set_simulation_readout(
+        self, mode: str, label: str, at_min: float, az_deg: float, el_deg: float, detail: str = "",
+    ) -> None:
+        result = self._reacquisition_track
+        when = result.timescale.tt_jd(result.track["start_tt"] + at_min / 1440.0).utc_datetime()
+        text = f"{mode} · {label} · {when:%H:%M:%S} UTC\nMechanical AZ {az_deg:.2f}°, EL {el_deg:.2f}°"
+        self.pass_simulation_readout.setText(f"{text}\n{detail}" if detail else text)
+        self.pass_simulation_readout.setToolTip(f"{when:%Y-%m-%d %H:%M:%S} UTC · simulated mechanical position")
+
+    def _run_reacquisition_rehearsal(self) -> None:
+        self._poll_reacquisition_preview()
+        contract = self._rehearsal_contract
+        if contract is None or not self._reacquisition_frames or not self.pass_rehearsal_run.isEnabled():
+            return
+        start = self._reacquisition_frames[0]
+        self._rehearsal_index = -1
+        self._rehearsal_execution = ReacquisitionExecution(contract)
+        self._rehearsal_axis = VirtualReacquisitionAxis(
+            start.az_raw_deg, start.el_raw_deg, start.at_min, contract.guarantees,
+        )
+        self.pass_rehearsal_run.setEnabled(False)
+        self.pass_rehearsal_fault.setEnabled(True)
+        self.pass_simulation_position.setEnabled(False)
+        self.pass_simulation_stop.setText("Stop Rehearsal")
+        self._rehearsal_timer.start()
+        self._advance_reacquisition_rehearsal()
+
+    def _advance_reacquisition_rehearsal(self, *, stale: bool = False) -> None:
+        if not self._rehearsal_timer.isActive():
+            return
+        # Only the sample times are taken from the predicted path. The measured
+        # positions are produced by the virtual actuator, in response to intents.
+        index = self._rehearsal_index + 1
+        self._rehearsal_index = index
+        at_min = self._reacquisition_frames[index].at_min
+        pose = self._rehearsal_axis.feedback(at_min, stale=stale)
+        step = self._rehearsal_execution.tick(
+            at_min, pose, self._rehearsal_contract, motion_permitted=True, tracking_permitted=True,
+        )
+        self._show_rehearsal_step(step)
+        if index + 1 >= len(self._reacquisition_frames) and self._rehearsal_timer.isActive():
+            self._show_rehearsal_step(self._rehearsal_execution.stop())
+
+    def _show_rehearsal_step(self, step: ReacquisitionStep) -> None:
+        self._rehearsal_axis.accept(step.intent)
+        index = self._rehearsal_index
+        at_min = self._reacquisition_frames[index].at_min
+        with QSignalBlocker(self.pass_simulation_position):
+            self.pass_simulation_position.setValue(index)
+        label = {
+            "ready": "Ready", "positioning": "Positioning", "settling": "Settling",
+            "waiting": "Waiting target", "handoff": "Tracking handoff", "hold": "Hold", "stopped": "Stopped",
+        }[step.phase]
+        self._set_simulation_readout("Rehearsal", label, at_min, *self._rehearsal_axis.position, step.detail)
+        if step.phase in {"handoff", "hold", "stopped"}:
+            self._rehearsal_timer.stop()
+            self.pass_rehearsal_fault.setEnabled(False)
+            self.pass_rehearsal_run.setEnabled(True)
+            self.pass_simulation_stop.setText("Close Rehearsal")
+
+    def _clear_reacquisition_simulation(self) -> None:
+        self._rehearsal_timer.stop()
+        if self._rehearsal_execution is not None:
+            self._rehearsal_axis.accept(self._rehearsal_execution.stop().intent)
+        self._rehearsal_execution = None
+        self._rehearsal_axis = None
+        self._rehearsal_contract = None
+        self._reacquisition_frames = ()
+        self.pass_reacquisition_simulate.setEnabled(False)
+        self.pass_simulation_panel.hide()
+        self.pass_simulation_readout.clear()
+        self.pass_rehearsal_fault.setEnabled(False)
+        self.pass_simulation_position.setEnabled(True)
+        self.pass_simulation_stop.setText("Stop Simulation")
+        with QSignalBlocker(self.pass_simulation_position):
+            self.pass_simulation_position.setRange(0, 0)
+
+    def _stop_reacquisition_simulation(self) -> None:
+        if self._rehearsal_timer.isActive():
+            self._show_rehearsal_step(self._rehearsal_execution.stop())
+            return
+        self._clear_reacquisition_simulation()
+        self._poll_reacquisition_preview()
 
     def _on_calibration_track_error(self, message: str):
         self.logger.error("Pass preview failed: %s", message)

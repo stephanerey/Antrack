@@ -38,11 +38,17 @@ def test_pointing_feed_has_distinct_samples_and_wraps_az_error(feed_and_journal)
             "occulting_body": "Mars",
             "doppler": {
                 "factor": 0.99999, "radial_velocity_km_s": 2.998,
-                "source": "Local SPICE · CN",
+                "source": "JPL Horizons · topocentric · 10 s",
                 "sample_utc": target_time.isoformat(),
-                "quality": "modeled",
-                "planet": {"body": "Mars", "factor": 0.999996, "radial_velocity_km_s": 1.199},
-                "spacecraft": {"factor": 0.999994, "radial_velocity_km_s": 1.799},
+                "quality": "interpolated",
+                "planet": {
+                    "body": "Mars", "factor": 0.999996, "radial_velocity_km_s": 1.199,
+                    "source": "JPL Horizons · ICRF vectors",
+                },
+                "spacecraft": {
+                    "factor": 0.999994, "radial_velocity_km_s": 1.799,
+                    "source": "JPL Horizons · ICRF vectors",
+                },
             },
         },
         measured_at=target_time, measured_monotonic=tick - 0.1,
@@ -69,6 +75,7 @@ def test_pointing_feed_has_distinct_samples_and_wraps_az_error(feed_and_journal)
     assert frame["target"]["visibility_reason"] == "occulted"
     assert frame["target"]["next_event"]["kind"] == "LOS"
     assert frame["target"]["doppler"]["planet"]["body"] == "Mars"
+    assert frame["target"]["doppler"]["planet"]["source"] == "JPL Horizons · ICRF vectors"
     assert frame["target"]["doppler"]["factor"] == 0.99999
     assert frame["antenna"]["sample_at"] == antenna_time.isoformat()
     assert frame["antenna"]["age_s"] >= 0.199

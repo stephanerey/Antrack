@@ -75,6 +75,68 @@ def test_geometry_with_two_elevations_does_not_distinguish_correlated_terms():
     assert report.eligible_scan_count == 16
     assert report.rows[0].value is None
     assert "does not separate" in report.rows[0].detail
+    assert report.preview is None
+
+
+def test_correction_preview_predicts_each_sample_without_its_azimuth_sector():
+    positions = [(az, el) for az in range(5, 360, 45) for el in (10, 25, 40, 55, 75)]
+    observations = []
+    for index, (az, el) in enumerate(positions, 1):
+        delta_az, delta_el = _correction(az, el)
+        # A bias local to the first quadrant must not influence its own prediction.
+        sector_bias = 0.04 if az < 90 else 0.0
+        observations.append(_scan(index, az, el, delta_az, delta_el + sector_bias, session="scan-series"))
+
+    report = analyze_pointing(observations)
+    preview = report.preview
+    assert preview is not None
+    assert preview.pointing_context == "same mount and site"
+    assert preview.rf_frequency_hz == 1_296_000_000
+    assert preview.after_rmse_deg == pytest.approx(report.fit_rmse_deg)
+    assert preview.after_rmse_deg < preview.before_rmse_deg
+    assert len(preview.residuals) == len(positions)
+    first = preview.residuals[0]
+    assert (first.scan_id, first.session_id, first.captured_at) == ("scan-1", "scan-series", observations[0].received_at)
+    assert (first.az_deg, first.el_deg) == positions[0]
+    assert [row.after_deg for row in preview.residuals if row.sector_start_deg == 0] == pytest.approx([0.04] * 10)
+
+
+def test_independent_validation_uses_frozen_training_fit_and_checks_rf_sky_support():
+    training_az = (350, 5, 55, 100, 145, 190, 235, 280)
+    geometry = [(az, el) for az in training_az for el in (10, 25, 40, 55, 75)]
+    training = [_scan(i, az, el, *_correction(az, el)) for i, (az, el) in enumerate(geometry, 1)]
+    validation = []
+    for index, (az, el) in enumerate(((355, 22), (0, 44), (52, 67), (190, 40)), 100):
+        az_error, el_error = _correction(az, el)
+        validation.append(_scan(index, az, el, az_error, el_error + 0.04, session="separate"))
+    validation.extend((
+        _scan(150, 304, 40, *_correction(304, 40), session="separate"),
+        _scan(151, 0, 6, *_correction(0, 6), session="separate"),
+        _scan(152, 0, 44, 0.2, 0.3, session="separate", rf_frequency_hz=2_320_000_000),
+        _scan(153, 0, 44, 0.2, 0.3, session="separate", pointing_context="different mount"),
+        _scan(154, 0, 44, 0.2, 0.3, session="separate", iq_time_source="soapy_read_monotonic"),
+    ))
+    report = analyze_pointing(training, validation_events=validation)
+    assert report.eligible_scan_count == len(training)
+    assert report.preview.after_rmse_deg < 1e-10
+    check = report.validation
+    assert check.scan_count == 9 and check.session_count == 1
+    comparison = check.comparison
+    assert comparison.after_rmse_deg == pytest.approx(0.04)
+    assert comparison.after_rmse_deg < comparison.before_rmse_deg
+    assert [row.scan_id for row in comparison.residuals] == [f"scan-{i}" for i in range(100, 104)]
+    assert "2 outside the measured training sky envelope" in check.notes[0]
+    assert "2 different pointing context or RF frequency" in check.notes[0]
+    assert "1 unqualified IQ" in check.notes[0]
+
+
+@pytest.mark.parametrize(("session", "scan_id"), [("capture", "distinct"), ("different", "scan-1")])
+def test_independent_validation_rejects_shared_session_or_scan_ids(session, scan_id):
+    training = [_scan(1, 5, 45, *_correction(5, 45))]
+    checks = [_scan(2, 10, 50, *_correction(10, 50), session=session, scan_id=scan_id)]
+    check = analyze_pointing(training, validation_events=checks).validation
+    assert check.comparison is None
+    assert "share a session or scan ID" in check.notes[0]
 
 
 def test_eligibility_uses_qualified_physical_peaks_and_separates_rf_tunings():

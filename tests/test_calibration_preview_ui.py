@@ -299,11 +299,58 @@ def test_before_tracking_plans_from_read_only_axis_snapshot_and_invalidates_on_r
         assert "≤26 s" in text
         assert "Limits source: local" in window.pass_reacquisition_status.toolTip()
 
+        window.pass_reacquisition_simulate.click()
+        assert window.pass_simulation_panel.isVisible()
+        assert "Simulation · Positioning" in window.pass_simulation_readout.text()
+        assert "AZ -10.00°, EL 40.00°" in window.pass_simulation_readout.text()
+        wait_index = next(index for index, frame in enumerate(window._reacquisition_frames) if frame.phase == "waiting")
+        window.pass_simulation_position.setValue(wait_index)
+        assert "Waiting target" in window.pass_simulation_readout.text()
+        assert "AZ 25.00°, EL 40.00°" in window.pass_simulation_readout.text()
+        window.pass_simulation_position.setValue(window.pass_simulation_position.maximum())
+        assert "Tracking predicted pass" in window.pass_simulation_readout.text()
+        window.pass_simulation_stop.click()
+        assert not window.pass_simulation_panel.isVisible()
+        assert window.pass_simulation_readout.text() == ""
+        assert window.pass_simulation_position.maximum() == 0
+        assert window.pass_reacquisition_simulate.isEnabled()
+
+        window.pass_reacquisition_simulate.click()
+        assert window.pass_simulation_panel.isVisible()
+        window.pass_rehearsal_run.click()
+        assert "Rehearsal · Positioning" in window.pass_simulation_readout.text()
+        assert not window.pass_simulation_position.isEnabled()
+        for _ in window._reacquisition_frames:
+            if not window._rehearsal_timer.isActive():
+                break
+            window._advance_reacquisition_rehearsal()
+        assert not window._rehearsal_timer.isActive()
+        assert "Tracking handoff" in window.pass_simulation_readout.text()
+        assert window.pass_rehearsal_run.isEnabled()
+
+        window.pass_rehearsal_run.click()
+        window.pass_rehearsal_fault.click()
+        assert "Rehearsal · Hold" in window.pass_simulation_readout.text()
+        assert "stale" in window.pass_simulation_readout.text()
+        stopped_position = window._rehearsal_axis.position
+        window._advance_reacquisition_rehearsal()
+        assert window._rehearsal_axis.position == stopped_position
+
+        window.pass_rehearsal_run.click()
+        window.pass_simulation_stop.click()
+        assert "Rehearsal · Stopped" in window.pass_simulation_readout.text()
+        assert not window._rehearsal_timer.isActive()
+
+        window.pass_rehearsal_run.click()
+        assert window._rehearsal_timer.isActive()
         window._replay_display_active = True
         window._poll_reacquisition_preview()
         assert "Hold. Session Replay is active" in window.pass_reacquisition_status.text()
         assert not window.pass_reacquisition_refresh.isEnabled()
         assert not window.pass_reacquisition_status.toolTip()
+        assert not window.pass_simulation_panel.isVisible()
+        assert not window.pass_reacquisition_simulate.isEnabled()
+        assert not window._rehearsal_timer.isActive()
 
         window._replay_display_active = False
         window._calibration_site = _PreviewSite(49.0, 7.5, 200.0)

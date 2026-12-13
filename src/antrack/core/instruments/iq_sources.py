@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import time
 from typing import TYPE_CHECKING, Protocol
 
@@ -21,6 +21,8 @@ class IQRead:
     capture_ended_monotonic: float | None = None
     first_sample_index: int | None = None
     received_monotonic: float | None = None
+    driver_flags: int | None = None
+    driver_timestamp_ns: int | None = None
 
 
 SIMULATION_CLOCK = "simulation_monotonic"
@@ -40,7 +42,7 @@ class LocalIQSource:
 
     def __init__(
         self,
-        read_block: Callable[[], np.ndarray | None],
+        read_block: Callable[[], np.ndarray | IQRead | None],
         *,
         open_stream: Callable[[], None] | None = None,
         close_stream: Callable[[], None] | None = None,
@@ -58,15 +60,18 @@ class LocalIQSource:
 
     def read(self) -> IQRead | None:
         started = time.monotonic() if self._generated_locally else None
-        block = self._read_block()
-        if block is None:
+        read = self._read_block()
+        if read is None:
             return None
         first_sample_index = self._sample_index
-        self._sample_index += int(block.size)
+        samples = read.samples if isinstance(read, IQRead) else read
+        self._sample_index += int(samples.size)
+        if isinstance(read, IQRead):
+            return replace(read, first_sample_index=first_sample_index)
         if started is None:
-            return IQRead(block, first_sample_index=first_sample_index, received_monotonic=time.monotonic())
+            return IQRead(samples, first_sample_index=first_sample_index, received_monotonic=time.monotonic())
         return IQRead(
-            block,
+            samples,
             capture_started_monotonic=started,
             capture_ended_monotonic=time.monotonic(),
             first_sample_index=first_sample_index,

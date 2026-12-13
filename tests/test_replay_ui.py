@@ -25,7 +25,7 @@ def _write_session(path: Path) -> bytes:
         (0.0, "session", {"state": "opened"}),
         (1.0, "target", {"name": "Target A", "az": 15.0, "el": 20.0}),
         (1.0, "tracking", {"state": "stopped", "target_sequence": 2}),
-        (4.0, "target", {"name": "Target B", "az": 25.0, "el": 35.0}),
+        (4.0, "target", {"name": "Target B", "az": 25.0, "el": 35.0, "dist_km": 123456789.0}),
         (4.0, "antenna", {"az": 27.0, "el": 37.0}),
         (4.0, "tracking", {
             "state": "tracking", "target_sequence": 4, "antenna_sequence": 5,
@@ -198,6 +198,7 @@ def test_replay_mirrors_main_window_and_restores_latest_live_display(tmp_path):
 
         slider.setValue(3 * slider.maximum() // 4)
         _wait_for(lambda: panel.values["Azimuth"].text() == "25.00°")
+        assert panel.values["Distance (km)"].text() == "123 456 789"
         assert window.g1._replay_values == (27.0, 26.0, -1.0)
         assert window.g2._replay_values == (37.0, 36.0, -1.0)
         assert window.g1._replay_setpoint_label == "Set"

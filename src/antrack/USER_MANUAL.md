@@ -1,4 +1,4 @@
-# Antrack 2.2.2 User Manual
+# Antrack 2.2.3 User Manual
 
 Antrack predicts where an astronomical target is, points an antenna through a compatible controller, and records the pointing and RF measurements. You can browse targets, preview passes, inspect saved sessions, and try the SDR displays with the antenna disconnected.
 
@@ -114,7 +114,9 @@ The site horizon models line-of-sight obstructions. Antenna travel limits govern
 ## 5. Track a target and inspect mechanical limits
 
 1. Connect the controller and verify its status and position. Select a target and verify its ephemeris, visibility and planned path.
-2. Check **Pass Preview → Before Tracking** for sections that fit the site horizon and the antenna's constraints, plus known spacecraft occultation. When valid feedback and a feasible route are available, this panel estimates the waiting point and the earliest reacquisition. **Refresh Plan** recalculates the estimate. This is a read-only preview. Automatic movement to the waiting point and the subsequent **Waiting target** cycle still require on-bench qualification before operational use.
+2. Check **Pass Preview → Before Tracking** for sections that fit the site horizon and the antenna's constraints, plus known spacecraft occultation. When valid feedback and a feasible route are available, this panel estimates the waiting point and the earliest reacquisition. **Refresh Plan** recalculates the estimate. Select **Simulate** and move the slider to check the predicted mechanical AZ and EL, positioning, settling, waiting and tracking stages. **Stop Simulation** closes the read-only preview. Automatic movement to the waiting point still requires on-bench qualification.
+
+Within **Simulate**, **Run Rehearsal** runs the positioning, waiting and handoff logic against a virtual axis. **Inject Stale Feedback** lets you check the transition to Hold after a position has expired. **Stop Rehearsal** stops the virtual run. A new rehearsal requires a fresh plan when the current one expires.
 3. Press **Start Tracking** in **Selected Target**. Watch the antenna status, setpoint, feedback and error. Driver alarms, invalid references, missing updates or mechanical limits can prevent or interrupt a command.
 4. Press **Stop Tracking** to stop the tracking movement and retain live target ephemerides. Use **Emergency Stop** when you need to stop motion immediately. Verify that the physical antenna has stopped, particularly after a connection fault.
 
@@ -123,6 +125,8 @@ The site horizon models line-of-sight obstructions. Antenna travel limits govern
 With AxisDriver connected and the drives stopped, open **Tools → Settings → Axis Parameters** and choose **Read from Axis**. Check AZ and EL separately. The readback shows motion, direction, position, limit state, firmware release, index, motor alarm, and CW and CCW travel limits. It also shows the effective limit source and the readback age.
 
 Antrack prefers a complete, valid Axis readback. Registers `108` and `109` report CW and CCW limits in hundredths of a degree, with signed CCW decoding. If the readback is unavailable or invalid, Antrack uses the local forbidden ranges. Set **AXIS_REPOSITIONING → Travel limit source** to **Local** to select the local configuration explicitly. For a local repositioning estimate, provide measured AZ travel bounds, conservative rates and a settling allowance. A mathematically short path can still cross a forbidden sector or exceed mechanical travel.
+
+When AxisDriver reports a reached endstop and Antrack can identify its side, hold the opposite manual jog button to move away and release it to stop. At the CW endstop, use **CCW**. When the endstop clears, both directions become available again. Hover over a disabled arrow for the reason. During a firmware-controlled return, Axis owns the motion.
 
 ## 6. Work with spacecraft, flyby tables and Doppler
 
@@ -143,7 +147,13 @@ Antrack uses JPL Horizons for supported observer ephemerides and can use local S
 
 Read the one-way downlink factor in **Selected Target** when available. Multiply your transmit frequency by the total factor to obtain the predicted received frequency. For example, `1,000,000,000 Hz × 0.99999 = 999,990,000 Hz`. A target moving away results in a factor below one. The selected-target pane and the pointing server expose the total separately from any available diagnostic contributions.
 
-For an orbiter, **Planet** and **Spacecraft** contributions require local SPICE coverage for both bodies and a common station-to-probe line of sight and light-time convention. The total station-relative factor can be available from Horizons even when that split is unavailable. Use the total for tuning. Check the source, sample epoch and validity before applying it.
+For an orbiter, **Planet term** and **Probe term** can show the two contributions on the same station-to-probe line of sight. Antrack uses suitable local SPICE coverage or fetches short Horizons vector tables for recognized orbiters in the background. The terms appear when the vector data match the station geometry and the total range rate. The total can be available while the terms are still loading or coverage is missing. Use the total for tuning. Hover a value to see its source, sample epoch and radial velocity.
+
+### Explore trajectories in Solar System
+
+Use **Spacecraft** to show favorites, all active probes or a manual selection. Select a probe to see its trajectory and point at a marker for distances and an estimated Doppler factor from the center of Earth. **Heliocentric** shows the planets and the probe's orbit around the Sun or the available flight path. In **Planet-centered**, choose a probe and a **Center** to inspect an orbit or the trajectory near a flyby. The caption shows the UTC coverage of the data.
+
+Clear **Live** to choose a UTC date and time. The slider moves within the selected UTC day. Release it to redraw the map. Use **Live** to return to the current time. The map displays available ephemerides for the selected date.
 
 ## 7. Connect the SDR and use Noise Monitor
 
@@ -176,6 +186,10 @@ Connect the antenna and confirm fresh position feedback. In **SDR**, start **Soa
 
 **Estimated timing** in the Scan tab means the PC timestamps incoming IQ. After the antenna settles, Antrack waits at least 100 ms and discards at least 100 ms of incoming samples before it starts integrating. The two checks run together. Extra buffering in the receiver or network can still delay samples. Increase **Settle (s)** if necessary. The map and peak fit remain available. Precision pointing diagnostics exclude these measurements. Sample CSV and solar JSON exports record the timing source in `iq_time_source`.
 
+For a bench timing test, open **SDR → IQ Timing…** and select **Record 5 s** with reception running. **Export CSV…** saves sample indexes, raw source timestamps, local monotonic receive times, reported losses and mean IQ block power. A labelled clock domain identifies the source's timestamp convention. Use the local monotonic times to align the trace with the observed RF transition and the session journal. The JSON scan records also retain the clock metadata from the first and last blocks used at each point. Import nanosecond columns as text if your spreadsheet rounds large integers.
+
+Open **Analyze Step…** to review a recording or reopen a timing CSV. Use two stable power levels with one sustained change and keep the RF settings fixed during the trace. The plot marks the first block beyond the midpoint between the two levels. Enter the reference event's timestamp in nanoseconds on the same receiver monotonic clock to measure the offset to local reception or read completion. The raw source timestamp has its own clock domain. Qualified acquisition timing requires a separate bench measurement.
+
 ### Plan and run
 
 1. In **Scan → Scan Configuration**, choose **Tracking relative** for offsets around a target already being tracked. Use **Current position** for a fixed scan around the latest measured antenna pointing. A tracking-relative scan requires active tracking and valid target ephemerides.
@@ -194,6 +208,8 @@ When scanning, the gauges display **Set** (target or scan centre), **Actual** (a
 - **Interpolate map** fills supported patches between measured raster points for display. White rings identify the measured samples. The fitted peak is marked in cyan when available. A smooth image does not add RF evidence between acquired points.
 - **Save scan** exports the measured data as CSV. After a completed tracking-relative Sun scan, **Save Solar Result…** exports the fitted peak, measurement and acquisition evidence as JSON. This records calibration evidence for later use. The 3D pointing correction remains deferred.
 
+For a tracking-relative Sun scan with **GRID** and **Band power**, **Post Process → Solar beam (-3 dB)** estimates the major and minor widths after accounting for the size of the solar disk. The fit uses the measured raster, a uniform solar disk and a fitted background in linear power. The displayed fit uncertainty reflects that model. The measured cuts remain available, and the solar JSON includes the fitted beam and the measured and predicted pointing directions. If the fit is **Unresolved**, use a finer step or widen the raster until all sides include points off the Sun.
+
 ## 9. Record, replay and diagnose a session
 
 ### Record and replay
@@ -206,9 +222,13 @@ Antrack automatically records one timestamped JSON Lines (`.jsonl`) journal per 
 
 ### Motion diagnostics
 
-Open the main **Motion Diagnostics** tab. Use **Live** for current telemetry or **Open session…** for an archive. On **Timeline**, choose AZ or EL and a time window. Compare positions, setpoints, measured rates, errors and orders on a common timeline. Use **Rates (°/s)** for physical speeds when timing supports them and **Drive setting** for controller values. The latter can use device units. Inspect step response and repeated endpoints to look for oscillation, overshoot, settling, asymmetry or lost motion.
+Open the main **Motion Diagnostics** tab. Use **Live** for current telemetry or **Open session…** for an archive. On **Timeline**, choose AZ or EL and a time window. Compare positions, setpoints, measured rates, errors and orders on a common timeline. Scroll to zoom and drag to pan. Changing the time range in **Live** holds the visible data while telemetry continues recording. Select **Reset View** to resume scrolling. Use **Rates (°/s)** for physical speeds when timing supports them and **Drive setting** for controller values. The latter can use device units. Inspect step response and repeated endpoints to look for oscillation, overshoot, settling, asymmetry or lost motion.
 
 Use **RF pointing** to combine comparable scans across sessions and check evidence for repeatability, backlash, AZ and EL zero offsets, AZ axis tilt, axis non-orthogonality, elevation flexure and periodic residuals. Physical estimates require qualified RF peaks, comparable observing frames and enough AZ/EL and motion-direction coverage. A result that flags missing evidence indicates additional measurements are needed.
+
+After **Analyze RF scans**, open **Correction Preview** to compare measured and estimated corrected pointing errors. The preview predicts each scan's residual from a fit that excludes its 90° azimuth sector. The graph and table link the prediction to its scan and session. The antenna continues to use its existing pointing configuration during this read-only analysis.
+
+For a separate check, open **Independent Validation**, choose **Add validation archives…** and select completed sessions from a separate run. **Validate model** computes its correction from the training scans and evaluates that correction on the validation scans. It checks session and scan IDs, the pointing and RF setup, and coverage within the training AZ/EL range. The result shows before and estimated after error, and lists exclusions separately.
 
 ## 10. Synchronize and monitor the PC clock
 

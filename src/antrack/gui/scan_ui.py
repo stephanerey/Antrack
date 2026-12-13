@@ -7,6 +7,7 @@ import math
 import re
 import threading
 import time
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -376,8 +377,15 @@ class ScanUiMixin:
         post_process_layout.addWidget(self.scan_post_az_width_value, 14, 1)
         post_process_layout.addWidget(QLabel("El Width (-3 dB)"), 15, 0)
         post_process_layout.addWidget(self.scan_post_el_width_value, 15, 1)
+        self.scan_post_solar_title = QLabel("Solar beam (-3 dB)")
+        self.scan_post_solar_value = QLabel()
+        self.scan_post_solar_value.setWordWrap(True)
+        self.scan_post_solar_title.hide()
+        self.scan_post_solar_value.hide()
+        post_process_layout.addWidget(self.scan_post_solar_title, 16, 0)
+        post_process_layout.addWidget(self.scan_post_solar_value, 16, 1)
         post_process_layout.setColumnStretch(1, 1)
-        post_process_layout.setRowStretch(16, 1)
+        post_process_layout.setRowStretch(17, 1)
         self.scan_detail_tabs.addTab(post_process_panel, "Post Process")
 
         history_panel = QWidget(self.scan_detail_tabs)
@@ -1333,6 +1341,32 @@ EL +1  o--o--o--o--o
         )
         self.scan_post_az_width_value.setText(self._format_scan_width_value(az_width))
         self.scan_post_el_width_value.setText(self._format_scan_width_value(el_width))
+        self._show_solar_beam(result.get("solar_beam"))
+
+    def _show_solar_beam(self, fit: dict | None) -> None:
+        for label in (self.scan_post_solar_title, self.scan_post_solar_value):
+            label.setVisible(bool(fit))
+        if not fit:
+            return
+        if fit["status"] == "accepted":
+            self.scan_post_solar_value.setText(f"{fit['beam_major_deg']:.3f}° × {fit['beam_minor_deg']:.3f}°")
+            details = [
+                "Major and minor axes of the beam with the solar disk removed.",
+                f"Uniform disk {fit['solar_diameter_deg']:.3f}° · {fit['disk_source']}.",
+                f"Fit residual {fit['rmse_db']:.3f} dB over {fit['sample_count']} measured raster points.",
+            ]
+            if fit.get("angle_deg") is not None:
+                details.append(f"Major axis tilted {fit['angle_deg']:.1f}° from cross-elevation toward elevation.")
+            if fit.get("beam_major_std_deg") is not None and fit.get("beam_minor_std_deg") is not None:
+                details.append(
+                    f"Fit-only standard errors {fit['beam_major_std_deg']:.3f}° and {fit['beam_minor_std_deg']:.3f}°."
+                )
+            self.scan_post_solar_value.setToolTip("\n".join(details))
+        else:
+            self.scan_post_solar_value.setText("Unresolved")
+            self.scan_post_solar_value.setToolTip(
+                f"{fit['reason']} Use a GRID with a fine step and enough off-Sun coverage to measure the baseline."
+            )
 
     def _reset_scan_postprocess_summary(self) -> None:
         self.scan_post_strategy_value.setText("-")
@@ -1353,6 +1387,7 @@ EL +1  o--o--o--o--o
         self.scan_post_dynamic_range_value.setText("-")
         self.scan_post_az_width_value.setText("-")
         self.scan_post_el_width_value.setText("-")
+        self._show_solar_beam(None)
         for line in (
             self.scan_horizontal_minus3_line,
             self.scan_horizontal_beam_left_line,
@@ -1417,6 +1452,16 @@ EL +1  o--o--o--o--o
                 QMessageBox.warning(self, "Scan", "A valid target position is required for a tracking-relative scan.")
                 return False
             config["_scan_target_key"] = self._scan_target_key(target)
+            if (config.get("strategy", "grid") == "grid" and config.get("metric", "band_power") == "band_power"
+                    and config["_scan_target_key"][1] == "Solar System"
+                    and str(config["_scan_target_key"][2]).casefold() == "sun"):
+                distance_km = target.payload.get("dist_km")
+                solar_radius_km = 695_700.0
+                if isinstance(distance_km, (int, float)) and math.isfinite(distance_km) and distance_km > solar_radius_km:
+                    diameter = math.degrees(2.0 * math.asin(solar_radius_km / distance_km))
+                    config["_scan_solar_disk"] = (diameter, "ephemeris distance and nominal solar radius")
+                else:
+                    config["_scan_solar_disk"] = (0.533, "nominal diameter at 1 AU")
             if hasattr(self, "clear_scan_probe_offset"):
                 self.clear_scan_probe_offset()
             self._manual_setpoint_mode = False
@@ -1604,8 +1649,12 @@ EL +1  o--o--o--o--o
             if not target.valid or not isinstance(target_time, (float, int)) or not 0.0 <= now - target_time <= _TARGET_MAX_AGE_S:
                 raise _ScanPoseError("pose_stale", "The current target position is unavailable or out of date.")
             offset_az, offset_el = self._scan_requested_offset(point)
-            target_az = float(target.payload["az"]) + offset_az
-            target_el = float(target.payload["el"]) + offset_el
+            reference_az = float(target.payload["az"])
+            reference_el = float(target.payload["el"])
+            position["theoretical_az_deg"] = reference_az
+            position["theoretical_el_deg"] = reference_el
+            target_az = reference_az + offset_az
+            target_el = reference_el + offset_el
 
         axis = config["_scan_axis_client"]
         _limits, envelope = axis.get_effective_axis_limits(self.settings)
@@ -1985,6 +2034,8 @@ EL +1  o--o--o--o--o
             "time_source": measurement.time_source,
             "band_power_db": measurement.band_power_db,
             "snr_db": measurement.snr_db,
+            "first_iq_block": asdict(measurement.first_block) if measurement.first_block is not None else None,
+            "last_iq_block": asdict(measurement.last_block) if measurement.last_block is not None else None,
             "pose_samples": pose_samples,
             "last_pose": pose,
             "approach": point_approach(

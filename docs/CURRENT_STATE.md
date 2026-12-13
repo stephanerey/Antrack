@@ -1,8 +1,22 @@
 # Antrack · État courant
 
-Mis à jour le 11 décembre 2026. Version Antrack 2.2.2.
+Mis à jour le 13 décembre 2026. Version Antrack 2.2.3.
 
 Le [manuel utilisateur](../src/antrack/USER_MANUAL.md) est accessible depuis Help → User Manual. Le [changelog](../CHANGELOG.md) regroupe les changements de la version. La recette sur Windows vierge et la qualification des périphériques restent ouvertes.
+
+## Fonctions de la 2.2.3
+
+- **Motion Diagnostics** permet de zoomer à la molette et de déplacer les courbes. Les graphiques partagent le même axe de temps. En direct, le zoom temporel fige la vue pendant que le journal continue. **Reset View** reprend le défilement. L’onglet vide **Sky / Map** a été retiré.
+- Un scan du Soleil en **Tracking relative → GRID → Band power** calcule les largeurs du faisceau après correction de la taille du disque. **Post Process** affiche l’estimation et **Save Solar Result** l’exporte avec les positions mesurées. Les premiers essais utilisent des scans simulés.
+- **Solar System** affiche les trajectoires héliocentriques et planétocentriques à une date UTC choisie. Le survol de Neptune par Voyager 2 a été vérifié avec les vecteurs Horizons.
+- **Planet term** et **Probe term** peuvent aussi être calculés avec Horizons quand les vecteurs et le Doppler total concordent. Le trajet MRO a été vérifié sur six instants historiques.
+- **Before Tracking → Simulate** permet de parcourir le trajet Axis prévu. **Run Rehearsal** enchaîne le déplacement, l’attente et la reprise sur un axe virtuel et permet de vérifier l’arrêt et la perte de position.
+- En mode manuel, AxisDriver autorise le dégagement dans le sens opposé à la butée identifiée. Le relâchement du bouton arrête l’axe. Les essais Qt et RS485 simulés couvrent les deux axes. La confirmation sur l’antenne reste ouverte.
+- **SDR → IQ Timing** enregistre une trace courte et exporte les horloges déclarées, les instants de réception, les index et la puissance par bloc. **Analyze Step** repère un échelon RF et mesure le retard observé en réception avec un repère monotone local. Les points de scan consignent les métadonnées des premiers et derniers blocs intégrés.
+- **RF pointing → Correction Preview** compare les erreurs mesurées à des résidus prédits en excluant du calcul le secteur AZ de chaque scan évalué. **Independent Validation** évalue le modèle avec des sessions distinctes et compatibles.
+- Les essais sur banc restent nécessaires pour le repositionnement automatique, la qualification de l’horodatage d’acquisition IQ et l’application de la correction de pointage 3D. Les trois outils de préparation restent en lecture seule vis-à-vis des commandes et corrections d’antenne.
+
+## Fonctions de la 2.2.2
 
 - SR Method 4.1.0 au commit 596a681 et mode core. Contrôle officiel validé.
 - AN-PASS-001 validée en simulation sous Python 3.12.10. Recette Axis et SDR en attente du raccordement des appareils. AN-PASS-002 démarrée avec AN-VIS.

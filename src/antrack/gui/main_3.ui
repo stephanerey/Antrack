@@ -1160,11 +1160,6 @@
                  <string>Scan</string>
                 </attribute>
                </widget>
-               <widget class="QWidget" name="tab_11">
-                <attribute name="title">
-                 <string>Sky / Map</string>
-                </attribute>
-               </widget>
               </widget>
              </item>
             </layout>

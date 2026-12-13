@@ -1,5 +1,18 @@
 # Antrack changelog
 
+## [2.2.3] — 2026-12-13
+
+- Added a **Solar System** view with heliocentric and planet-centered spacecraft trajectories, flyby views, a UTC time slider, and filters for favorites, active probes, or a manual selection.
+- Added a solar beam fit to **Scan → Post Process**. Tracking-relative Sun scans in **GRID → Band power** estimate the major and minor −3 dB beam widths after accounting for the solar disk. **Save Solar Result…** exports the estimate and measurements.
+- Enabled manual AxisDriver retreat in the opposite direction when the reached endstop can be identified. Releasing the jog button stops the axis. Firmware-controlled return retains priority.
+- Added synchronized zoom and pan to **Motion Diagnostics**, plus independent-session validation of the pointing model. Pointing corrections can be reviewed and calibration results saved for later analysis.
+- Added **Run Rehearsal** in **Before Tracking** to exercise the waiting position, interruption, and resumption on a virtual axis.
+- Added **IQ Timing** capture and step analysis, and recorded timing metadata for the first and last IQ blocks used at each scan point.
+- Showed separate planet and spacecraft Doppler terms when Horizons vectors match the station-to-probe range rate. Grouped digits in kilometre distances for easier reading.
+- Removed the unused **Sky / Map** tab and updated the bundled user manual.
+
+Hardware validation remains open for AxisDriver retreat, automatic repositioning, SDR acquisition timing, and solar beam measurement. Applying the 3D pointing correction remains deferred.
+
 ## [2.2.2] — 2026-12-11
 
 - Enabled scans with live SDRBridge SDBU v2 and Soapy direct. Each point drains buffered IQ after settling and opens a separate integration window. Antrack retries the point once if a UDP packet is lost during integration.
@@ -52,6 +65,7 @@
 
 - First phase of the Python application refactor, covering paths, logging and threads.
 
+[2.2.3]: https://github.com/stephanerey/Antrack/compare/2.2.2...2.2.3
 [2.2.2]: https://github.com/stephanerey/Antrack/compare/2.2.1...2.2.2
 [2.2.1]: https://github.com/stephanerey/Antrack/compare/2.2.0...2.2.1
 [2.2.0]: https://github.com/stephanerey/Antrack/compare/2.1.1...2.2.0

@@ -14,6 +14,7 @@ import numpy as np
 from antrack.core.dsp import compute_power_spectrum_db, frequency_axis, make_window
 from antrack.core.dsp.snr import db_to_linear_power, linear_power_to_db
 from antrack.core.instruments.iq_sources import ESTIMATED_SCAN_CLOCKS, IQRead
+from antrack.core.instruments.iq_timing import BlockTiming
 
 
 MIN_SCAN_FFT_WINDOWS = 3
@@ -71,6 +72,8 @@ class ScanIQMeasurement:
     time_source: str
     band_power_db: float
     snr_db: float
+    first_block: BlockTiming | None = None
+    last_block: BlockTiming | None = None
 
 
 class ScanIQCollector:
@@ -88,6 +91,8 @@ class ScanIQCollector:
         self._error: ScanAcquisitionError | None = None
         self._started: float | None = None
         self._ended: float | None = None
+        self._first_block: BlockTiming | None = None
+        self._last_block: BlockTiming | None = None
         self._receive_timed = settings.time_source in ESTIMATED_SCAN_CLOCKS
         self._discard_samples = math.ceil(settings.sample_rate_hz * RECEIVE_GUARD_S)
 
@@ -152,6 +157,9 @@ class ScanIQCollector:
             self._next_sample_index = sample_index + int(samples.size)
             if self._started is None:
                 self._started = started
+                self._first_block = BlockTiming.from_block(block)
+            if self._received >= self.settings.sample_count:
+                self._last_block = BlockTiming.from_block(block)
             self._ended = ended
             self._condition.notify()
 
@@ -222,6 +230,8 @@ class ScanIQCollector:
             time_source=settings.time_source,
             band_power_db=band_power_db,
             snr_db=snr_db,
+            first_block=self._first_block,
+            last_block=self._last_block,
         )
 
 

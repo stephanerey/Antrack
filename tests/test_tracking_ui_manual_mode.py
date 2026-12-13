@@ -100,6 +100,55 @@ def test_auto_mode_disables_manual_controls():
     assert ui.pushButton_antenna_manual_bottom.enabled is False
 
 
+def test_manual_buttons_allow_only_retreat_until_endstop_is_clear(monkeypatch):
+    import os
+
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtTest import QTest
+    from PyQt5.QtWidgets import QApplication, QPushButton
+
+    if "QT_QPA_PLATFORM" not in os.environ:
+        monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+
+    class JogUi(TrackingUiStub):
+        _stop_manual_jog = TrackingUiMixin._stop_manual_jog
+
+    ui = JogUi()
+    ui.pushButton_antenna_manual_left = ccw = QPushButton("CCW")
+    ui.pushButton_antenna_manual_right = cw = QPushButton("CW")
+    ui.pushButton_antenna_manual_up = QPushButton("Up")
+    ui.pushButton_antenna_manual_bottom = QPushButton("Down")
+    events = []
+    blocked_direction = None
+    ui.has_connection = lambda: True
+
+    def block_reason(axis, direction):
+        return "Endstop" if axis == "az" and direction == blocked_direction else None
+
+    ui.axis_client = SimpleNamespace(
+        manual_jog_block_reason=block_reason,
+        manual_jog_async=lambda *args: events.append(args),
+        stop_manual_axis_async=lambda axis: events.append(("stop", axis)),
+    )
+    ui.setup_manual_antenna_controls()
+
+    QTest.mousePress(cw, Qt.LeftButton)
+    blocked_direction = "CW"
+    ui._refresh_manual_jog_buttons()
+    assert not cw.isEnabled() and ccw.isEnabled()
+    QTest.mouseRelease(cw, Qt.LeftButton)
+    ui._start_manual_jog("az", "CW")
+    QTest.mousePress(ccw, Qt.LeftButton)
+    QTest.mouseRelease(ccw, Qt.LeftButton)
+    assert events == [("az", "CW", 150.0), ("stop", "az"), ("az", "CCW", 150.0), ("stop", "az")]
+
+    blocked_direction = None
+    ui._refresh_manual_jog_buttons()
+    assert cw.isEnabled() and ccw.isEnabled()
+    app.processEvents()
+
+
 def test_emergency_stop_stops_controllers_and_both_antenna_axes():
     ui = TrackingUiStub()
     ui._auto_restart_tracking = True
@@ -324,6 +373,7 @@ def test_spacecraft_target_distance_display_and_model_clear_when_range_disappear
     ui.tracked_object = TrackedObject()
     ui.telemetry_ready = False
     ui.label_object_distance_km = WidgetStub()
+    ui.distance_label = WidgetStub()
     ui.target_dist_au_label = WidgetStub()
     ui.label_object_distance_au = WidgetStub()
     ui._update_tracking_ui = lambda: None
@@ -339,7 +389,8 @@ def test_spacecraft_target_distance_display_and_model_clear_when_range_disappear
     ui._on_pose_updated("primary", fields)
     assert ui.tracked_object.distance_km == fields["dist_km"]
     assert ui.tracked_object.distance_au == fields["dist_au"]
-    assert ui.label_object_distance_km.value == "24982493121"
+    assert ui.label_object_distance_km.value == "24 982 493 121"
+    assert ui.distance_label.value == "Distance: 24 982 493 121 km"
     assert ui.target_dist_au_label.value == ui.label_object_distance_au.value == "167.000"
     assert "Geocentric" in ui.target_dist_au_label.tooltip
 
@@ -347,6 +398,7 @@ def test_spacecraft_target_distance_display_and_model_clear_when_range_disappear
     assert ui.tracked_object.distance_km is None
     assert ui.tracked_object.distance_au is None
     assert ui.label_object_distance_km.value == "-"
+    assert ui.distance_label.value == "Distance: N/A"
     assert ui.target_dist_au_label.value == ui.label_object_distance_au.value == "-"
     assert ui.target_dist_au_label.tooltip == ""
 

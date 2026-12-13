@@ -37,6 +37,7 @@ def doppler_payload(
     primary_name: str | None = None,
     planet_rate_km_s: float | None = None,
     spacecraft_rate_km_s: float | None = None,
+    terms_source: str | None = None,
 ) -> dict:
     """Carry availability and provenance alongside the same factors used by the GUI and wire."""
     sample_utc = when.astimezone(UTC).isoformat().replace("+00:00", "Z") if when and when.utcoffset() is not None else None
@@ -57,10 +58,12 @@ def doppler_payload(
             "factor": planet_factor if split_available else None,
             "radial_velocity_km_s": float(planet_rate_km_s) if split_available else None,
             "reason": None if split_available else split_reason,
+            **({"source": terms_source} if split_available and terms_source else {}),
         },
         "spacecraft": {
             "factor": spacecraft_factor if split_available else None,
             "radial_velocity_km_s": float(spacecraft_rate_km_s) if split_available else None,
             "reason": None if split_available else split_reason,
+            **({"source": terms_source} if split_available and terms_source else {}),
         },
     }

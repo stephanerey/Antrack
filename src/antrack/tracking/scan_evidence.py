@@ -59,6 +59,8 @@ def scan_point_record(sample: dict, *, scan_id: str | None, index: int, metric: 
     final_position_time = _number(last_pose.get("sample_monotonic_s"))
     actual_az = _number(last_pose.get("az_deg"))
     actual_el = _number(last_pose.get("el_deg"))
+    reference_az = _number(last_pose.get("theoretical_az_deg"))
+    reference_el = _number(last_pose.get("theoretical_el_deg"))
     valid_count = iq.get("sample_count")
     windows = iq.get("fft_windows")
     time_source = iq.get("time_source")
@@ -84,6 +86,12 @@ def scan_point_record(sample: dict, *, scan_id: str | None, index: int, metric: 
         "pre_measurement_actual_el_deg": _number(sample.get("actual_el")),
         "actual_az_deg": actual_az,
         "actual_el_deg": actual_el,
+        "theoretical_az_deg": reference_az if reference_az is not None else _number(
+            sample.get("theoretical_az_live", sample.get("theoretical_az"))
+        ),
+        "theoretical_el_deg": reference_el if reference_el is not None else _number(
+            sample.get("theoretical_el_live", sample.get("theoretical_el"))
+        ),
         "settled_monotonic_s": settled,
         "integration_started_monotonic_s": started,
         "integration_ended_monotonic_s": ended,
@@ -132,6 +140,8 @@ def scan_result_record(
             "az_error_deg", "el_error_deg", "method", "fit_quality",
         )},
     }
+    if (solar_beam := result.get("solar_beam")) is not None:
+        summary["solar_beam"] = solar_beam
     return summary
 
 

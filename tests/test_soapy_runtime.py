@@ -39,6 +39,8 @@ def test_client_opens_reads_and_closes_a_bundled_soapy_stream(monkeypatch):
         assert (device, stream) == (11, 12)
         assert count >= iq.size and timeout > 0
         ctypes.memmove(buffers[0], iq.ctypes.data, iq.nbytes)
+        ctypes.cast(flags, ctypes.POINTER(ctypes.c_int))[0] = sdr_client.SOAPY_SDR_HAS_TIME
+        ctypes.cast(time_ns, ctypes.POINTER(ctypes.c_longlong))[0] = 0
         return iq.size
 
     library.SoapySDRDevice_readStream.side_effect = read_samples
@@ -48,7 +50,11 @@ def test_client_opens_reads_and_closes_a_bundled_soapy_stream(monkeypatch):
         client._open_stream()
         library.SoapySDRDevice_setupStream.assert_called_once_with(11, api.SOAPY_SDR_RX, b"CF32", None, 0, None)
         library.SoapySDRDevice_activateStream.assert_called_once_with(11, 12, 0, 0, 0)
-        np.testing.assert_array_equal(client._read_next_block(), iq)
+        block = client._read_next_block()
+        np.testing.assert_array_equal(block.samples, iq)
+        assert block.driver_flags == sdr_client.SOAPY_SDR_HAS_TIME
+        assert block.driver_timestamp_ns == 0
+        assert block.received_monotonic is not None
     finally:
         client.close()
     library.SoapySDRDevice_deactivateStream.assert_called_once_with(11, 12, 0, 0)

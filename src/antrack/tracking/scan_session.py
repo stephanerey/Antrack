@@ -24,6 +24,7 @@ from antrack.tracking.scan_peak import (
 )
 from antrack.tracking.scan_results import make_scan_result, make_scan_sample
 from antrack.tracking.scan_spiral import generate_spiral_points, spiral_samples_to_grid
+from antrack.tracking.solar_beam import fit_solar_beam
 
 
 class _ScanPointError(RuntimeError):
@@ -614,6 +615,10 @@ class ScanSession(QObject):
                 raise ValueError(f"Unsupported scan strategy: {strategy}")
 
             self._require_current_run(run_id)
+            if strategy == "grid" and (solar_disk := config.get("_scan_solar_disk")) is not None:
+                diameter, disk_source = solar_disk
+                fit = fit_solar_beam(result["raster_samples"], solar_diameter_deg=diameter)
+                result["solar_beam"] = {**fit, "disk_source": disk_source}
             if self.export_dir is not None and config.get("export_name"):
                 export_path = self.export_csv(result["samples"], Path(self.export_dir) / str(config["export_name"]))
                 result["export_path"] = str(export_path)

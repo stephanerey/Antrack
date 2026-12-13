@@ -6,7 +6,9 @@ from antrack.tracking.reacquisition import (
     MotionEnvelope,
     MotionGuarantees,
     MotionPose,
+    is_mechanical_path_clear,
     plan_reacquisition,
+    reacquisition_simulation,
 )
 
 
@@ -52,6 +54,42 @@ def test_backend_shortest_route_cannot_replace_the_safe_long_route():
     assert plan.status == "hold"
     assert "No route" in plan.reason
     assert not plan.waypoints
+
+
+def test_simulated_motion_uses_the_planned_mechanical_route_and_waits_until_acquisition():
+    envelope = MotionEnvelope(-20.0, 400.0, az_forbidden=((350.0, 10.0),))
+    track = _track([6.0, 7.0], [20.0, 22.0], [35.0, 36.0])
+    plan = plan_reacquisition(track, envelope, MotionPose(340, 25, 0, True), GUARANTEES, now_min=0)
+
+    frames = reacquisition_simulation(plan, 340, 25, GUARANTEES, start_min=0)
+    assert [frame.phase for frame in (frames[0], frames[32], frames[48], frames[-1])] == [
+        "positioning", "settling", "waiting", "tracking",
+    ]
+    assert frames[16].az_raw_deg == 20.0
+    assert frames[16].el_raw_deg == 25.0
+    assert frames[16].at_min == pytest.approx(160.0 / 60.0)
+    assert frames[32].el_raw_deg == 35.0
+    assert frames[48].at_min == pytest.approx(172.0 / 60.0)
+    assert all(first.at_min < second.at_min for first, second in zip(frames, frames[1:]))
+    assert all(
+        is_mechanical_path_clear(
+            envelope, first.az_raw_deg, first.el_raw_deg, second.az_raw_deg, second.el_raw_deg,
+        )
+        for first, second in zip(frames, frames[1:])
+    )
+    assert frames[-2].at_min == plan.acquisition_min
+    assert frames[-1].at_min == plan.feasible_until_min
+    assert reacquisition_simulation(plan, 340, 25, GUARANTEES, start_min=6.0) == ()
+
+
+def test_simulated_wait_plan_does_not_show_a_move():
+    plan = plan_reacquisition(
+        _track([6.0, 7.0], [20.0, 22.0]), ENVELOPE,
+        MotionPose(20, 25, 0, True), GUARANTEES, now_min=0,
+    )
+    frames = reacquisition_simulation(plan, 20, 25, GUARANTEES, start_min=0)
+    assert {frame.phase for frame in frames} == {"waiting", "tracking"}
+    assert all((frame.az_raw_deg, frame.el_raw_deg) == (20, 25) for frame in frames if frame.phase == "waiting")
 
 
 def test_cable_travel_refuses_north_wrap_until_a_new_physical_course_is_reachable():
