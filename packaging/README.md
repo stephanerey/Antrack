@@ -7,8 +7,12 @@ The default program directory is `%LOCALAPPDATA%\Programs\Antrack`.
 Antrack uses `%LOCALAPPDATA%\Antrack` for `settings.txt`, `data` and
 `logs\sessions`. Setup updates the binaries. Uninstall removes the installed
 files and the matching startup entry, and preserves the data directory.
-The first run seeds missing settings and initial astronomy files from the
-installation. Set your observing site and antenna connection in **Tools → Settings**.
+An update preserves the active `settings.txt` byte for byte, including the
+observer, horizon, antenna limits and custom entries. The first run seeds the
+settings file only when it is absent. Antrack supplies defaults for optional
+settings added in newer versions. To see those options in an existing profile,
+open **Tools → Settings → Configuration file** and check **Show unset settings**.
+The same menu shows the path of the settings file Antrack is using.
 
 ## Import an earlier installation
 

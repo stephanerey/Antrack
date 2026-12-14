@@ -1,4 +1,4 @@
-# Antrack 2.2.3 User Manual
+# Antrack 2.2.4 User Manual
 
 Antrack predicts where an astronomical target is, points an antenna through a compatible controller, and records the pointing and RF measurements. You can browse targets, preview passes, inspect saved sessions, and try the SDR displays with the antenna disconnected.
 
@@ -197,6 +197,8 @@ Open **Analyze Step…** to review a recording or reopen a timing CSV. Use two s
 3. Set the span, angular step and measurement band. Choose **Band power** or a supported experimental SNR metric. Begin with a span and step that cover the expected beam with enough physical samples on both sides of the maximum. Verify that the whole requested region is reachable.
 4. Set **Settle (s)** for the stable-position dwell, then **Integration (s)** for the measurement window. Each point starts with an empty IQ buffer and needs at least three complete, non-overlapping FFT windows. If a UDP packet is lost during integration, Antrack discards that window and retries once at the same position. Repeated loss, unstable motion, stale feedback, a stream restart or an RF change can interrupt the scan.
 5. Press **Start** in the Scan tab. Check progress and the estimate for completion. Use **Pause**, **Resume** and **Stop** as needed. Uncheck **Repeat While Tracking** for a single pass through a tracking-relative scan. Use **Auto export CSV** only when you want automatic files from a sequence.
+
+If a scan fails, the Scan tab keeps the cause visible and stops the repeat countdown. Start a new scan after addressing the displayed error.
 
 When scanning, the gauges display **Set** (target or scan centre), **Actual** (antenna feedback), **Offset** (commanded scan displacement), **Error** (Actual minus Set) and **Residual** (Actual minus the position requested with the offset). For instance, a +1.30° offset with accurate motion should produce an error near +1.30° and a residual near zero.
 

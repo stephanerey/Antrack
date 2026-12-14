@@ -199,6 +199,21 @@ def test_measurement_uses_frozen_settings_and_confirms_pose_after_iq(scan):
     assert evidence["pose_samples"] == 3
 
 
+def test_unreachable_scan_point_reports_the_requested_position_and_local_limit_source(scan):
+    ui, config, point, clock, positions = scan
+    config["_scan_forbidden"] = ([(19.0, 21.0)], [])
+    positions.append(_position(100.02, 1))
+    clock.now = 100.03
+
+    with pytest.raises(_ScanPoseError) as blocked:
+        ui._scan_read_pose({**point, "az": 20.50}, config)
+
+    assert blocked.value.code == "pose_blocked"
+    assert "Antenna AZ 20.00°, EL 30.00°" in str(blocked.value)
+    assert "Requested AZ 20.50°, EL 30.00°" in str(blocked.value)
+    assert "Using local or default forbidden ranges" in str(blocked.value)
+
+
 @pytest.mark.parametrize(("middle", "failure"), [(20.0, None), (21.0, "pose_unstable"), (None, "pose_gap")])
 def test_scan_rechecks_intermediate_journal_positions_after_fft(scan, middle, failure):
     ui, config, _, clock, positions = scan

@@ -1,5 +1,11 @@
 # Antrack changelog
 
+## [2.2.4] — 2026-12-14
+
+- Stop repeat scans after a failure and keep the original reason visible in the Scan tab for GRID, CROSS, and other strategies.
+- When a scan point is outside the available travel, show the measured and requested AZ/EL and indicate whether Axis travel limits or local forbidden ranges are in use.
+- Document how Windows updates preserve the existing `settings.txt`. Extend the preservation test to cover changes to the bundled defaults and profiles with custom antenna limits, speeds, and settings.
+
 ## [2.2.3] — 2026-12-13
 
 - Added a **Solar System** view with heliocentric and planet-centered spacecraft trajectories, flyby views, a UTC time slider, and filters for favorites, active probes, or a manual selection.
@@ -65,6 +71,7 @@ Hardware validation remains open for AxisDriver retreat, automatic repositioning
 
 - First phase of the Python application refactor, covering paths, logging and threads.
 
+[2.2.4]: https://github.com/stephanerey/Antrack/compare/2.2.3...2.2.4
 [2.2.3]: https://github.com/stephanerey/Antrack/compare/2.2.2...2.2.3
 [2.2.2]: https://github.com/stephanerey/Antrack/compare/2.2.1...2.2.2
 [2.2.1]: https://github.com/stephanerey/Antrack/compare/2.2.0...2.2.1

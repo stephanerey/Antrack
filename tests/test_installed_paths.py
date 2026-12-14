@@ -44,13 +44,20 @@ def test_frozen_startup_uses_external_profile_and_only_bundled_seed_files(instal
     assert paths.get_logs_dir() / "sessions" == profile / "logs/sessions"
     assert not (profile / "data/ephemeris/horizons_cache").exists()
 
-    custom_settings = b"[OBSERVER]\nNAME = My station\n"
+    custom_settings = (
+        b"# Station-specific limits and speeds\r\n[OBSERVER]\r\nNAME = My station\r\n"
+        b"[ANTENNA]\r\nAZ_FORBIDDEN_RANGES = 325-352\r\nAZ_SPEED_MANUAL = 135\r\n"
+        b"[STATION_EXTENSION]\r\nLOCAL_LABEL = retained\r\n"
+    )
     paths.get_config_path().write_bytes(custom_settings)
+    next_template = template + b"[ANTENNA_CONNECTION]\nMODE = axis_driver\n[SDR]\nSOURCE_MODE = simulation\n"
+    _write(bundle / "settings.txt", next_template)
     (paths.get_tle_dir() / "celestrak_active.tle").write_bytes(b"newer cache")
     assert paths.initialize_user_profile() == paths.ProfileCopyResult(profile, copied=0, preserved=3)
     assert paths.get_config_path().read_bytes() == custom_settings
+    assert load_settings()["ANTENNA"]["az_speed_manual"] == 135
     assert (paths.get_tle_dir() / "celestrak_active.tle").read_bytes() == b"newer cache"
-    assert (bundle / "settings.txt").read_bytes() == template
+    assert (bundle / "settings.txt").read_bytes() == next_template
 
 
 def test_frozen_profile_override_preserves_explicit_settings(installed, monkeypatch, tmp_path):

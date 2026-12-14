@@ -1,9 +1,10 @@
 from itertools import count
+import os
 from types import SimpleNamespace
 
 import pytest
 
-from antrack.gui.scan_ui import ScanUiMixin
+from antrack.gui.scan_ui import ScanUiMixin, _ScanPoseError
 from antrack.tracking import scan_session
 from antrack.tracking.scan_cross import estimate_cross_offset, generate_cross_points
 from antrack.tracking.scan_grid import generate_grid_points
@@ -386,6 +387,59 @@ def test_scan_session_emits_progress_stages_during_point_measurement():
     assert [snapshot["stage"] for snapshot in progress] == ["move", "settle", "measure", "done"]
     assert all(snapshot["current"] == 3 for snapshot in progress)
     assert all(snapshot["total"] == 9 for snapshot in progress)
+
+
+@pytest.mark.parametrize("strategy", ["grid", "cross"])
+def test_failed_scan_keeps_reason_visible_and_does_not_start_next_countdown(strategy, monkeypatch):
+    from PyQt5.QtCore import QTimer
+    from PyQt5.QtWidgets import QApplication, QLabel, QProgressBar, QStatusBar
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", os.environ.get("QT_QPA_PLATFORM", "offscreen"))
+    app = QApplication.instance() or QApplication([])
+    ui = ScanUiMixin()
+    ui._scan_current_stage = "queued"
+    ui._scan_active_center_mode = "tracking_relative"
+    ui._scan_visual_reset_pending = False
+    ui._scan_repeat_active = True
+    ui._scan_repeat_pending = False
+    ui._scan_repeat_countdown_timer = QTimer()
+    ui._refresh_scan_path_visuals = lambda: None
+    ui._scan_plot_coordinates = lambda _point: None
+    ui.has_connection = lambda: True
+    ui.tracker = SimpleNamespace(is_running=lambda: True)
+    ui.sdr_client = SimpleNamespace(running=True)
+    ui.status_bar = QStatusBar()
+    ui.scan_progress_label = QLabel()
+    ui.scan_eta_label = QLabel()
+    ui.scan_next_wait_label = QLabel()
+    ui.scan_next_wait_bar = QProgressBar()
+    reason = "The scan point is outside the available antenna travel."
+    actions = []
+    ui.clear_scan_probe_offset = lambda: actions.append("clear offset")
+    ui._schedule_next_scan_sequence = lambda: actions.append("next")
+
+    def settle(**_kwargs):
+        raise _ScanPoseError("pose_blocked", reason)
+
+    ui.scan_session = ScanSession(
+        wait_for_settle=settle,
+        measure=lambda _config: actions.append("measure"),
+    )
+    ui.scan_session.progress_updated.connect(ui._on_scan_progress_updated)
+    ui.scan_session.error.connect(ui._on_scan_error)
+    ui.scan_session.state_changed.connect(ui._on_scan_state_changed)
+
+    ui.scan_session._run({"strategy": strategy, "center_mode": "tracking_relative"})
+    app.processEvents()
+
+    assert actions == ["clear offset"]
+    assert not ui._scan_repeat_active and not ui._scan_repeat_pending
+    assert not ui._scan_repeat_countdown_timer.isActive()
+    assert ui.scan_next_wait_label.text() == "-"
+    assert ui.scan_progress_label.text().endswith("| error")
+    assert ui.scan_eta_label.text() == f"Scan failed during settling. {reason}"
+    assert ui.status_bar.currentMessage() == ui.scan_eta_label.text()
+    assert ui.scan_session.latest_failure == {"code": "pose_blocked", "message": reason}
 
 
 def test_scan_session_includes_telemetry_snapshot_in_sample():

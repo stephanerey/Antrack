@@ -162,6 +162,9 @@ class ScanUiMixin:
             self.sdr_client.settings_changed.connect(self._refresh_scan_timing)
             self._refresh_scan_timing(self.sdr_client.snapshot_state())
         self.scan_eta_label = QLabel("Points: 0 / 0 | Elapsed: 00:00 | Remaining: calculating... | End: --", config_group)
+        self.scan_eta_label.setTextFormat(Qt.PlainText)
+        self.scan_eta_label.setWordWrap(True)
+        self.scan_eta_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.scan_orbit_scan_label = QLabel("-", config_group)
         self.scan_next_wait_label = QLabel("-", config_group)
         self.scan_next_wait_bar = QProgressBar(config_group)
@@ -1669,7 +1672,14 @@ EL +1  o--o--o--o--o
                 target_az_deg=target_az, target_el_deg=target_el,
             )
         if az_error is None or el_error is None:
-            raise _ScanPoseError("pose_blocked", "The scan point is outside the available antenna travel.")
+            limits_source = "Axis travel limits" if envelope is not None else "local or default forbidden ranges"
+            raise _ScanPoseError(
+                "pose_blocked",
+                f"The scan point is outside the available antenna travel. "
+                f"Antenna AZ {position['az_deg']:.2f}°, EL {position['el_deg']:.2f}°. "
+                f"Requested AZ {target_az % 360.0:.2f}°, EL {target_el:.2f}°. "
+                f"Using {limits_source}.",
+            )
         if abs(az_error) > config["pose_az_tolerance_deg"] or abs(el_error) > config["pose_el_tolerance_deg"]:
             raise _ScanPoseError("pose_unstable", f"Antenna outside scan tolerance (AZ {az_error:+.2f}°, EL {el_error:+.2f}°).")
         return {
@@ -2103,14 +2113,17 @@ EL +1  o--o--o--o--o
         self.scan_progress_label.setText(f"{current}/{total} | {stage}{cut} | {axis_label}={coords[0]:+.2f}/{coords[1]:+.2f}")
 
     def _on_scan_error(self, message: str) -> None:
+        phase = {"move": "movement", "settle": "settling", "measure": "measurement"}.get(self._scan_current_stage)
+        detail = f"Scan failed during {phase}. {message}" if phase else f"Scan failed. {message}"
         self._scan_current_stage = "error"
         self._scan_current_point = None
         if not self._scan_visual_reset_pending:
             self._refresh_scan_path_visuals()
         current = int(getattr(self, "_scan_progress_current", 0))
         total = int(getattr(self, "_scan_progress_total", 0))
-        self.scan_progress_label.setText(f"{current}/{total} | error | {message}")
-        self.status_bar.showMessage(f"Scan: {message}", 5000)
+        self.scan_progress_label.setText(f"{current}/{total} | error")
+        self.scan_eta_label.setText(detail)
+        self.status_bar.showMessage(detail, 5000)
 
     def _on_scan_completed(self, result: dict) -> None:
         result["completed_at"] = float(result.get("completed_at", time.time()))
@@ -2301,18 +2314,6 @@ EL +1  o--o--o--o--o
         self._publish_scan_event("scan_state", details, valid=state != "error")
         if state in {"stopped", "error", "completed"} and hasattr(self, "scan_start_button"):
             self._set_scan_config_controls_enabled(True)
-        if (
-            state == "error" and self._scan_repeat_active
-            and self.has_connection() and self.sdr_client.running
-            and getattr(self, "tracker", None) and self.tracker.is_running()
-        ):
-            self._reset_scan_probe_offset(stop_fixed_positioner=True)
-            self._scan_current_point = None
-            if not self._scan_visual_reset_pending:
-                self._refresh_scan_path_visuals()
-            self._schedule_next_scan_sequence()
-            self.status_bar.showMessage("Scan error: next repeated sequence scheduled", 5000)
-            return
         if state in {"stopped", "error"}:
             self._scan_repeat_active = False
             self._scan_repeat_pending = False
@@ -2328,7 +2329,8 @@ EL +1  o--o--o--o--o
                 f"Points: {self._scan_progress_current} / {self._scan_progress_total} | "
                 "Elapsed: -- | Remaining: -- | End: --"
             )
-        self.status_bar.showMessage(f"Scan state: {state}", 3000)
+        if state != "error":
+            self.status_bar.showMessage(f"Scan state: {state}", 3000)
 
     def _export_scan_error_csv(self) -> None:
         points = [point for point in getattr(self, "_scan_error_history", []) if isinstance(point, dict)]

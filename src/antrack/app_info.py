@@ -12,7 +12,7 @@ APP_LICENSE = "GNU GPL v3 or later"
 
 Version_Major = 2
 Version_Minor = 2
-Version_patch = 3
+Version_patch = 4
 
 # Chaîne de version affichable
 version = f"v{Version_Major}.{Version_Minor}.{Version_patch}"

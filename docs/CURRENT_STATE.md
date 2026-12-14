@@ -1,8 +1,14 @@
 # Antrack · État courant
 
-Mis à jour le 13 décembre 2026. Version Antrack 2.2.3.
+Mis à jour le 14 décembre 2026. Version Antrack 2.2.4.
 
 Le [manuel utilisateur](../src/antrack/USER_MANUAL.md) est accessible depuis Help → User Manual. Le [changelog](../CHANGELOG.md) regroupe les changements de la version. La recette sur Windows vierge et la qualification des périphériques restent ouvertes.
+
+## Correctifs de la 2.2.4
+
+- Un échec interrompt la répétition du scan et affiche la cause dans l’onglet **Scan**. Un point inaccessible affiche le pointage mesuré, le pointage demandé et la source des limites.
+- Les essais avec un flux Soapy et une antenne simulés ont couvert des scans GRID et CROSS avec des profils anciens, ainsi que le refus d’un point en zone interdite.
+- Le test de mise à jour du profil vérifie la conservation du `settings.txt` à l’octet près, y compris les limites et vitesses personnalisées, lorsque les réglages livrés évoluent.
 
 ## Fonctions de la 2.2.3
 
