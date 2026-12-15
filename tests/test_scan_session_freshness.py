@@ -121,6 +121,73 @@ def test_failed_acquisition_keeps_reason_without_committing_point(scan_config, e
     assert session.latest_failure == {"code": error_code, "message": f"IQ {error_code}"}
 
 
+@pytest.mark.parametrize("second_outcome", ["recover", "pose_stale", "sdr_changed", "stopped"])
+def test_scan_retries_stale_pose_once_at_same_point(scan_config, second_outcome):
+    class PoseFailure(RuntimeError):
+        def __init__(self, code):
+            self.code = code
+            super().__init__(code)
+
+    steps = []
+    points = []
+    states = []
+    settle_times = []
+
+    def move(*, point, config):
+        steps.append(("move", config["_progress_current"]))
+        config["_scan_motion_applied_monotonic_s"] = time.monotonic()
+
+    def settle(*, point, config, settle_s):
+        index = config["_progress_current"]
+        steps.append(("settle", index))
+        assert "_scan_settled_monotonic_s" not in config
+        assert "_scan_pose_evidence" not in config
+        if index == 1 and settle_times:
+            assert config["_scan_retry_not_before_monotonic_s"] >= settle_times[0]
+        else:
+            assert "_scan_retry_not_before_monotonic_s" not in config
+        return {"sample_sequence": len(steps), "move": config["_scan_motion_applied_monotonic_s"]}
+
+    def measure(config):
+        index = config["_progress_current"]
+        steps.append(("measure", index))
+        settled = config["_scan_settled_monotonic_s"]
+        if index == 1:
+            settle_times.append(settled)
+            if len(settle_times) == 1:
+                if second_outcome == "stopped":
+                    session.stop()
+                raise PoseFailure("pose_stale")
+            if second_outcome != "recover":
+                raise PoseFailure(second_outcome)
+        return {"value": -8.5, "started_monotonic": settled}
+
+    session = ScanSession(move_to=move, wait_for_settle=settle, measure=measure)
+    session.point_measured.connect(points.append)
+    session.state_changed.connect(states.append)
+    session._run(scan_config)
+
+    first_attempt = [("move", 1), ("settle", 1), ("measure", 1)]
+    if second_outcome == "stopped":
+        assert steps == first_attempt
+        assert points == []
+        assert states == ["stopped"]
+        assert session.latest_failure is None
+        return
+
+    assert steps[:5] == [*first_attempt, ("settle", 1), ("measure", 1)]
+    if second_outcome == "recover":
+        assert len(points) == 7
+        assert states == ["completed"]
+        assert points[0]["pose_evidence"]["sample_sequence"] == 4
+        assert points[0]["iq_evidence"]["started_monotonic"] == settle_times[1]
+    else:
+        assert len(steps) == 5
+        assert points == []
+        assert states == ["error"]
+        assert session.latest_failure == {"code": second_outcome, "message": second_outcome}
+
+
 def test_stop_rejects_completed_events_already_queued_in_qt(scan_config, monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     app = QApplication.instance() or QApplication([])

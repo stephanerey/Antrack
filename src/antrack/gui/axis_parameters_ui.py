@@ -183,10 +183,17 @@ class AxisParametersPage(QWidget):
             ("Local forbidden sectors", _limit_text(local_limits.az_forbidden), _limit_text(local_limits.el_forbidden), "°", "Settings file", "—"),
             ("Mechanical travel for preview", travel_az, travel_el, "°", active_text, travel_age),
         ]
-        for label, field, register in (("CW limit", "cw_deg", CW_LIMIT_REGISTER), ("CCW limit", "ccw_deg", CCW_LIMIT_REGISTER)):
+        for label, field, register in (
+            ("CW soft limit", "cw_deg", CW_LIMIT_REGISTER),
+            ("CCW soft limit", "ccw_deg", CCW_LIMIT_REGISTER),
+        ):
             defined = [batch.get(axis, {}).get(field) for axis in ("AZ", "EL")]
+            register_source = f"RS485 · FC03 · {register}"
+            if register == CCW_LIMIT_REGISTER and readback is not None and readback.az_min_deg != defined[0]:
+                defined[0] = readback.az_min_deg % 360.0
+                register_source += " (wrapped AZ)"
             az_value, el_value = (f"{value:.2f}" if value is not None else "—" for value in defined)
-            rows.append((label, az_value, el_value, "°", f"RS485 · FC03 · {register}", _age(batch)))
+            rows.append((label, az_value, el_value, "°", register_source, _age(batch)))
         axes = snapshot.get("axes", {}) if connected else {}
         driver = self._settings.get("AXIS_DRIVER", self._settings.get("axis_driver", {})) or {}
         addresses = [_text(axes.get(axis, {}).get("slave_address", driver.get(f"{axis.lower()}_slave_address")))

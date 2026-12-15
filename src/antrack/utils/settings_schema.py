@@ -320,7 +320,10 @@ SETTINGS_SCHEMA: Mapping[str, Mapping[str, SettingSpec]] = {
         "IF_MODE": _pick("IF mode", "Intermediate-frequency mode requested from the SDR.", "auto", "2048", "450", "zero_if"),
         "SNR_MODE": _pick("SNR mode", "SNR mode saved by the receiver. The main SDR view starts in Absolute mode.",
                           "absolute", "relative"),
-        "SNR_INTEGRATION_S": _num("Noise display averaging", "Time over which displayed noise is averaged. Use 0 for the latest FFT.", "s", 0.0, 30.0),
+        "SNR_INTEGRATION_S": _num(
+            "Noise averaging", "Noise display averaging and scan measurement time per point. "
+            "Use 0 for the latest display FFT and the minimum scan measurement.", "s", 0.0, 30.0,
+        ),
         "NOISE_FLOOR_REF_DB": _num("Noise floor reference", "Default reference for relative measurements.", "dB"),
         "RELATIVE_SCALE_MODE": _pick("Relative display scale", "Vertical scale for relative measurements.",
                                      "full", "5db", "1db"),

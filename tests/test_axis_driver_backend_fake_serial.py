@@ -671,23 +671,28 @@ def test_axis_driver_forced_return_defers_limit_reads_and_allows_explicit_stop()
     assert build_fc06_request(10, COMMAND_REGISTER, 10) in fake_serial.writes
 
 
+@pytest.mark.parametrize("endstop_state", [2, 3])
 @pytest.mark.parametrize(
     "axis,slave,limit_cw,limit_ccw,angle,approach,blocked,retreat,motion",
     [
         ("az", 10, 32500, -800, 326.0, 1, "CW", "CCW", 101),
         ("az", 10, 32500, -800, 351.0, 0, "CCW", "CW", 100),
+        ("az", 10, 32600, 35100, 328.49, 1, "CW", "CCW", 101),
+        ("az", 10, 32600, 35100, 348.5, 0, "CCW", "CW", 100),
         ("az", 10, 36123, -1000, 2.0, 1, "CW", "CCW", 101),
+        ("az", 10, 36000, 0, 360.0, 1, "CW", "CCW", 101),
+        ("az", 10, 36000, 0, 0.0, 0, "CCW", "CW", 100),
         ("el", 20, 9000, -250, -3.0, 0, "DOWN", "UP", 100),
         ("el", 20, 9000, -250, 91.0, 1, "UP", "DOWN", 101),
     ],
 )
 def test_axis_driver_manual_retreat_only_moves_away_from_reached_endstop(
-    axis, slave, limit_cw, limit_ccw, angle, approach, blocked, retreat, motion,
+    axis, slave, limit_cw, limit_ccw, angle, approach, blocked, retreat, motion, endstop_state,
 ):
     responses = _stopped_driver_responses()
     position = round(angle * 65535 / 360) & 0xFFFF
     for register, value in (
-        (ENDSTOP_REGISTER, 2), (MOTION_DIRECTION_REGISTER, approach), (RAW_POSITION_REGISTER, position),
+        (ENDSTOP_REGISTER, endstop_state), (MOTION_DIRECTION_REGISTER, approach), (RAW_POSITION_REGISTER, position),
         (CW_LIMIT_REGISTER, limit_cw), (CCW_LIMIT_REGISTER, limit_ccw & 0xFFFF),
     ):
         responses[build_fc03_request(slave, register, 1)] = _fc03_response(slave, value)
@@ -695,7 +700,7 @@ def test_axis_driver_manual_retreat_only_moves_away_from_reached_endstop(
     responses[move] = _fc16_response(slave, COMMAND_REGISTER, 2)
     alarm = build_fc03_request(slave, MOTOR_ALARM_REGISTER, 1)
     status = build_fc03_request(slave, MOTION_STATE_REGISTER, 7)
-    responses[status] = _fc03_block_response(slave, [30, 1 - approach, position, 2, 150, 2, 0])
+    responses[status] = _fc03_block_response(slave, [30, 1 - approach, position, endstop_state, 150, 2, 0])
     backend, serial = _backend_and_serial_with_responses(responses)
     backend.config.stop_reinforce_enabled = False
     asyncio.run(backend.connect())
@@ -708,7 +713,7 @@ def test_axis_driver_manual_retreat_only_moves_away_from_reached_endstop(
     automatic_move = {
         "CW": backend.move_cw, "CCW": backend.move_ccw, "UP": backend.move_up, "DOWN": backend.move_down,
     }[retreat]
-    with pytest.raises(RuntimeError, match="endstop is active"):
+    with pytest.raises(RuntimeError, match="endstop is active|forced endstop return"):
         asyncio.run(automatic_move())
     assert not serial.writes
 
@@ -729,7 +734,7 @@ def test_axis_driver_manual_retreat_only_moves_away_from_reached_endstop(
     assert backend.manual_jog_block_reason(axis, blocked)
     assert backend.manual_jog_block_reason(axis, retreat) is None
 
-    responses[status] = _fc03_block_response(slave, [10, 1 - approach, position, 2, 150, 2, 0])
+    responses[status] = _fc03_block_response(slave, [10, 1 - approach, position, endstop_state, 150, 2, 0])
     stop = backend.stop_az if axis == "az" else backend.stop_el
     assert asyncio.run(stop()) == 10
     assert build_fc06_request(slave, COMMAND_REGISTER, 10) in serial.writes
@@ -739,11 +744,18 @@ def test_axis_driver_manual_retreat_only_moves_away_from_reached_endstop(
     assert backend.manual_jog_block_reason(axis, blocked) is None
 
 
-def test_axis_driver_rejects_manual_retreat_when_azimuth_side_is_ambiguous():
+@pytest.mark.parametrize("cw,ccw,angle,direction", [
+    (32500, -800, 338.5, 1),
+    (32000, -4000, 320.0, 1),
+    (36000, 0, 360.0, 0),
+])
+@pytest.mark.parametrize("endstop_state", [2, 3])
+def test_axis_driver_rejects_manual_retreat_when_azimuth_side_is_ambiguous(cw, ccw, angle, direction, endstop_state):
     responses = _stopped_driver_responses()
     for register, value in (
-        (ENDSTOP_REGISTER, 2), (MOTION_DIRECTION_REGISTER, 1), (RAW_POSITION_REGISTER, round(338.5 * 65535 / 360)),
-        (CW_LIMIT_REGISTER, 32500), (CCW_LIMIT_REGISTER, 65536 - 800),
+        (ENDSTOP_REGISTER, endstop_state), (MOTION_DIRECTION_REGISTER, direction),
+        (RAW_POSITION_REGISTER, round(angle * 65535 / 360)),
+        (CW_LIMIT_REGISTER, cw), (CCW_LIMIT_REGISTER, ccw & 0xFFFF),
     ):
         responses[build_fc03_request(10, register, 1)] = _fc03_response(10, value)
     backend, serial = _backend_and_serial_with_responses(responses)
@@ -754,6 +766,82 @@ def test_axis_driver_rejects_manual_retreat_when_azimuth_side_is_ambiguous():
         with pytest.raises(RuntimeError, match="endstop side is unknown"):
             asyncio.run(backend.manual_jog("az", direction, 300))
     assert not serial.writes
+
+
+@pytest.mark.parametrize("direction,switched,endstop", [(1, False, 2), (0, False, 2), (1, True, 2), (1, True, 3)])
+def test_axis_driver_uses_drive_confirmed_approach_when_limit_words_are_unavailable(direction, switched, endstop):
+    responses = _stopped_driver_responses()
+    for register in (CW_LIMIT_REGISTER, CCW_LIMIT_REGISTER):
+        del responses[build_fc03_request(10, register, 1)]
+    outward, inward = (100, 101) if direction else (101, 100)
+    blocked, retreat = ("CW", "CCW") if direction else ("CCW", "CW")
+    move = build_fc16_request(10, COMMAND_REGISTER, [outward, 300])
+    reverse = build_fc16_request(10, COMMAND_REGISTER, [inward, 300])
+    block = build_fc03_request(10, MOTION_STATE_REGISTER, 7)
+    responses[move] = responses[reverse] = _fc16_response(10, COMMAND_REGISTER, 2)
+    responses[block] = _fc03_block_response(10, [30, direction, 58254, 1, 150, 2, 0])
+    backend, serial = _backend_and_serial_with_responses(responses)
+    backend.config.stop_reinforce_enabled = False
+
+    async def simulate():
+        await backend.connect()
+        assert await backend.manual_jog("az", blocked, 300) == outward
+        state_read = build_fc03_request(10, ENDSTOP_REGISTER, 1)
+        direction_read = build_fc03_request(10, MOTION_DIRECTION_REGISTER, 1)
+        responses[state_read] = _fc03_response(10, endstop)
+        responses[direction_read] = _fc03_response(10, 1 - direction if switched else direction)
+        serial.writes.clear()
+
+        await backend.get_status()
+        assert all(int.from_bytes(request[2:4], "big") < CW_LIMIT_REGISTER for request in serial.writes)
+        assert backend.manual_jog_block_reason("az", blocked)
+        if switched and endstop == 2:
+            assert backend.manual_jog_block_reason("az", retreat) == "Axis endstop side is unknown."
+            assert reverse not in serial.writes
+            return
+
+        assert backend.manual_jog_block_reason("az", retreat) is None
+        responses[block] = _fc03_block_response(10, [30, 1 - direction, 58254, endstop, 150, 2, 0])
+        assert await backend.manual_jog("az", retreat, 300) == inward
+        assert reverse in serial.writes
+        responses[block] = _fc03_block_response(10, [10, 1 - direction, 58254, endstop, 150, 2, 0])
+        assert await backend.stop_az() == 10
+        assert build_fc06_request(10, COMMAND_REGISTER, 10) in serial.writes
+
+    asyncio.run(simulate())
+
+
+def test_axis_driver_keeps_the_verified_retreat_through_forced_return_after_stop():
+    responses = _stopped_driver_responses()
+    status = build_fc03_request(10, MOTION_STATE_REGISTER, 7)
+    endstop = build_fc03_request(10, ENDSTOP_REGISTER, 1)
+    direction = build_fc03_request(10, MOTION_DIRECTION_REGISTER, 1)
+    reverse = build_fc16_request(10, COMMAND_REGISTER, [101, 300])
+    responses[reverse] = _fc16_response(10, COMMAND_REGISTER, 2)
+    responses[status] = _fc03_block_response(10, [30, 1, 59435, 1, 2400, 2, 0])
+    backend, serial = _backend_and_serial_with_responses(responses)
+    backend.config.stop_reinforce_enabled = False
+
+    async def simulate():
+        await backend.connect()
+        await backend.manual_jog("az", "CW", 300)
+        responses[endstop] = _fc03_response(10, 2)
+        responses[direction] = _fc03_response(10, 1)
+        await backend.get_status()
+        assert backend.manual_jog_block_reason("az", "CCW") is None
+        responses[status] = _fc03_block_response(10, [10, 1, 59799, 3, 2400, 2, 0])
+        await backend.stop_az()
+
+        responses[endstop] = _fc03_response(10, 3)
+        responses[direction] = _fc03_response(10, 0)
+        await backend.get_status()
+        assert backend.manual_jog_block_reason("az", "CW") is not None
+        assert backend.manual_jog_block_reason("az", "CCW") is None
+        responses[status] = _fc03_block_response(10, [30, 0, 59799, 3, 2400, 2, 0])
+        assert await backend.manual_jog("az", "CCW", 300) == 101
+        assert reverse in serial.writes
+
+    asyncio.run(simulate())
 
 
 def test_axis_driver_queued_move_rechecks_forced_return_under_the_io_lock():

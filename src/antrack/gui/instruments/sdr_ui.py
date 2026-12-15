@@ -216,7 +216,10 @@ class SdrUiMixin:
         self.sdr_snr_average_spin.setRange(0.0, 30.0)
         self.sdr_snr_average_spin.setSingleStep(0.1)
         self.sdr_snr_average_spin.setSuffix(" s")
-        self.sdr_snr_average_spin.setToolTip("0 s uses the latest FFT for the noise display without time averaging.")
+        self.sdr_snr_average_spin.setToolTip(
+            "Averaging time for the noise display and for each point of the next scan. "
+            "At 0 s, the noise display uses the latest FFT and the scan uses its minimum number of FFT windows."
+        )
         self.sdr_level_meter = LevelMeterWidget(controls_widget)
         self.sdr_level_meter.set_unit(self._sdr_level_unit)
         self.sdr_display_fps_label = QLabel("FPS: -", controls_widget)

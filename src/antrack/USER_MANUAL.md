@@ -1,4 +1,4 @@
-# Antrack 2.2.4 User Manual
+# Antrack 2.2.5 User Manual
 
 Antrack predicts where an astronomical target is, points an antenna through a compatible controller, and records the pointing and RF measurements. You can browse targets, preview passes, inspect saved sessions, and try the SDR displays with the antenna disconnected.
 
@@ -124,9 +124,9 @@ Within **Simulate**, **Run Rehearsal** runs the positioning, waiting and handoff
 
 With AxisDriver connected and the drives stopped, open **Tools → Settings → Axis Parameters** and choose **Read from Axis**. Check AZ and EL separately. The readback shows motion, direction, position, limit state, firmware release, index, motor alarm, and CW and CCW travel limits. It also shows the effective limit source and the readback age.
 
-Antrack prefers a complete, valid Axis readback. Registers `108` and `109` report CW and CCW limits in hundredths of a degree, with signed CCW decoding. If the readback is unavailable or invalid, Antrack uses the local forbidden ranges. Set **AXIS_REPOSITIONING → Travel limit source** to **Local** to select the local configuration explicitly. For a local repositioning estimate, provide measured AZ travel bounds, conservative rates and a settling allowance. A mathematically short path can still cross a forbidden sector or exceed mechanical travel.
+Antrack prefers a complete, valid Axis readback. Registers `108` and `109` report CW and CCW limits in hundredths of a degree. Antrack reads CCW as signed and also handles a wrapped AZ value such as 351° when the signed interpretation exceeds a full turn and the wrapped interpretation defines a valid sector. **Axis Parameters** then shows the wrapped value and the mechanical travel separately. If the readback is unavailable or invalid, Antrack uses the local forbidden ranges. Set **AXIS_REPOSITIONING → Travel limit source** to **Local** to select the local configuration explicitly. For a local repositioning estimate, provide measured AZ travel bounds, conservative rates and a settling allowance. A mathematically short path can still cross a forbidden sector or exceed mechanical travel.
 
-When AxisDriver reports a reached endstop and Antrack can identify its side, hold the opposite manual jog button to move away and release it to stop. At the CW endstop, use **CCW**. When the endstop clears, both directions become available again. Hover over a disabled arrow for the reason. During a firmware-controlled return, Axis owns the motion.
+When AxisDriver reports **Reached** or **Forced return** and Antrack can identify the endstop side, hold the opposite manual jog button to move away and release it to stop. Use **CCW** at the CW endstop, **CW** at the CCW endstop, **Down** at the upper elevation endstop and **Up** at the lower elevation endstop. Both directions are available again once the endstop clears. Hover over a disabled arrow for the reason.
 
 ## 6. Work with spacecraft, flyby tables and Doppler
 
@@ -173,7 +173,7 @@ Read the spectrum for a current frequency view and the waterfall for changes ove
 
 1. Start the SDR and select a measurement band that fits within the sampled bandwidth. Open **Noise Monitor** and toggle the monitor on.
 2. Read the **Absolute** value, unit, and the **Relative** change from the stored reference. Use **Reset Rel.** while the reference conditions are stable to capture a new comparison baseline.
-3. Use **Noise avg.** to smooth the displayed noise value. Set it to **0.0 s** to use the latest FFT value. **Trace avg.** controls the SDR spectrum independently. These settings affect the displays. Scan points independently integrate fresh IQ.
+3. Use **Noise avg.** to set the averaging duration for the displayed noise and for each point of the next scan. Set it to **0.0 s** to display the latest FFT and use the minimum of three complete FFT windows for scan points. **Trace avg.** controls the SDR spectrum independently.
 4. Use the time window, Y-axis controls and statistics controls for inspection. Select an audio output and **Test Tone** before using audible feedback.
 
 ![Noise Monitor showing absolute and relative levels, a stored reference, and a change in the time trace](manual_images/noise-monitor.png)
@@ -195,10 +195,12 @@ Open **Analyze Step…** to review a recording or reopen a timing CSV. Use two s
 1. In **Scan → Scan Configuration**, choose **Tracking relative** for offsets around a target already being tracked. Use **Current position** for a fixed scan around the latest measured antenna pointing. A tracking-relative scan requires active tracking and valid target ephemerides.
 2. Choose **GRID** for a two-dimensional raster. It follows the raster with an elevation cut at the peak azimuth. **Cross (experimental)** takes one cut per axis. Spiral and adaptive modes are also marked experimental in the application.
 3. Set the span, angular step and measurement band. Choose **Band power** or a supported experimental SNR metric. Begin with a span and step that cover the expected beam with enough physical samples on both sides of the maximum. Verify that the whole requested region is reachable.
-4. Set **Settle (s)** for the stable-position dwell, then **Integration (s)** for the measurement window. Each point starts with an empty IQ buffer and needs at least three complete, non-overlapping FFT windows. If a UDP packet is lost during integration, Antrack discards that window and retries once at the same position. Repeated loss, unstable motion, stale feedback, a stream restart or an RF change can interrupt the scan.
-5. Press **Start** in the Scan tab. Check progress and the estimate for completion. Use **Pause**, **Resume** and **Stop** as needed. Uncheck **Repeat While Tracking** for a single pass through a tracking-relative scan. Use **Auto export CSV** only when you want automatic files from a sequence.
+4. Set **Settle (s)** for the stable-position dwell. Set **Noise avg.** in the SDR tab for the measurement that follows. The scan uses the value shown when the scan starts for every point. Antrack clears the measurement buffer after settling, averages fresh IQ for at least that duration and needs at least three complete, non-overlapping FFT windows. If a position update arrives too late during acquisition, the same point gets one retry after a new settle period. A UDP packet loss also permits one new measurement window at the same position. The Scan tab shows the cause if the scan stops on an error.
+5. Press **Start** in the Scan tab. The status shows **MOVING**, **SETTLING** or **ACQUISITION** as each point runs. Check **Last measurement** and the estimate for completion. Use **Pause**, **Resume** and **Stop** as needed. Uncheck **Repeat While Tracking** for a single pass through a tracking-relative scan. Use **Auto export CSV** only when you want automatic files from a sequence.
 
-If a scan fails, the Scan tab keeps the cause visible and stops the repeat countdown. Start a new scan after addressing the displayed error.
+If a scan fails, a red banner at the top of the Scan tab shows the cause and the repeat countdown stops. The banner stays visible until the next scan starts.
+
+Settling uses the configured pointing tolerance for each axis. During measurement, the scan accepts errors up to twice that tolerance and checks the position again at the end. A tolerance of 0.05° therefore allows up to 0.10° during integration.
 
 When scanning, the gauges display **Set** (target or scan centre), **Actual** (antenna feedback), **Offset** (commanded scan displacement), **Error** (Actual minus Set) and **Residual** (Actual minus the position requested with the offset). For instance, a +1.30° offset with accurate motion should produce an error near +1.30° and a residual near zero.
 

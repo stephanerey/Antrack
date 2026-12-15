@@ -12,7 +12,13 @@ from typing import Callable
 
 from antrack.core.antenna.backend import BaseAntennaBackend
 from antrack.core.antenna.config import AxisDriverConnectionConfig
-from antrack.core.antenna.operational_status import is_axis_endstop_active, is_axis_forced_return, status_stale_timeout
+from antrack.core.antenna.operational_status import (
+    AxisEndstopState,
+    decode_axis_endstop_state,
+    is_axis_endstop_active,
+    is_axis_forced_return,
+    status_stale_timeout,
+)
 from antrack.core.antenna.rate_estimator import PositionRateEstimator
 from antrack.core.antenna.types import AntennaConnectionState, AntennaVersions
 from antrack.core.axis.axis_driver_constants import (
@@ -35,6 +41,7 @@ from antrack.core.axis.axis_driver_constants import (
     RELEASE_REGISTER,
     SPEED_REGISTER,
     STOPPED_MOTION_STATES,
+    decode_axis_azimuth_ccw_degrees,
     decode_axis_limit_degrees,
     format_release,
 )
@@ -103,9 +110,13 @@ _LIMIT_READ_REGISTERS = (CW_LIMIT_REGISTER, CCW_LIMIT_REGISTER)
 _LIMIT_POSITION_TOLERANCE_DEG = 360.0 / 65535.0 + 0.01
 
 
+def _endstop_engaged(value: int) -> bool:
+    return is_axis_endstop_active(value) or is_axis_forced_return(value)
+
+
 def _endstop_retreat_motion(*, azimuth: bool, position: int, direction: int, cw: int, ccw: int) -> int | None:
     upper = decode_axis_limit_degrees(cw, signed=False)
-    lower = decode_axis_limit_degrees(ccw, signed=True)
+    lower = decode_axis_azimuth_ccw_degrees(cw, ccw) if azimuth else decode_axis_limit_degrees(ccw, signed=True)
     if lower >= upper:
         return None
     tolerance = _LIMIT_POSITION_TOLERANCE_DEG
@@ -117,10 +128,17 @@ def _endstop_retreat_motion(*, azimuth: bool, position: int, direction: int, cw:
             return MOTION_CCW if at_upper else MOTION_CW
         return None
 
+    angle = raw_az_to_deg(position)
     gap = (lower - upper) % 360.0
     if min(gap, 360.0 - gap) <= 2 * tolerance:
+        # At the encoder seam the two endpoints can share the same sky AZ.
+        # Use the unsimplified encoder position only at a calibrated 0–360 turn.
+        if abs(lower) <= tolerance and abs(upper - 360.0) <= tolerance:
+            if direction == 1 and abs(angle - upper) <= tolerance:
+                return MOTION_CCW
+            if direction == 0 and abs(angle - lower) <= tolerance:
+                return MOTION_CW
         return None
-    angle = raw_az_to_deg(position)
     from_cw = (angle - upper + tolerance) % 360.0 - tolerance
     from_ccw = gap - from_cw
     if from_ccw < -tolerance or abs(from_cw - from_ccw) <= tolerance:
@@ -169,6 +187,7 @@ class AxisDriverBackend(BaseAntennaBackend):
         self._parameter_register_lock = Lock()
         self._parameter_registers: dict[int, dict[int, tuple[int, float, float]]] = {}
         self._endstop_retreat: dict[int, int] = {}
+        self._endstop_approach: dict[int, int] = {}
         self._parameter_limit_batch: _LimitReadBatch | None = None
         self._parameter_connection_epoch = 0
         self._parameter_refresh_active = False
@@ -397,11 +416,7 @@ class AxisDriverBackend(BaseAntennaBackend):
             endstop = registers.get(ENDSTOP_REGISTER)
             alarm = registers.get(MOTOR_ALARM_REGISTER)
             retreat = self._endstop_retreat.get(slave)
-        if endstop is None:
-            return None
-        if is_axis_forced_return(endstop[0]):
-            return "Axis firmware is returning from its endstop."
-        if not is_axis_endstop_active(endstop[0]):
+        if endstop is None or not _endstop_engaged(endstop[0]):
             return None
         stale_after = status_stale_timeout(self.config.status_interval_s)
         now = time.monotonic()
@@ -549,7 +564,7 @@ class AxisDriverBackend(BaseAntennaBackend):
         alarm_el = el_status["alarm"]
 
         for slave, status in ((self.config.az_slave_address, az_status), (self.config.el_slave_address, el_status)):
-            if is_axis_endstop_active(status["endstop"]) and status["alarm"] == 0:
+            if _endstop_engaged(status["endstop"]) and status["alarm"] == 0:
                 async with self._io_lock:
                     self._read_endstop_retreat_locked(slave, background=background)
 
@@ -738,6 +753,7 @@ class AxisDriverBackend(BaseAntennaBackend):
             self._parameter_connection_epoch += 1
             self._parameter_registers.clear()
             self._endstop_retreat.clear()
+            self._endstop_approach.clear()
             self._parameter_limit_batch = None
 
     async def _read_register(
@@ -804,9 +820,16 @@ class AxisDriverBackend(BaseAntennaBackend):
             with self._parameter_register_lock:
                 registers = self._parameter_registers.setdefault(slave, {})
                 previous_endstop = registers.get(ENDSTOP_REGISTER)
+                if endstop is not None:
+                    if not _endstop_engaged(endstop[0]):
+                        self._endstop_retreat.pop(slave, None)
+                        self._endstop_approach.pop(slave, None)
+                    elif previous_endstop is not None and (
+                        decode_axis_endstop_state(previous_endstop[0]) is AxisEndstopState.MONITORING
+                        and measured_monotonic - previous_endstop[2] <= status_stale_timeout(self.config.status_interval_s)
+                    ):
+                        self._remember_endstop_approach(slave, registers.get(MOTION_DIRECTION_REGISTER))
                 registers.update(observed)
-                if endstop is not None and not is_axis_endstop_active(endstop[0]):
-                    self._endstop_retreat.pop(slave, None)
             if endstop is not None and (
                 is_axis_forced_return(endstop[0])
                 or (is_axis_endstop_active(endstop[0]) and (previous_endstop is None or previous_endstop[0] != endstop[0]))
@@ -815,29 +838,55 @@ class AxisDriverBackend(BaseAntennaBackend):
                 self._axis_requested_motion_state[slave] = MOTION_STOP
         return values
 
+    def _remember_endstop_approach(self, slave: int, direction_sample: tuple[int, float, float] | None) -> None:
+        """Capture the active, drive-confirmed direction on a monitored limit transition."""
+        motion = self._axis_motion_state.get(slave)
+        if motion not in (MOTION_CW, MOTION_CCW) or direction_sample is None:
+            return
+        direction = self._direction_for_motion(motion)
+        confirmation = self._last_command_diagnostics.get(slave, {})
+        if (
+            direction_sample[0] == direction
+            and confirmation.get("requested_motion") == motion
+            and confirmation.get("command_final_status") == "confirmed"
+            and confirmation.get("confirmation_motion_state_101") in (20, 30)
+            and confirmation.get("confirmation_direction_102") == direction
+            and self._axis_requested_motion_state.get(slave) in (motion, MOTION_STOP)
+        ):
+            self._endstop_approach[slave] = motion
+
     def _read_endstop_retreat_locked(self, slave: int, *, background: bool) -> None:
         with self._parameter_register_lock:
             if slave in self._endstop_retreat:
                 return
-        try:
-            direction, position, cw, ccw, endstop = (
-                self._read_register_locked(
-                    slave, register, background=background, context=f"endstop_retreat_slave_{slave}",
-                    update_health=False,
-                )
-                for register in (MOTION_DIRECTION_REGISTER, RAW_POSITION_REGISTER, CW_LIMIT_REGISTER,
-                                 CCW_LIMIT_REGISTER, ENDSTOP_REGISTER)
+            approach = self._endstop_approach.get(slave)
+
+        def read(register: int) -> int:
+            return self._read_register_locked(
+                slave, register, background=background, context=f"endstop_retreat_slave_{slave}",
+                update_health=False,
             )
+
+        try:
+            direction = read(MOTION_DIRECTION_REGISTER)
+            if approach is not None:
+                endstop = read(ENDSTOP_REGISTER)
+                # The firmware can reverse the direction word during its own
+                # return. The confirmed approach still identifies the limit.
+                if direction != self._direction_for_motion(approach) and not is_axis_forced_return(endstop):
+                    return
+                retreat = MOTION_CCW if approach == MOTION_CW else MOTION_CW
+            else:
+                retreat = _endstop_retreat_motion(
+                    azimuth=slave == self.config.az_slave_address,
+                    position=read(RAW_POSITION_REGISTER), direction=direction,
+                    cw=read(CW_LIMIT_REGISTER), ccw=read(CCW_LIMIT_REGISTER),
+                )
+                endstop = read(ENDSTOP_REGISTER)
         except Exception as exc:
             self.logger.debug("AxisDriver %s endstop side unavailable: %s", self._axis_name(slave), exc)
             return
-        if not is_axis_endstop_active(endstop):
-            return
-        retreat = _endstop_retreat_motion(
-            azimuth=slave == self.config.az_slave_address,
-            position=position, direction=direction, cw=cw, ccw=ccw,
-        )
-        if retreat is not None:
+        if retreat is not None and _endstop_engaged(endstop):
             with self._parameter_register_lock:
                 self._endstop_retreat[slave] = retreat
 
@@ -1084,15 +1133,19 @@ class AxisDriverBackend(BaseAntennaBackend):
     def _guard_axis_command(self, slave: int, motion: int | None, *, manual_jog: bool = False) -> bool:
         with self._parameter_register_lock:
             endstop = self._parameter_registers.get(slave, {}).get(ENDSTOP_REGISTER)
-        forced_return = endstop is not None and is_axis_forced_return(endstop[0])
-        if forced_return and motion != MOTION_STOP:
-            raise AxisDriverForcedReturnError(f"AxisDriver {self._axis_name(slave)} is in forced endstop return.")
-        reached = endstop is not None and is_axis_endstop_active(endstop[0])
-        if reached and motion != MOTION_STOP:
-            reason = self._manual_endstop_block_reason(slave, motion) if manual_jog else "Axis endstop is active."
-            if reason:
-                raise RuntimeError(f"AxisDriver {self._axis_name(slave)}: {reason}")
-        return forced_return or reached
+        if endstop is None or not _endstop_engaged(endstop[0]):
+            return False
+        if motion == MOTION_STOP:
+            return True
+        forced_return = is_axis_forced_return(endstop[0])
+        if manual_jog:
+            reason = self._manual_endstop_block_reason(slave, motion)
+            if reason is None:
+                return True
+        else:
+            reason = "Axis is in forced endstop return." if forced_return else "Axis endstop is active."
+        error = AxisDriverForcedReturnError if forced_return else RuntimeError
+        raise error(f"AxisDriver {self._axis_name(slave)}: {reason}")
 
     def get_forced_return_axes(self) -> tuple[str, ...]:
         """Read the latest validated 104 words even before facade telemetry updates."""
@@ -1148,7 +1201,7 @@ class AxisDriverBackend(BaseAntennaBackend):
         final_diag: dict[str, object] = {}
         confirmed = False
         for attempt in range(1, max_attempts + 1):
-            self._guard_axis_command(slave, motion, manual_jog=manual_jog)
+            endstop_retreat = self._guard_axis_command(slave, motion, manual_jog=manual_jog) and manual_jog
             modbus_write_ack = False
             retry_reason = ""
             try:
@@ -1167,6 +1220,7 @@ class AxisDriverBackend(BaseAntennaBackend):
                     attempt=attempt,
                     max_attempts=max_attempts,
                     modbus_write_ack=modbus_write_ack,
+                    endstop_retreat=endstop_retreat,
                 )
                 final_diag = diag
                 confirmed = bool(diag["command_final_status"] in {"confirmed", "accepted_pending_stop_effect"})
@@ -1286,6 +1340,7 @@ class AxisDriverBackend(BaseAntennaBackend):
         attempt: int,
         max_attempts: int,
         modbus_write_ack: bool,
+        endstop_retreat: bool = False,
     ) -> dict[str, object]:
         if not bool(getattr(self.config, "command_apply_confirmation_enabled", True)):
             return self._command_diag(
@@ -1315,7 +1370,9 @@ class AxisDriverBackend(BaseAntennaBackend):
                 context=f"confirm_update1_slave_{slave}",
             )
             status = self._read_confirmation_status_locked(slave, command_name=command_name)
-            if is_axis_forced_return(status.get("endstop")) and command_name != "stop":
+            if endstop_retreat:
+                self._guard_axis_command(slave, motion, manual_jog=True)
+            elif is_axis_forced_return(status.get("endstop")) and command_name != "stop":
                 raise AxisDriverForcedReturnError(f"AxisDriver {self._axis_name(slave)} is in forced endstop return.")
             update1_consumed = int(update1) == 0 or not bool(getattr(self.config, "confirm_update1_reset", True))
             motion_state_confirmed = self._motion_confirmation_matches(command_name, motion, status)

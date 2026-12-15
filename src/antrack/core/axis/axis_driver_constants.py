@@ -37,6 +37,17 @@ def decode_axis_limit_degrees(raw: int, *, signed: bool) -> float:
     return value / 100.0
 
 
+def decode_axis_azimuth_ccw_degrees(cw_raw: int, ccw_raw: int) -> float:
+    """Unwrap a circular AZ lower limit when the signed range is impossible."""
+    signed_lower = decode_axis_limit_degrees(ccw_raw, signed=True)
+    if 0x8000 <= ccw_raw <= 36_000:
+        signed_span = cw_raw - (ccw_raw - 0x10000)
+        # Equal circular endpoints don't distinguish zero travel from a full turn.
+        if signed_span > 36_000 and cw_raw < ccw_raw:
+            return (ccw_raw - 36_000) / 100.0
+    return signed_lower
+
+
 def format_release(value: int | None) -> str | None:
     if value is None:
         return None

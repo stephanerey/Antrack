@@ -77,6 +77,28 @@ def test_readback_preserves_signed_109_unsigned_108_offsets_and_hardware_el_cour
     assert envelope.el_offset_deg == -2.0
 
 
+def test_wrapped_axis_ccw_word_uses_axis_limits_instead_of_local_settings():
+    settings = {"ANTENNA": {"az_forbidden_ranges": "325-352", "el_forbidden_ranges": "-10-0, 85-100"}}
+    batch = _batch(az=(-304.36, 326.0), el=(0.0, 85.0))
+    assert batch["AZ"]["ccw_raw"] == 35100
+
+    preview, envelope, source = effective_axis_limits(settings, batch)
+
+    assert source == "axis"
+    assert (envelope.az_min_deg, envelope.az_max_deg) == (-9.0, 326.0)
+    assert preview.az_forbidden == ((326.0, 351.0),)
+    assert preview.el_forbidden == ((85.0, 90.0),)
+    assert batch["AZ"]["ccw_deg"] == -304.36
+
+
+def test_ccw_word_keeps_its_signed_meaning_for_a_valid_single_turn():
+    batch = _batch(az=(-304.36, 40.0))
+    envelope, reason = axis_motion_envelope({}, batch)
+
+    assert reason == ""
+    assert (envelope.az_min_deg, envelope.az_max_deg) == (-304.36, 40.0)
+
+
 def test_firmware_geometry_takes_precedence_and_local_override_or_invalid_readback_uses_local():
     settings = {"ANTENNA": {"az_forbidden_ranges": "125-140", "el_forbidden_ranges": "60-70"}}
     batch = _batch(az=(20.0, 350.0))
@@ -111,6 +133,8 @@ def test_firmware_geometry_takes_precedence_and_local_override_or_invalid_readba
         (_batch(az_endstop=4), "state is unrecognized"),
         (_batch(az=(70.0, 40.0)), "CW limit must be greater"),
         (_batch(az=(-70.0, 300.0)), "exceeds one unwrapped turn"),
+        (_batch(az=(-304.36, 355.0)), "exceeds one unwrapped turn"),
+        (_batch(az=(-304.36, 351.0)), "exceeds one unwrapped turn"),
         (_batch(el=(91.0, 110.0)), "no usable travel between"),
         (_batch(el=(-1.0, 0.0)), "no usable travel between"),
     ],

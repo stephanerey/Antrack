@@ -226,10 +226,12 @@ replay is available for the spectrum and Noise Monitor only.
 
 ## Scan measurement
 
-Use **Scan → Settle (s)** for the stable-position dwell and **Integration (s)**
-for the subsequent IQ measurement. Integration defaults to 0.25 s and can be
-set from 0.01 to 30 s. Each point gets its own IQ window. Power and SNR both
-require at least three complete, non-overlapping FFT windows.
+Set **SDR → Noise avg.** to the desired averaging time and use **Scan → Settle (s)**
+for the stable-position dwell. At each point, Antrack starts with an empty IQ
+buffer after settling and averages fresh samples for at least the selected time.
+The Scan tab shows the duration fixed at the start of the scan and the last
+measured value. Power and SNR require at least three complete FFT windows,
+including with the **0.0 s** setting.
 
 The antenna must report distinct positions within the configured AZ and EL
 tolerances, with three readings and 0.05° per axis by default. Antrack allows

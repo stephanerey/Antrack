@@ -132,6 +132,43 @@ def test_receive_guard_requires_both_elapsed_time_and_discarded_samples(clock):
     assert point.integrate(lambda: None).value == pytest.approx(0.0)
 
 
+@pytest.mark.parametrize("clock", [UDP_RECEIVE_CLOCK, SOAPY_READ_CLOCK])
+def test_receive_timed_scan_averages_through_the_selected_duration(clock):
+    settings = replace(_settings(), time_source=clock, integration_s=2.0)
+    opened = monotonic() - 2.4
+    point = ScanIQCollector(settings, opened)
+    point.offer(IQRead(np.full(128, 100, np.complex64), first_sample_index=0,
+                       received_monotonic=opened + 0.11))
+    started = opened + 0.15
+    point.offer(IQRead(np.ones(settings.sample_count, np.complex64), first_sample_index=128,
+                       received_monotonic=started))
+    point.offer(IQRead(np.full(settings.fft_size, 4, np.complex64),
+                       first_sample_index=128 + settings.sample_count,
+                       received_monotonic=started + settings.integration_s + 0.01))
+    point.notify_packet_gap()
+
+    result = point.integrate(lambda: None)
+    assert result.started_monotonic == started
+    assert result.ended_monotonic - result.started_monotonic >= settings.integration_s
+    assert result.sample_count == settings.sample_count + settings.fft_size
+    assert result.fft_windows == settings.fft_windows + 1
+    assert result.value == pytest.approx(10 * math.log10((settings.fft_windows + 16) / result.fft_windows))
+
+
+def test_packet_gap_invalidates_fast_burst_before_integration_duration():
+    settings = replace(_settings(), time_source=UDP_RECEIVE_CLOCK, integration_s=2.0)
+    opened = monotonic() - 0.3
+    point = ScanIQCollector(settings, opened)
+    point.offer(IQRead(np.ones(128, np.complex64), first_sample_index=0,
+                       received_monotonic=opened + 0.11))
+    point.offer(IQRead(np.ones(settings.sample_count, np.complex64), first_sample_index=128,
+                       received_monotonic=opened + 0.15))
+    point.notify_packet_gap()
+
+    with pytest.raises(ScanAcquisitionError, match="lost samples"):
+        point.integrate(lambda: None)
+
+
 def test_soapy_reads_have_local_reception_time_only(monkeypatch):
     source = LocalIQSource(lambda: np.ones(16, np.complex64))
     first, second = source.read(), source.read()

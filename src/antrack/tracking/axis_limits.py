@@ -8,7 +8,7 @@ from math import ceil, floor, isfinite
 from typing import Literal
 
 from antrack.core.antenna.position_offsets import load_position_offsets
-from antrack.core.axis.axis_driver_constants import ENDSTOP_REGISTER
+from antrack.core.axis.axis_driver_constants import ENDSTOP_REGISTER, decode_axis_azimuth_ccw_degrees
 from antrack.tracking.pass_trackability import PreviewLimits
 from antrack.tracking.reacquisition import (
     MotionEnvelope, MotionGuarantees, is_mechanical_path_clear, mechanical_arrival_azimuths,
@@ -68,6 +68,8 @@ def _read_axis_bounds(limits: Mapping[str, object], axis: str) -> tuple[tuple[fl
     lower = (ccw_word if ccw_word < 0x8000 else ccw_word - 0x10000) / 100.0
     if values.get("cw_deg") != upper or values.get("ccw_deg") != lower:
         return None, f"{axis} limit angles do not match the raw register words."
+    if axis == "AZ":
+        lower = decode_axis_azimuth_ccw_degrees(cw_word, ccw_word)
     if lower >= upper:
         positive, negative = ("CW", "CCW") if axis == "AZ" else ("UP", "DOWN")
         return None, f"{axis} {positive} limit must be greater than the {negative} limit."

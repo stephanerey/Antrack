@@ -50,6 +50,7 @@ class GaugeStub:
 class TrackingUiStub(TrackingUiMixin):
     def __init__(self):
         self._manual_jog_state = {"az": None, "el": None}
+        self._manual_recovery_axes = set()
         self.lineEdit_azimuth_goto_rate = WidgetStub()
         self.lineEdit_elevation_goto_rate = WidgetStub()
         self.pushButton_antenna_manual_left = WidgetStub()
@@ -59,6 +60,19 @@ class TrackingUiStub(TrackingUiMixin):
 
     def _stop_manual_jog(self, axis):
         self._manual_jog_state[axis] = None
+
+
+def test_status_refresh_before_manual_controls_are_initialized():
+    ui = TrackingUiStub()
+    del ui._manual_jog_state
+    del ui._manual_recovery_axes
+
+    ui._refresh_manual_jog_buttons()
+
+    assert not ui.pushButton_antenna_manual_left.enabled
+    assert not ui.pushButton_antenna_manual_right.enabled
+    assert not ui.pushButton_antenna_manual_up.enabled
+    assert not ui.pushButton_antenna_manual_bottom.enabled
 
 
 def test_manual_mode_enables_controls_and_sets_default_rates():
@@ -146,6 +160,121 @@ def test_manual_buttons_allow_only_retreat_until_endstop_is_clear(monkeypatch):
     blocked_direction = None
     ui._refresh_manual_jog_buttons()
     assert cw.isEnabled() and ccw.isEnabled()
+    app.processEvents()
+
+
+@pytest.mark.parametrize(("axis", "angle", "approach", "blocked", "retreat"), [
+    ("az", 326.0, 1, "CW", "CCW"),
+    ("az", 351.0, 0, "CCW", "CW"),
+    ("el", 91.0, 1, "UP", "DOWN"),
+    ("el", -3.0, 0, "DOWN", "UP"),
+])
+def test_manual_buttons_keep_only_retreat_active_when_axis_reports_forced_return(
+    monkeypatch, axis, angle, approach, blocked, retreat,
+):
+    import asyncio
+    import logging
+    import os
+    from concurrent.futures import Future
+
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtTest import QTest
+    from PyQt5.QtWidgets import QApplication, QPushButton
+    from test_axis_driver_backend_fake_serial import (
+        _backend_and_serial_with_responses,
+        _fc03_block_response,
+        _fc03_response,
+        _fc16_response,
+        _stopped_driver_responses,
+    )
+
+    from antrack.core.antenna.controller_qt import AntennaControllerQt
+    from antrack.core.axis.axis_driver_constants import (
+        CCW_LIMIT_REGISTER, COMMAND_REGISTER, CW_LIMIT_REGISTER, ENDSTOP_REGISTER,
+        MOTION_CCW, MOTION_CW, MOTION_DIRECTION_REGISTER, MOTION_STATE_REGISTER,
+        MOTION_STOP, MOTOR_ALARM_REGISTER, RAW_POSITION_REGISTER,
+    )
+    from antrack.core.axis.modbus_rtu import build_fc03_request, build_fc06_request, build_fc16_request
+
+    class ImmediateThreadManager:
+        def run_coro(self, _loop, coro_factory, **_kwargs):
+            return asyncio.run(coro_factory())
+
+        def submit_coro(self, loop, coro_factory):
+            future = Future()
+            try:
+                future.set_result(self.run_coro(loop, coro_factory))
+            except Exception as exc:
+                future.set_exception(exc)
+            return future
+
+    if "QT_QPA_PLATFORM" not in os.environ:
+        monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    slave = 10 if axis == "az" else 20
+    responses = _stopped_driver_responses()
+    position = round(angle * 65535 / 360) & 0xFFFF
+    cw_limit, ccw_limit = (32500, -800) if axis == "az" else (9000, -250)
+    for register, value in ((CW_LIMIT_REGISTER, cw_limit), (CCW_LIMIT_REGISTER, ccw_limit & 0xFFFF)):
+        responses[build_fc03_request(slave, register, 1)] = _fc03_response(slave, value)
+
+    def report_axis(endstop, direction, motion=MOTION_STOP, alarm=0):
+        for register, value in (
+            (MOTION_STATE_REGISTER, motion), (MOTION_DIRECTION_REGISTER, direction),
+            (RAW_POSITION_REGISTER, position), (ENDSTOP_REGISTER, endstop), (MOTOR_ALARM_REGISTER, alarm),
+        ):
+            responses[build_fc03_request(slave, register, 1)] = _fc03_response(slave, value)
+        responses[build_fc03_request(slave, MOTION_STATE_REGISTER, 7)] = _fc03_block_response(
+            slave, [motion, direction, position, endstop, 150, 2, alarm],
+        )
+
+    move = build_fc16_request(slave, COMMAND_REGISTER, [MOTION_CCW if approach else MOTION_CW, 150])
+    responses[move] = _fc16_response(slave, COMMAND_REGISTER, 2)
+    stop = build_fc06_request(slave, COMMAND_REGISTER, MOTION_STOP)
+    backend, serial = _backend_and_serial_with_responses(responses)
+    backend.config.stop_reinforce_enabled = False
+    report_axis(1, approach)
+    controller = AntennaControllerQt(backend, thread_manager=ImmediateThreadManager())
+    assert controller.connect()
+
+    ui = TrackingUiStub()
+    ui._stop_manual_jog = lambda selected_axis: TrackingUiMixin._stop_manual_jog(ui, selected_axis)
+    ui.axis_client = controller
+    ui.logger = logging.getLogger(__name__)
+    ui.has_connection = controller.is_connected
+    buttons = {direction: QPushButton(direction) for direction in ("CW", "CCW", "UP", "DOWN")}
+    ui.pushButton_antenna_manual_left = buttons["CCW"]
+    ui.pushButton_antenna_manual_right = buttons["CW"]
+    ui.pushButton_antenna_manual_up = buttons["UP"]
+    ui.pushButton_antenna_manual_bottom = buttons["DOWN"]
+    ui.setup_manual_antenna_controls()
+    controller.status_updated.connect(lambda _status: ui._refresh_manual_jog_buttons())
+    report_axis(2, approach)
+    controller.get_status()
+    assert {direction for direction, button in buttons.items() if not button.isEnabled()} == {blocked}
+
+    report_axis(3, 1 - approach)
+    controller.get_status()
+    assert {direction for direction, button in buttons.items() if not button.isEnabled()} == {blocked}
+    serial.writes.clear()
+    QTest.mouseClick(buttons[blocked], Qt.LeftButton)
+    assert not serial.writes
+
+    report_axis(3, 1 - approach, motion=30)
+    QTest.mousePress(buttons[retreat], Qt.LeftButton)
+    assert move in serial.writes
+    assert stop not in serial.writes
+    report_axis(3, 1 - approach, alarm=int(blocked == "CW"))
+    if blocked == "CW":
+        controller.get_status()
+        assert not buttons[retreat].isEnabled()
+        assert stop in serial.writes  # The GUI stops a manual retreat if it loses eligibility mid-jog.
+    QTest.mouseRelease(buttons[retreat], Qt.LeftButton)
+    assert serial.writes.count(stop) == 1
+
+    report_axis(1, 1 - approach)
+    controller.get_status()
+    assert all(button.isEnabled() for button in buttons.values())
     app.processEvents()
 
 

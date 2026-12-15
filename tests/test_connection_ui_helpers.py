@@ -1,3 +1,11 @@
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from PyQt5.QtCore import Qt
+from PyQt5.QtWidgets import QApplication, QComboBox, QLabel, QMainWindow
+from PyQt5.uic import loadUi
+
 from antrack.core.antenna.config import load_antenna_connection_config
 from antrack.core.antenna.types import AntennaTelemetry
 from antrack.gui.connection_ui import (
@@ -11,6 +19,58 @@ from antrack.gui.connection_ui import (
     format_position_offset_indicator,
 )
 from antrack.core.antenna.operational_status import decode_axis_operational_status
+
+
+@pytest.mark.parametrize(("mode", "backend", "versions", "expected"), [
+    ("axis_driver", "AxisDriver", {"driver_version_az": "25.03", "driver_version_el": "25.12"},
+     "AZ 25.03 / EL 25.12"),
+    ("axis_driver", "AxisDriver", {"driver_version_az": "25.03"}, "AZ 25.03 / EL —"),
+    ("axis_driver", "AxisDriver", {"driver_version_el": "25.12"}, "AZ — / EL 25.12"),
+    ("axis_driver", "AxisDriver", {"server_version": "AxisDriver"}, "AZ — / EL —"),
+    ("axis_server", "Axis Server", {"server_version": "1.24", "driver_version_az": "25.03"}, "1.24"),
+    ("pst_rotator", "PstRotator", {}, "PstRotator"),
+])
+def test_connection_header_displays_versions_for_the_selected_backend(mode, backend, versions, expected):
+    displayed = []
+    owner = SimpleNamespace(selected_antenna_mode=lambda: mode, axis_client=SimpleNamespace(backend_name=backend),
+                            label_axisapp_version=SimpleNamespace(setText=displayed.append))
+
+    ConnectionUiMixin.ui_display_versions(owner, versions)
+
+    assert displayed == [expected]
+
+
+def test_connection_header_fits_both_axisdriver_firmware_releases():
+    class ConnectionHeader(QMainWindow, ConnectionUiMixin):
+        pass
+
+    app = QApplication.instance() or QApplication([])
+    if app.platformName() != "windows":
+        pytest.skip("Banner widths are checked against the native Windows font metrics.")
+    window = ConnectionHeader()
+    window.setAttribute(Qt.WA_DontShowOnScreen)
+    loadUi(str(Path(__file__).resolve().parents[1] / "src/antrack/gui/main_3.ui"), window)
+    window.settings = {"ANTENNA_CONNECTION": {"mode": "axis_driver"}}
+    window.label_antenna_mode = QLabel(window)
+    window.combo_antenna_mode = QComboBox(window)
+    window.combo_antenna_mode.addItem("AxisDriver", "axis_driver")
+    window._setup_connection_link_panel()
+    try:
+        window.resize(1440, 900)
+        window.show()
+        app.processEvents()
+        window.ui_display_versions({"server_version": "AxisDriver", "driver_version_az": "125.03",
+                                    "driver_version_el": "125.12"})
+        window.groupBox_10.layout().activate()
+        app.processEvents()
+
+        label = window.label_axisapp_version
+        assert label.text() == "AZ 125.03 / EL 125.12"
+        assert label.width() >= label.sizeHint().width()
+        assert label.geometry().right() < window.groupBox_10.width()
+    finally:
+        window.close()
+        app.processEvents()
 
 
 def test_stop_polling_threads_does_not_stop_ephemeris_service():

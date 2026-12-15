@@ -184,7 +184,9 @@ def test_live_udp_scan_integrates_new_iq_and_retries_one_lost_packet(no_soapy_ac
                     send(0.9 if inject_loss else amplitude)
                 result = measurement.result(timeout=2)
                 assert result.started_monotonic >= settled + 0.1
-                assert result.sample_count == settings.sample_count
+                assert result.ended_monotonic >= result.started_monotonic + settings.integration_s
+                assert result.sample_count >= settings.sample_count
+                assert result.sample_count == result.fft_windows * settings.fft_size
                 values.append(result.value)
             assert client.snapshot_state()["udp_stats"]["lost_packets"] == 1
             assert values[1] - values[0] == pytest.approx(6.0206, abs=0.01)

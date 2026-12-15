@@ -1,5 +1,15 @@
 # Antrack changelog
 
+## [2.2.5] — 2026-12-15
+
+- Use **SDR → Noise avg.** for each scan point. After settling, discard buffered IQ, start a fresh average and finish only once the configured duration and minimum FFT window count are met.
+- Show scan phase, last measurement and a persistent error message. Retry a point once after a fresh settle period if position feedback is stale. Use twice each configured pointing tolerance during acquisition while retaining the original tolerance during settling.
+- Correct scan settling with live AxisDriver travel limits for GRID, CROSS and other strategies.
+- Decode wrapped azimuth soft limits from AxisDriver, distinguish effective Axis limits from local settings and display both firmware versions in the connection banner.
+- Keep the verified manual retreat direction enabled across reached and forced-return endstop states. Stop the manual jog on release.
+
+Axis soft-limit readback was verified on a connected controller. Physical retreat from a software endstop remains to be tested with the hardware interlock clear.
+
 ## [2.2.4] — 2026-12-14
 
 - Stop repeat scans after a failure and keep the original reason visible in the Scan tab for GRID, CROSS, and other strategies.
@@ -71,6 +81,7 @@ Hardware validation remains open for AxisDriver retreat, automatic repositioning
 
 - First phase of the Python application refactor, covering paths, logging and threads.
 
+[2.2.5]: https://github.com/stephanerey/Antrack/compare/2.2.4...2.2.5
 [2.2.4]: https://github.com/stephanerey/Antrack/compare/2.2.3...2.2.4
 [2.2.3]: https://github.com/stephanerey/Antrack/compare/2.2.2...2.2.3
 [2.2.2]: https://github.com/stephanerey/Antrack/compare/2.2.1...2.2.2

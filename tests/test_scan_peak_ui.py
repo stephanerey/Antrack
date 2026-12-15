@@ -3,7 +3,7 @@ import logging
 import numpy as np
 from PyQt5.QtCore import QPoint, Qt
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication, QWidget
+from PyQt5.QtWidgets import QApplication, QDoubleSpinBox, QStatusBar, QWidget
 
 from antrack.gui.scan_ui import ScanUiMixin
 
@@ -14,10 +14,66 @@ class _ScanView(QWidget, ScanUiMixin):
         self.tab_10 = self
         self.thread_manager = None
         self.logger = logging.getLogger(__name__)
+        self.sdr_snr_average_spin = QDoubleSpinBox(self)
+        self.sdr_snr_average_spin.setRange(0.0, 30.0)
+        self.sdr_snr_average_spin.setValue(2.0)
+        self.sdr_snr_average_spin.hide()
+        self.status_bar = QStatusBar(self)
+        self.status_bar.hide()
         self.setup_scan_ui()
 
     def _clear_layout(self, _layout):
         pass
+
+
+def test_scan_duration_matches_sdr_and_freezes_for_the_active_run(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    view = _ScanView()
+    assert view.scan_integration_label.text() == "2.0 s"
+    active_config = view._build_scan_config()
+    assert active_config["integration_s"] == 2.0
+
+    monkeypatch.setattr(view.scan_session, "is_running", lambda: True)
+    view._scan_active_config = active_config
+    view._set_scan_config_controls_enabled(False)
+    view.sdr_snr_average_spin.setValue(0.0)
+    assert view.scan_integration_label.text() == "2.0 s"
+    assert active_config["integration_s"] == 2.0
+
+    monkeypatch.setattr(view.scan_session, "is_running", lambda: False)
+    view._set_scan_config_controls_enabled(True)
+    assert view.scan_integration_label.text() == "0.0 s (3 FFT windows)"
+    assert view._build_scan_config()["integration_s"] == 0.0
+    view.close()
+    app.processEvents()
+
+
+def test_scan_phase_and_outcome_are_visible_separately_from_progress(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    view = _ScanView()
+    assert view.scan_phase_label.text() == "IDLE"
+    assert view.scan_outcome_label.isHidden()
+
+    for stage, label in (("move", "MOVING"), ("settle", "SETTLING"), ("measure", "ACQUISITION")):
+        view._on_scan_progress_updated({"current": 1, "total": 2, "stage": stage})
+        assert view.scan_phase_label.text() == label
+        assert view.scan_progress_label.text() == "1/2"
+
+    view._on_scan_state_changed("paused")
+    assert view.scan_phase_label.text() == "PAUSED"
+    view._on_scan_state_changed("running")
+    assert view.scan_phase_label.text() == "ACQUISITION"
+    view._on_scan_state_changed("stopped")
+    assert view.scan_phase_label.text() == "STOPPED"
+    assert view.scan_outcome_label.text() == "Scan stopped."
+
+    view._on_scan_state_changed("completed")
+    assert view.scan_phase_label.text() == "COMPLETED"
+    assert view.scan_outcome_label.text() == "Scan completed."
+    view.close()
+    app.processEvents()
 
 
 def test_interpolated_map_overlays_acquired_points_and_restores_measured_view(monkeypatch):

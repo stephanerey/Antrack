@@ -237,7 +237,6 @@ class ConnectionUiMixin:
         self.label_axisapp_version.setMinimumWidth(90)
         self.label_axisapp_version.setMinimumHeight(20)
         self.label_axisapp_version.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        self.label_axisapp_version.setMaximumWidth(120)
         self.combo_antenna_mode.setFixedWidth(_ANTENNA_LINK_FIELD_WIDTH)
         self.combo_antenna_mode.setMinimumHeight(24)
         self.pushButton_server_connect.setMinimumWidth(104)
@@ -1257,13 +1256,18 @@ class ConnectionUiMixin:
         try:
             if not isinstance(versions, dict):
                 return
+            az_version = str(versions.get("driver_version_az") or "")
+            el_version = str(versions.get("driver_version_el") or "")
             if hasattr(self, "label_axisapp_version"):
-                version_text = str(versions.get("server_version") or getattr(self.axis_client, "backend_name", "") or "")
+                if self.selected_antenna_mode() == AntennaConnectionMode.AXIS_DRIVER.value:
+                    version_text = f"AZ {az_version or '—'} / EL {el_version or '—'}"
+                else:
+                    version_text = str(versions.get("server_version") or getattr(self.axis_client, "backend_name", "") or "")
                 self.label_axisapp_version.setText(version_text)
             if hasattr(self, "label_axisaz_version"):
-                self.label_axisaz_version.setText(str(versions.get("driver_version_az") or ""))
+                self.label_axisaz_version.setText(az_version)
             if hasattr(self, "label_axisel_version"):
-                self.label_axisel_version.setText(str(versions.get("driver_version_el") or ""))
+                self.label_axisel_version.setText(el_version)
         except Exception as exc:
             self.logger.error(f"Erreur ui_display_versions: {exc}")
 

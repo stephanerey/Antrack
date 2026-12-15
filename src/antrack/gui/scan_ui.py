@@ -33,7 +33,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from antrack.core.instruments.scan_measurement import RECEIVE_GUARD_S
+from antrack.core.instruments.scan_measurement import MIN_SCAN_FFT_WINDOWS, RECEIVE_GUARD_S
 from antrack.gui.replay_ui import block_live_command_during_replay
 from antrack.gui.widgets.heatmap_widget import HeatmapWidget
 from antrack.tracking.axis_limits import guarded_axis_errors
@@ -62,7 +62,29 @@ _POSE_POLL_S = 0.02
 _MOVE_DISPATCH_TIMEOUT_S = 10.0
 _SETTLE_TIMEOUT_MARGIN_S = 20.0
 _TARGET_MAX_AGE_S = 1.0
+_SCAN_INTEGRATION_TOLERANCE_FACTOR = 2.0
 _SCAN_REFINEMENT_PHASES = {"grid_el", "fine"}
+_SCAN_PHASE_TEXT = {
+    "move": "MOVING",
+    "settle": "SETTLING",
+    "measure": "ACQUISITION",
+    "done": "POINT MEASURED",
+    "waiting": "WAITING FOR NEXT SCAN",
+}
+_SCAN_PHASE_COLOR = {
+    "move": "#82d6ff",
+    "settle": "#ffce82",
+    "measure": "#84e0a2",
+    "error": "#ff9eaa",
+}
+_SCAN_FAILURE_HINTS = {
+    "pose_blocked": "Reduce the scan span or move the scan centre farther from the travel limits.",
+    "pose_gap": "Check that both antenna positions are updating before restarting.",
+    "pose_stale": "Check the antenna position and, if tracking, the selected target's position before restarting.",
+    "pose_unstable": "Check the requested and measured antenna positions before restarting.",
+    "settle_timeout": "Check the requested and measured antenna positions before restarting.",
+    "timeout": "Check that the live SDR source is supplying IQ before restarting.",
+}
 
 
 class _ScanPoseError(RuntimeError):
@@ -113,11 +135,11 @@ class ScanUiMixin:
         self.scan_settle_spin.setRange(0.0, 10.0)
         self.scan_settle_spin.setValue(0.2)
         self.scan_settle_spin.setSuffix(" s")
-        self.scan_integration_spin = QDoubleSpinBox(config_group)
-        self.scan_integration_spin.setRange(0.01, 30.0)
-        self.scan_integration_spin.setValue(0.25)
-        self.scan_integration_spin.setSuffix(" s")
-        self.scan_integration_spin.setToolTip("Time to collect new IQ at each scan point after the antenna settles.")
+        self.scan_integration_label = QLabel(config_group)
+        self.scan_integration_label.setToolTip(
+            "Set Noise avg. in the SDR tab before starting the scan. "
+            "Each point averages fresh IQ after the antenna settles. The duration is fixed for the scan."
+        )
         self.scan_metric_combo = QComboBox(config_group)
         self.scan_metric_combo.addItem("Band power", "band_power")
         self.scan_metric_combo.addItem("Relative SNR (experimental)", "snr_relative")
@@ -157,6 +179,11 @@ class ScanUiMixin:
         self.scan_repeat_interval_spin.setSuffix(" s")
         self.scan_repeat_checkbox.setChecked(True)
         self.scan_progress_label = QLabel("-", config_group)
+        self.scan_phase_label = QLabel(config_group)
+        self._set_scan_phase_label("idle")
+        progress_row = QHBoxLayout()
+        progress_row.addWidget(self.scan_phase_label)
+        progress_row.addWidget(self.scan_progress_label, 1)
         self.scan_timing_label = QLabel(config_group)
         if getattr(self, "sdr_client", None) is not None:
             self.sdr_client.settings_changed.connect(self._refresh_scan_timing)
@@ -165,6 +192,13 @@ class ScanUiMixin:
         self.scan_eta_label.setTextFormat(Qt.PlainText)
         self.scan_eta_label.setWordWrap(True)
         self.scan_eta_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.scan_last_measurement_label = QLabel("Last measurement —", config_group)
+        self.scan_last_measurement_label.setTextFormat(Qt.PlainText)
+        self.scan_outcome_label = QLabel(container)
+        self.scan_outcome_label.setTextFormat(Qt.PlainText)
+        self.scan_outcome_label.setWordWrap(True)
+        self.scan_outcome_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.scan_outcome_label.hide()
         self.scan_orbit_scan_label = QLabel("-", config_group)
         self.scan_next_wait_label = QLabel("-", config_group)
         self.scan_next_wait_bar = QProgressBar(config_group)
@@ -202,8 +236,8 @@ class ScanUiMixin:
         config_layout.addWidget(self.scan_resume_button, 1, 5)
         config_layout.addWidget(QLabel("Settle (s)"), 2, 0)
         config_layout.addWidget(self.scan_settle_spin, 2, 1)
-        config_layout.addWidget(QLabel("Integration (s)"), 2, 2)
-        config_layout.addWidget(self.scan_integration_spin, 2, 3)
+        config_layout.addWidget(QLabel("Noise avg. (SDR)"), 2, 2)
+        config_layout.addWidget(self.scan_integration_label, 2, 3)
         config_layout.addWidget(self.scan_save_button, 2, 4, 1, 2)
         config_layout.addWidget(QLabel("Metric"), 3, 0)
         config_layout.addWidget(self.scan_metric_combo, 3, 1)
@@ -211,7 +245,7 @@ class ScanUiMixin:
         config_layout.addWidget(self.scan_peak_estimator_combo, 3, 3)
         config_layout.addWidget(self.scan_auto_export_checkbox, 3, 4, 1, 2)
         config_layout.addWidget(QLabel("Progress"), 4, 0)
-        config_layout.addWidget(self.scan_progress_label, 4, 1)
+        config_layout.addLayout(progress_row, 4, 1)
         config_layout.addWidget(QLabel("Orbit Scan"), 4, 2)
         config_layout.addWidget(self.scan_orbit_scan_label, 4, 3)
         config_layout.addWidget(QLabel("Next"), 4, 4)
@@ -219,7 +253,8 @@ class ScanUiMixin:
         config_layout.addLayout(repeat_row, 5, 0, 1, 3)
         config_layout.addWidget(self.scan_interpolate_checkbox, 5, 3)
         config_layout.addWidget(self.scan_timing_label, 5, 4, 1, 2)
-        config_layout.addWidget(self.scan_eta_label, 6, 0, 1, 6)
+        config_layout.addWidget(self.scan_eta_label, 6, 0, 1, 4)
+        config_layout.addWidget(self.scan_last_measurement_label, 6, 4, 1, 2)
         config_layout.setColumnStretch(1, 1)
         config_layout.setColumnStretch(3, 1)
 
@@ -436,6 +471,7 @@ class ScanUiMixin:
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([960, 480])
 
+        root_layout.addWidget(self.scan_outcome_label)
         root_layout.addWidget(config_group)
         root_layout.addWidget(splitter, 1)
 
@@ -469,6 +505,7 @@ class ScanUiMixin:
         self._scan_plan_points = []
         self._scan_current_point = None
         self._scan_current_stage = "idle"
+        self._scan_paused = False
         self._scan_progress_current = 0
         self._scan_progress_total = 0
         self._scan_error_history = []
@@ -500,6 +537,10 @@ class ScanUiMixin:
         self.scan_metric_combo.currentIndexChanged.connect(self._on_scan_preview_controls_changed)
         self.scan_auto_export_checkbox.toggled.connect(self._on_scan_auto_export_toggled)
         self.scan_interpolate_checkbox.toggled.connect(self._on_scan_interpolate_toggled)
+        sdr_average = getattr(self, "sdr_snr_average_spin", None)
+        if sdr_average is not None:
+            sdr_average.valueChanged.connect(lambda _value: self._refresh_scan_integration_label())
+        self._refresh_scan_integration_label()
 
     def _refresh_scan_timing(self, source: dict) -> None:
         mode = source.get("source_mode")
@@ -537,7 +578,7 @@ class ScanUiMixin:
             "step_deg": self.scan_step_spin.value(),
             "radial_step_deg": self.scan_step_spin.value(),
             "settle_s": self.scan_settle_spin.value(),
-            "integration_s": self.scan_integration_spin.value(),
+            "integration_s": self._scan_noise_average_s(),
             "bandwidth_hz": sdr_settings["bandwidth_hz"],
             "band_offset_hz": sdr_settings["band_offset_hz"],
             "metric": self._scan_combo_value(self.scan_metric_combo, "band_power"),
@@ -615,6 +656,19 @@ EL +1  o--o--o--o--o
         el = getattr(tracked_object, "el_set", 0.0)
         return float(az) if isinstance(az, (int, float)) else 0.0, float(el) if isinstance(el, (int, float)) else 0.0
 
+    def _scan_noise_average_s(self) -> float:
+        sdr_average = getattr(self, "sdr_snr_average_spin", None)
+        return sdr_average.value() if sdr_average is not None else 0.0
+
+    def _refresh_scan_integration_label(self, *, active: bool | None = None) -> None:
+        if active is None:
+            active = self.scan_session.is_running()
+        integration_s = self._scan_active_config["integration_s"] if active else self._scan_noise_average_s()
+        text = f"{integration_s:.1f} s"
+        if integration_s == 0.0:
+            text += f" ({MIN_SCAN_FFT_WINDOWS} FFT windows)"
+        self.scan_integration_label.setText(text)
+
     def _scan_current_sdr_measure_settings(self) -> dict[str, float]:
         sdr_client = getattr(self, "sdr_client", None)
         center_freq_hz = float(getattr(sdr_client, "center_freq", 0.0)) if sdr_client is not None else 0.0
@@ -660,6 +714,8 @@ EL +1  o--o--o--o--o
             self._scan_repeat_active = bool(self.scan_repeat_checkbox.isChecked())
             self._scan_orbit_scan_count = 0
         self._cancel_scan_repeat_countdown()
+        self.scan_outcome_label.hide()
+        self.scan_last_measurement_label.setText("Last measurement —")
         self._scan_orbit_scan_count += 1
         self.scan_orbit_scan_label.setText(f"{self._scan_orbit_scan_count}")
         self._scan_repeat_pending = False
@@ -690,7 +746,7 @@ EL +1  o--o--o--o--o
             self._clear_scan_visuals_for_new_scan()
             self._update_scan_error_plot(self._scan_error_history)
             self._refresh_scan_path_visuals()
-        self.scan_progress_label.setText(f"0/{len(self._scan_plan_points) or 0} | queued")
+        self.scan_progress_label.setText(f"0/{len(self._scan_plan_points)}")
         self._scan_telemetry_id = uuid4().hex
         self._set_scan_config_controls_enabled(False)
         self._update_scan_profile_axes(self._scan_uses_tracking_relative(config))
@@ -1494,9 +1550,10 @@ EL +1  o--o--o--o--o
         for widget in (
             self.scan_start_button, self.scan_center_mode_combo, self.scan_strategy_combo,
             self.scan_span_spin, self.scan_step_spin, self.scan_settle_spin,
-            self.scan_integration_spin, self.scan_metric_combo, self.scan_peak_estimator_combo,
+            self.scan_metric_combo, self.scan_peak_estimator_combo,
         ):
             widget.setEnabled(enabled)
+        self._refresh_scan_integration_label(active=not enabled)
 
     def _stop_scan_session(self) -> None:
         self._scan_repeat_active = False
@@ -1632,12 +1689,14 @@ EL +1  o--o--o--o--o
             "mechanical_el_deg": mechanical_el,
         }
 
-    def _scan_read_pose(self, point: dict, config: dict) -> dict[str, float | int]:
+    def _scan_read_pose(self, point: dict, config: dict, *, integrating: bool = False) -> dict[str, float | int]:
         self._check_scan_active(config)
         events = self.telemetry.latest_many("antenna", "target")
-        return self._scan_pose_from_events(point, config, events, time.monotonic())
+        return self._scan_pose_from_events(point, config, events, time.monotonic(), integrating=integrating)
 
-    def _scan_pose_from_events(self, point: dict, config: dict, events: dict, now: float) -> dict:
+    def _scan_pose_from_events(
+        self, point: dict, config: dict, events: dict, now: float, *, integrating: bool = False,
+    ) -> dict:
         position = self._scan_fresh_antenna_position(events.get("antenna"), config, now)
         if position["sample_monotonic_s"] <= config["_scan_motion_applied_monotonic_s"]:
             raise _ScanPoseError("pose_stale", "Awaiting a fresh antenna position after the scan move.")
@@ -1660,7 +1719,7 @@ EL +1  o--o--o--o--o
             target_el = reference_el + offset_el
 
         axis = config["_scan_axis_client"]
-        _limits, envelope = axis.get_effective_axis_limits(self.settings)
+        _limits, envelope, source = axis.get_effective_axis_limits(self.settings)
         if envelope is None:
             raw_target_az, raw_target_el = axis.to_hardware_position(target_az, target_el)
             az_forbidden, el_forbidden = config["_scan_forbidden"]
@@ -1672,7 +1731,7 @@ EL +1  o--o--o--o--o
                 target_az_deg=target_az, target_el_deg=target_el,
             )
         if az_error is None or el_error is None:
-            limits_source = "Axis travel limits" if envelope is not None else "local or default forbidden ranges"
+            limits_source = "Axis travel limits" if source == "axis" else "local or default forbidden ranges"
             raise _ScanPoseError(
                 "pose_blocked",
                 f"The scan point is outside the available antenna travel. "
@@ -1680,8 +1739,15 @@ EL +1  o--o--o--o--o
                 f"Requested AZ {target_az % 360.0:.2f}°, EL {target_el:.2f}°. "
                 f"Using {limits_source}.",
             )
-        if abs(az_error) > config["pose_az_tolerance_deg"] or abs(el_error) > config["pose_el_tolerance_deg"]:
-            raise _ScanPoseError("pose_unstable", f"Antenna outside scan tolerance (AZ {az_error:+.2f}°, EL {el_error:+.2f}°).")
+        tolerance_factor = _SCAN_INTEGRATION_TOLERANCE_FACTOR if integrating else 1.0
+        az_tolerance = config["pose_az_tolerance_deg"] * tolerance_factor
+        el_tolerance = config["pose_el_tolerance_deg"] * tolerance_factor
+        if abs(az_error) > az_tolerance or abs(el_error) > el_tolerance:
+            raise _ScanPoseError(
+                "pose_unstable",
+                f"Antenna outside scan tolerance (AZ {az_error:+.3f}° / ±{az_tolerance:.3f}°, "
+                f"EL {el_error:+.3f}° / ±{el_tolerance:.3f}°).",
+            )
         return {
             **position,
             "az_error_deg": az_error,
@@ -1691,6 +1757,7 @@ EL +1  o--o--o--o--o
     def _scan_wait_for_settle(self, point: dict, config: dict, settle_s: float = 0.2) -> dict:
         config["_scan_point"] = point
         deadline = time.monotonic() + settle_s + _SETTLE_TIMEOUT_MARGIN_S
+        retry_after = config.get("_scan_retry_not_before_monotonic_s")
         stable_since = None
         last_position_time = None
         last_position_sequence = None
@@ -1710,7 +1777,9 @@ EL +1  o--o--o--o--o
             else:
                 position_time = pose["sample_monotonic_s"]
                 position_sequence = pose["sample_sequence"]
-                if last_position_time is None or position_time > last_position_time:
+                if (retry_after is None or position_time > retry_after) and (
+                    last_position_time is None or position_time > last_position_time
+                ):
                     if (
                         last_position_time is None
                         or position_time - last_position_time > config["pose_max_age_s"]
@@ -2005,7 +2074,7 @@ EL +1  o--o--o--o--o
             pose_samples += 1
 
         def validate_pose() -> None:
-            current = self._scan_read_pose(point, config)
+            current = self._scan_read_pose(point, config, integrating=True)
             # FFT processing can span several antenna reports. Recheck each
             # intervening reading against the target known at that instant.
             history = getattr(self.telemetry, "recent_events", None)
@@ -2019,7 +2088,9 @@ EL +1  o--o--o--o--o
                         sequence = event.payload.get("position_sample_sequence")
                         if isinstance(sequence, int) and pose["sample_sequence"] < sequence < current["sample_sequence"]:
                             events["antenna"] = event
-                            accept_pose(self._scan_pose_from_events(point, config, events, event.received_monotonic))
+                            accept_pose(self._scan_pose_from_events(
+                                point, config, events, event.received_monotonic, integrating=True,
+                            ))
             accept_pose(current)
 
         measurement = sdr_client.measure_scan_point(
@@ -2058,6 +2129,8 @@ EL +1  o--o--o--o--o
         if self._scan_visual_reset_pending:
             self._clear_scan_visuals_for_new_scan()
         self._scan_samples.append(sample)
+        _, unit = self._scan_metric_axis_metadata()
+        self.scan_last_measurement_label.setText(f"Last measurement {float(sample['value']):.2f} {unit}")
         if getattr(self, "telemetry", None) is not None:
             config = getattr(self, "_scan_active_config", {}) or {}
             metric = config.get("metric", "band_power")
@@ -2089,6 +2162,11 @@ EL +1  o--o--o--o--o
             self.scan_heatmap_widget.set_best_point(best_coords[0], best_coords[1], cell_width=cell_width, cell_height=cell_height)
         self._update_scan_postprocess_summary()
 
+    def _set_scan_phase_label(self, stage: str) -> None:
+        self.scan_phase_label.setText(_SCAN_PHASE_TEXT.get(stage, stage.upper()))
+        color = _SCAN_PHASE_COLOR.get(stage)
+        self.scan_phase_label.setStyleSheet(f"font-weight: bold; color: {color};" if color else "font-weight: bold;")
+
     def _on_scan_progress_updated(self, snapshot: dict) -> None:
         current = int(snapshot.get("current", 0))
         total = int(snapshot.get("total", 0))
@@ -2097,6 +2175,8 @@ EL +1  o--o--o--o--o
         self._scan_progress_current = current
         self._scan_progress_total = total
         self._scan_current_stage = stage
+        if not self._scan_paused:
+            self._set_scan_phase_label(stage)
         self._scan_current_point = point if stage in {"move", "settle", "measure"} else None
         planned_segment = snapshot.get("planned_segment")
         if planned_segment:
@@ -2105,24 +2185,36 @@ EL +1  o--o--o--o--o
             self._refresh_scan_path_visuals()
         coords = self._scan_plot_coordinates(point)
         if coords is None:
-            self.scan_progress_label.setText(f"{current}/{total} | {stage}")
+            self.scan_progress_label.setText(f"{current}/{total}")
             return
         axis_label = "dAZ/dEL" if str(getattr(self, "_scan_active_center_mode", "fixed")).strip().lower() == "tracking_relative" else "AZ/EL"
         phase = point.get("phase")
         cut = " | EL cut" if phase in {"grid_el", "cross_el"} else ""
-        self.scan_progress_label.setText(f"{current}/{total} | {stage}{cut} | {axis_label}={coords[0]:+.2f}/{coords[1]:+.2f}")
+        self.scan_progress_label.setText(f"{current}/{total}{cut} | {axis_label}={coords[0]:+.2f}/{coords[1]:+.2f}")
+
+    def _show_scan_outcome(self, text: str, *, failed: bool = False) -> None:
+        style = "padding: 5px; font-weight: 600;"
+        if failed:
+            style += " color: #ffdfdf; background-color: #57272f; border: 1px solid #a55862; border-radius: 4px;"
+        self.scan_outcome_label.setStyleSheet(f"QLabel {{ {style} }}")
+        self.scan_outcome_label.setText(text)
+        self.scan_outcome_label.show()
 
     def _on_scan_error(self, message: str) -> None:
         phase = {"move": "movement", "settle": "settling", "measure": "measurement"}.get(self._scan_current_stage)
         detail = f"Scan failed during {phase}. {message}" if phase else f"Scan failed. {message}"
+        failure = self.scan_session.latest_failure or {}
+        hint = _SCAN_FAILURE_HINTS.get(failure.get("code"))
+        self._show_scan_outcome(f"{detail} {hint}" if hint else detail, failed=True)
         self._scan_current_stage = "error"
+        self._set_scan_phase_label("error")
         self._scan_current_point = None
         if not self._scan_visual_reset_pending:
             self._refresh_scan_path_visuals()
         current = int(getattr(self, "_scan_progress_current", 0))
         total = int(getattr(self, "_scan_progress_total", 0))
-        self.scan_progress_label.setText(f"{current}/{total} | error")
-        self.scan_eta_label.setText(detail)
+        self.scan_progress_label.setText(f"{current}/{total}")
+        self.scan_eta_label.setText(f"Points: {len(self._scan_samples)} / {total}")
         self.status_bar.showMessage(detail, 5000)
 
     def _on_scan_completed(self, result: dict) -> None:
@@ -2151,7 +2243,7 @@ EL +1  o--o--o--o--o
         self._scan_progress_total = max(self._scan_progress_total, self._scan_progress_current)
         peak = result.get("peak_estimate", {})
         best = result.get("best_point", {})
-        self.scan_progress_label.setText(f"{self._scan_progress_current}/{self._scan_progress_total} | completed")
+        self.scan_progress_label.setText(f"{self._scan_progress_current}/{self._scan_progress_total}")
         completed_eta = {
             "elapsed_s": max(0.0, time.monotonic() - float(self._scan_eta.started_monotonic_s or time.monotonic())),
             "remaining_s": 0.0,
@@ -2312,8 +2404,15 @@ EL +1  o--o--o--o--o
         if state == "error" and failure is not None:
             details["failure"] = failure
         self._publish_scan_event("scan_state", details, valid=state != "error")
-        if state in {"stopped", "error", "completed"} and hasattr(self, "scan_start_button"):
-            self._set_scan_config_controls_enabled(True)
+        self._scan_paused = state == "paused"
+        if hasattr(self, "scan_start_button"):
+            if state in {"stopped", "error", "completed"}:
+                self._set_scan_config_controls_enabled(True)
+            if state in {"paused", "running"}:
+                self._set_scan_phase_label("paused" if self._scan_paused else self._scan_current_stage)
+            elif state == "completed":
+                self._set_scan_phase_label("waiting" if self._scan_repeat_pending else "completed")
+                self._show_scan_outcome("Scan completed.")
         if state in {"stopped", "error"}:
             self._scan_repeat_active = False
             self._scan_repeat_pending = False
@@ -2322,14 +2421,18 @@ EL +1  o--o--o--o--o
             self._scan_current_point = None
             if not self._scan_visual_reset_pending:
                 self._refresh_scan_path_visuals()
-        if state == "stopped":
+        if state == "stopped" and self._scan_current_stage not in {"idle", "stopped", "completed", "error"}:
             self._scan_current_stage = "stopped"
-            self.scan_progress_label.setText(f"{self._scan_progress_current}/{self._scan_progress_total} | stopped")
+            self._set_scan_phase_label("stopped")
+            self._show_scan_outcome("Scan stopped.")
+            self.scan_progress_label.setText(f"{self._scan_progress_current}/{self._scan_progress_total}")
             self.scan_eta_label.setText(
                 f"Points: {self._scan_progress_current} / {self._scan_progress_total} | "
                 "Elapsed: -- | Remaining: -- | End: --"
             )
-        if state != "error":
+        elif state == "stopped" and self._scan_current_stage == "completed":
+            self._set_scan_phase_label("completed")
+        if state != "error" and self._scan_current_stage != "error":
             self.status_bar.showMessage(f"Scan state: {state}", 3000)
 
     def _export_scan_error_csv(self) -> None:

@@ -309,8 +309,10 @@ def test_repeat_wait_and_pre_measure_stages_do_not_refresh_previous_heatmap():
     ui = SimpleNamespace(
         _scan_visual_reset_pending=True,
         _scan_active_center_mode="fixed",
+        _scan_paused=False,
         _refresh_scan_path_visuals=lambda: refresh_calls.append(True),
         _scan_plot_coordinates=lambda _point: (10.0, 20.0),
+        _set_scan_phase_label=lambda _stage: None,
         scan_progress_label=LabelStub(),
     )
 
@@ -329,10 +331,13 @@ def test_scan_callbacks_journal_the_point_and_state_without_changing_the_export(
     ui = ScanUiMixin()
     ui.telemetry = SimpleNamespace(publish=lambda *event, **timing: events.append((event, timing)))
     ui._scan_telemetry_id = "active-scan"
+    ui._scan_current_stage = "queued"
     ui._scan_visual_reset_pending = False
     ui._scan_samples = []
     ui._scan_progress_total = 1
     ui._scan_active_config = {"metric": "snr_relative"}
+    measurements = []
+    ui.scan_last_measurement_label = SimpleNamespace(setText=measurements.append)
     ui._scan_eta = SimpleNamespace(point_completed=lambda **_kwargs: {})
     ui._update_scan_eta_label = lambda **_kwargs: None
     ui._write_scan_auto_export_sample = exported.append
@@ -356,6 +361,7 @@ def test_scan_callbacks_journal_the_point_and_state_without_changing_the_export(
     ui._on_scan_state_changed("completed")
 
     assert exported == ui._scan_samples == [sample]
+    assert measurements == ["Last measurement -75.00 dB"]
     assert [event[:2] for event, _ in events] == [
         ("scan_state", "scan"), ("scan_measurement", "scan"), ("scan_state", "scan"),
     ]
@@ -398,6 +404,8 @@ def test_failed_scan_keeps_reason_visible_and_does_not_start_next_countdown(stra
     app = QApplication.instance() or QApplication([])
     ui = ScanUiMixin()
     ui._scan_current_stage = "queued"
+    ui._scan_paused = False
+    ui._scan_samples = []
     ui._scan_active_center_mode = "tracking_relative"
     ui._scan_visual_reset_pending = False
     ui._scan_repeat_active = True
@@ -409,6 +417,8 @@ def test_failed_scan_keeps_reason_visible_and_does_not_start_next_countdown(stra
     ui.tracker = SimpleNamespace(is_running=lambda: True)
     ui.sdr_client = SimpleNamespace(running=True)
     ui.status_bar = QStatusBar()
+    ui.scan_phase_label = QLabel()
+    ui.scan_outcome_label = QLabel()
     ui.scan_progress_label = QLabel()
     ui.scan_eta_label = QLabel()
     ui.scan_next_wait_label = QLabel()
@@ -436,10 +446,14 @@ def test_failed_scan_keeps_reason_visible_and_does_not_start_next_countdown(stra
     assert not ui._scan_repeat_active and not ui._scan_repeat_pending
     assert not ui._scan_repeat_countdown_timer.isActive()
     assert ui.scan_next_wait_label.text() == "-"
-    assert ui.scan_progress_label.text().endswith("| error")
-    assert ui.scan_eta_label.text() == f"Scan failed during settling. {reason}"
-    assert ui.status_bar.currentMessage() == ui.scan_eta_label.text()
+    assert ui.scan_phase_label.text() == "ERROR"
+    detail = f"Scan failed during settling. {reason}"
+    assert ui.scan_outcome_label.text().startswith(detail)
+    assert "Reduce the scan span" in ui.scan_outcome_label.text()
+    assert ui.status_bar.currentMessage() == detail
     assert ui.scan_session.latest_failure == {"code": "pose_blocked", "message": reason}
+    ui.scan_session.stop()
+    assert ui.scan_outcome_label.text().startswith(detail)
 
 
 def test_scan_session_includes_telemetry_snapshot_in_sample():

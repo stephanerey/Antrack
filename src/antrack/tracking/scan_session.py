@@ -256,6 +256,23 @@ class ScanSession(QObject):
     def _signed_az_delta_deg(value_deg: float, reference_deg: float) -> float:
         return float(((float(value_deg) - float(reference_deg) + 180.0) % 360.0) - 180.0)
 
+    def _settle_point(self, point: dict, config: dict, settle_s: float, progress: dict) -> dict | None:
+        if self.wait_for_settle is None:
+            time.sleep(settle_s)
+            return None
+        run_id = progress["_scan_run_id"]
+        self._run_event.emit(run_id, "progress", {**progress, "stage": "settle"})
+        self._require_current_run(run_id)
+        try:
+            return self.wait_for_settle(point=point, config=config, settle_s=settle_s)
+        except TypeError:
+            try:
+                signature = inspect.signature(self.wait_for_settle)
+                signature.bind_partial(point=point, config=config, settle_s=settle_s)
+            except Exception:
+                return self.wait_for_settle(float(point["az"]), float(point["el"]), settle_s)
+            raise
+
     def _measure_point(self, point: dict, config: dict) -> dict:
         run_id = int(config.get("_scan_run_id", self._run_generation))
         self._wait_if_paused_or_stopped(run_id)
@@ -294,31 +311,35 @@ class ScanSession(QObject):
                     raise exc
         self._require_current_run(run_id)
         settle_s = float(config.get("settle_s", 0.2))
-        pose_evidence = None
-        if self.wait_for_settle is not None:
-            self._run_event.emit(run_id, "progress", {**progress, "stage": "settle"})
-            self._require_current_run(run_id)
-            try:
-                pose_evidence = self.wait_for_settle(point=point, config=config, settle_s=settle_s)
-            except TypeError as exc:
-                try:
-                    signature = inspect.signature(self.wait_for_settle)
-                    signature.bind_partial(point=point, config=config, settle_s=settle_s)
-                except Exception:
-                    pose_evidence = self.wait_for_settle(az, el, settle_s)
-                else:
-                    raise exc
-        else:
-            time.sleep(settle_s)
-        settled_monotonic_s = time.monotonic()
-        self._require_current_run(run_id)
         if self.measure is None:
             raise RuntimeError("No measure callback configured for ScanSession.")
-        config["_scan_settled_monotonic_s"] = settled_monotonic_s
-        config["_scan_pose_evidence"] = pose_evidence
-        self._run_event.emit(run_id, "progress", {**progress, "stage": "measure"})
+
+        for attempt in range(2):
+            pose_evidence = self._settle_point(point, config, settle_s, progress)
+            settled_monotonic_s = time.monotonic()
+            self._require_current_run(run_id)
+            config["_scan_settled_monotonic_s"] = settled_monotonic_s
+            config["_scan_pose_evidence"] = pose_evidence
+            self._run_event.emit(run_id, "progress", {**progress, "stage": "measure"})
+            self._require_current_run(run_id)
+            telemetry = self._telemetry_snapshot()
+            self._require_current_run(run_id)
+            try:
+                measurement = self.measure(config)
+            except Exception as exc:
+                if attempt or self.wait_for_settle is None or getattr(exc, "code", None) != "pose_stale":
+                    raise
+                self._wait_if_paused_or_stopped(run_id)
+                config["_scan_retry_not_before_monotonic_s"] = time.monotonic()
+                config.pop("_scan_settled_monotonic_s")
+                config.pop("_scan_pose_evidence")
+                self.logger.warning(
+                    "Waiting for fresh antenna positions to retry scan point %d/%d: %s", current, total, exc,
+                )
+            else:
+                break
+
         self._require_current_run(run_id)
-        telemetry = self._telemetry_snapshot()
         requested_offset_az = float(point.get("relative_az_deg", point.get("offset_az", 0.0)))
         requested_offset_el = float(point.get("relative_el_deg", point.get("offset_el", 0.0)))
         actual_offset_az = None
@@ -336,7 +357,7 @@ class ScanSession(QObject):
             actual_offset_el = float(actual_el) - float(theoretical_el_live)
             offset_error_el = float(actual_offset_el) - requested_offset_el
         self.logger.debug(
-            "[ScanPoint] idx=%d/%d target_az=%.3f target_el=%.3f theo_az=%.3f theo_el=%.3f offset_az=%.3f offset_el=%.3f actual_az=%s actual_el=%s set_az=%s set_el=%s actual_offset_az=%s actual_offset_el=%s offset_error_az=%s offset_error_el=%s phase=measure",
+            "[ScanPoint] idx=%d/%d target_az=%.3f target_el=%.3f theo_az=%.3f theo_el=%.3f offset_az=%.3f offset_el=%.3f actual_az=%s actual_el=%s set_az=%s set_el=%s actual_offset_az=%s actual_offset_el=%s offset_error_az=%s offset_error_el=%s phase=accepted_pose",
             current,
             total,
             az,
@@ -354,9 +375,6 @@ class ScanSession(QObject):
             offset_error_az,
             offset_error_el,
         )
-        self._require_current_run(run_id)
-        measurement = self.measure(config)
-        self._require_current_run(run_id)
         iq_evidence = None
         if isinstance(measurement, dict):
             iq_evidence = dict(measurement)

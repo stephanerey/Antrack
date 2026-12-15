@@ -72,6 +72,7 @@ class TrackingUiMixin:
         self._manual_control_mode = True
         self._manual_setpoint_mode = True
         self._manual_jog_state = {"az": None, "el": None}
+        self._manual_recovery_axes: set[str] = set()
 
         command_signal = getattr(getattr(self, "axis_client", None), "manual_command_finished", None)
         if command_signal is not None:
@@ -239,16 +240,24 @@ class TrackingUiMixin:
 
     def _refresh_manual_jog_buttons(self) -> None:
         enabled = bool(getattr(self, "_manual_control_mode", False))
+        manual_jog_state = getattr(self, "_manual_jog_state", {})
+        forced_axes = antenna_forced_return_axes(getattr(self, "axis_client", None))
         for name, axis, direction in _MANUAL_JOG_BUTTONS:
             button = getattr(self, name, None)
             if button is None:
                 continue
             reason = self._manual_jog_block_reason(axis, direction)
-            if reason and self._manual_jog_state.get(axis) == direction:
-                if axis.upper() in antenna_forced_return_axes(self.axis_client):
-                    self._manual_jog_state[axis] = None
-                else:
-                    self._stop_manual_jog(axis)
+            if manual_jog_state.get(axis) == direction:
+                forced = axis.upper() in forced_axes
+                if reason:
+                    # A firmware takeover may end an outward jog, but an
+                    # operator-owned jog still needs an explicit stop.
+                    if forced and axis not in self._manual_recovery_axes:
+                        manual_jog_state[axis] = None
+                    else:
+                        self._stop_manual_jog(axis)
+                elif forced:
+                    self._manual_recovery_axes.add(axis)
             button.setEnabled(enabled and reason is None)
             button.setToolTip(reason or "")
 
@@ -318,6 +327,7 @@ class TrackingUiMixin:
 
         self.stop_tracking_ui_timer()
         self._manual_jog_state = {"az": None, "el": None}
+        self._manual_recovery_axes = set()
 
         try:
             axis_client = getattr(self, "axis_client", None)
@@ -389,6 +399,8 @@ class TrackingUiMixin:
 
         try:
             self._manual_jog_state[axis] = direction
+            if axis.upper() in antenna_forced_return_axes(self.axis_client):
+                self._manual_recovery_axes.add(axis)
             self.axis_client.manual_jog_async(axis, direction, rate)
 
             if hasattr(self, "label_antenna_status"):
@@ -396,11 +408,14 @@ class TrackingUiMixin:
                 self.label_antenna_status.setStyleSheet(orange_label_color)
         except Exception as exc:
             self._manual_jog_state[axis] = None
+            self._manual_recovery_axes.discard(axis)
             self.logger.error(f"_start_manual_jog error: {exc}")
 
     def _stop_manual_jog(self, axis: str):
         if not getattr(self, "axis_client", None):
             return
+        if axis in getattr(self, "_manual_recovery_axes", ()):
+            self._manual_recovery_axes.remove(axis)
         try:
             if axis == "az" and self._manual_jog_state.get("az") is not None:
                 self._manual_jog_state["az"] = None

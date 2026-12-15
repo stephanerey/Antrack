@@ -3,6 +3,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from antrack.core.antenna.config import AxisDriverConnectionConfig
+from antrack.core.antenna.controller_qt import AntennaControllerQt
+from antrack.core.axis.axis_driver_backend import AxisDriverBackend
 from antrack.core.instruments.scan_measurement import ScanIQMeasurement
 from antrack.gui import scan_ui
 from antrack.gui.scan_ui import ScanUiMixin, _ScanPoseError
@@ -25,7 +28,7 @@ def _position(timestamp, sequence, *, azimuth=20.0, raw_timestamp=True):
     }
     if raw_timestamp:
         payload["position_sample_monotonic"] = timestamp
-    return SimpleNamespace(source="mock-axis", valid=True, measured_monotonic=timestamp, payload=payload)
+    return SimpleNamespace(source="AxisDriver", valid=True, measured_monotonic=timestamp, payload=payload)
 
 
 @pytest.fixture
@@ -39,11 +42,10 @@ def scan(monkeypatch):
         return {"antenna": matching[-1]} if matching else {}
 
     ui = ScanUiMixin()
-    ui.axis_client = SimpleNamespace(
-        backend_name="mock-axis",
+    ui.axis_client = AntennaControllerQt(
+        AxisDriverBackend(AxisDriverConnectionConfig()),
+        thread_manager=None,
         polling_intervals=(0.05, 1.0),
-        get_effective_axis_limits=lambda _settings: (None, None),
-        to_hardware_position=lambda az, el: (az, el),
     )
     ui._journal_position_controller = ui.axis_client
     ui.settings = {}
@@ -98,6 +100,24 @@ def test_settle_restarts_if_a_position_update_was_skipped(scan):
     assert pose["stable_samples"] == 2
 
 
+def test_retry_settles_using_only_positions_captured_after_failure(scan):
+    ui, config, point, clock, positions = scan
+    config["_scan_retry_not_before_monotonic_s"] = 100.07
+    clock.now = 100.07
+    positions.extend([
+        _position(100.02, 2),
+        _position(100.06, 3),
+        _position(100.10, 4),
+        _position(100.14, 5),
+    ])
+
+    pose = ui._scan_wait_for_settle(point, config, settle_s=0.03)
+
+    assert pose["stable_since_monotonic_s"] == 100.10
+    assert pose["sample_monotonic_s"] == 100.14
+    assert pose["move_applied_monotonic_s"] == 100.0
+
+
 @pytest.mark.parametrize("position", [_position(99.99, 1), _position(100.02, 2, raw_timestamp=False)])
 def test_pose_rejects_pre_move_or_status_only_timestamps(scan, position):
     ui, config, point, clock, positions = scan
@@ -125,7 +145,7 @@ def test_current_position_scan_uses_fresh_center_from_current_controller(
 ):
     ui, config, _, _, positions = scan
     if not current_controller:
-        ui._journal_position_controller = SimpleNamespace(backend_name="mock-axis")
+        ui._journal_position_controller = SimpleNamespace(backend_name=ui.axis_client.backend_name)
     positions.append(_position(timestamp, 1, azimuth=75.0))
     config.update(center_az_deg=5.0, center_el_deg=10.0, band_offset_hz=0.0, bandwidth_hz=25_000.0,
                   integration_s=0.25, metric="band_power")
@@ -199,6 +219,34 @@ def test_measurement_uses_frozen_settings_and_confirms_pose_after_iq(scan):
     assert evidence["pose_samples"] == 3
 
 
+@pytest.mark.parametrize(("az_tolerance", "el_tolerance", "az_error", "el_error"), [
+    (0.05, 0.05, 0.05000027228078352, 0.0),
+    (0.07, 0.05, 0.12, 0.08),
+    (0.05, 0.08, 0.08, 0.15),
+])
+def test_scan_doubles_each_configured_tolerance_only_during_measurement(
+    scan, az_tolerance, el_tolerance, az_error, el_error,
+):
+    ui, config, point, clock, positions = scan
+    config.update(pose_az_tolerance_deg=az_tolerance, pose_el_tolerance_deg=el_tolerance)
+
+    def acquire(_settings, *, not_before_monotonic, cancel_requested, validate_pose):
+        clock.now = 100.06
+        validate_pose()
+        return ScanIQMeasurement(1.25, 100.05, 100.06, 300, 3, "simulation_monotonic", -25.0, 1.25)
+
+    _prepare_measurement(scan, acquire)
+    sample = _position(100.06, 3, azimuth=20.0 - az_error)
+    sample.payload["el"] = 30.0 - el_error
+    positions.append(sample)
+    clock.now = 100.06
+
+    with pytest.raises(_ScanPoseError) as unstable:
+        ui._scan_read_pose(point, config)
+    assert unstable.value.code == "pose_unstable"
+    assert ui._scan_measure(config)["value"] == 1.25
+
+
 def test_unreachable_scan_point_reports_the_requested_position_and_local_limit_source(scan):
     ui, config, point, clock, positions = scan
     config["_scan_forbidden"] = ([(19.0, 21.0)], [])
@@ -214,7 +262,31 @@ def test_unreachable_scan_point_reports_the_requested_position_and_local_limit_s
     assert "Using local or default forbidden ranges" in str(blocked.value)
 
 
-@pytest.mark.parametrize(("middle", "failure"), [(20.0, None), (21.0, "pose_unstable"), (None, "pose_gap")])
+def test_scan_pose_uses_firmware_limits_from_the_real_controller_contract(scan, monkeypatch):
+    ui, config, point, clock, positions = scan
+    config["_scan_forbidden"] = ([(19.0, 21.0)], [])
+    snapshot = {
+        "connected": True,
+        "limits": {
+            "AZ": {"ccw_raw": 0, "cw_raw": 10000, "ccw_deg": 0.0, "cw_deg": 100.0, "endstop_raw": 1},
+            "EL": {"ccw_raw": 0, "cw_raw": 9000, "ccw_deg": 0.0, "cw_deg": 90.0, "endstop_raw": 1},
+            "measured_at": 100.0, "age_s": 0.02,
+        },
+    }
+    monkeypatch.setattr(ui.axis_client.backend, "get_parameter_snapshot", lambda: snapshot)
+    positions.append(_position(100.02, 1))
+    clock.now = 100.03
+
+    pose = ui._scan_read_pose({**point, "az": 20.03}, config)
+    assert abs(pose["az_error_deg"]) == pytest.approx(0.03)
+
+    with pytest.raises(_ScanPoseError) as blocked:
+        ui._scan_read_pose({**point, "az": 101.0}, config)
+    assert blocked.value.code == "pose_blocked"
+    assert "Using Axis travel limits" in str(blocked.value)
+
+
+@pytest.mark.parametrize(("middle", "failure"), [(20.075, None), (20.101, "pose_unstable"), (None, "pose_gap")])
 def test_scan_rechecks_intermediate_journal_positions_after_fft(scan, middle, failure):
     ui, config, _, clock, positions = scan
 
@@ -256,7 +328,7 @@ def test_measurement_is_discarded_if_antenna_telemetry_stops_before_iq_ends(scan
 
 
 @pytest.mark.parametrize(("next_position", "code"), [
-    (_position(100.06, 3, azimuth=21.0), "pose_unstable"),
+    (_position(100.06, 3, azimuth=20.101), "pose_unstable"),
     (_position(100.06, 4), "pose_gap"),
 ])
 def test_measurement_rejects_drift_or_unobserved_positions(scan, next_position, code):

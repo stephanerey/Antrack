@@ -94,6 +94,7 @@ class ScanIQCollector:
         self._first_block: BlockTiming | None = None
         self._last_block: BlockTiming | None = None
         self._receive_timed = settings.time_source in ESTIMATED_SCAN_CLOCKS
+        self._target_samples = None if self._receive_timed and settings.integration_s > 0 else settings.sample_count
         self._discard_samples = math.ceil(settings.sample_rate_hz * RECEIVE_GUARD_S)
 
     def fail(self, code: str, message: str) -> None:
@@ -105,12 +106,12 @@ class ScanIQCollector:
     def notify_packet_gap(self) -> None:
         with self._condition:
             # No FFT spans a gap while draining or once all IQ is in hand.
-            if 0 < self._received < self.settings.sample_count:
+            if self._received > 0 and self._received != self._target_samples:
                 self.fail("packet_gap", "SDRBridge UDP lost samples during the scan point.")
 
     def offer(self, block: IQRead) -> None:
         with self._condition:
-            if self._error is not None or self._received >= self.settings.sample_count:
+            if self._error is not None or self._received == self._target_samples:
                 return
             started = block.capture_started_monotonic
             ended = block.capture_ended_monotonic
@@ -147,7 +148,15 @@ class ScanIQCollector:
             if samples.ndim != 1 or samples.size == 0:
                 self.fail("invalid_samples", "The SDR delivered an invalid IQ block during the scan point.")
                 return
-            count = min(int(samples.size), self.settings.sample_count - self._received)
+            if (self._target_samples is None and self._started is not None
+                    and ended >= self._started + self.settings.integration_s):
+                # Include this block in a complete FFT even if a receive burst
+                # already supplied enough samples before the duration elapsed.
+                next_fft_boundary = (self._received // self.settings.fft_size + 1) * self.settings.fft_size
+                self._target_samples = max(self.settings.sample_count, next_fft_boundary)
+            count = int(samples.size)
+            if self._target_samples is not None:
+                count = min(count, self._target_samples - self._received)
             if self._pending_samples + count > _MAX_PENDING_SAMPLES:
                 self.fail("overflow", "The scan IQ buffer overflowed before the point could be measured.")
                 return
@@ -158,7 +167,7 @@ class ScanIQCollector:
             if self._started is None:
                 self._started = started
                 self._first_block = BlockTiming.from_block(block)
-            if self._received >= self.settings.sample_count:
+            if self._received == self._target_samples:
                 self._last_block = BlockTiming.from_block(block)
             self._ended = ended
             self._condition.notify()
@@ -186,7 +195,7 @@ class ScanIQCollector:
         windows_done = 0
         filled = 0
         next_check = 0.0
-        while windows_done < settings.fft_windows:
+        while True:
             now = time.monotonic()
             if now >= next_check:
                 check_point()
@@ -208,6 +217,9 @@ class ScanIQCollector:
                     windows_done += 1
                     filled = 0
                     check_point()
+            with self._condition:
+                if windows_done * settings.fft_size == self._target_samples:
+                    break
 
         with self._condition:
             if self._error is not None:
@@ -225,7 +237,7 @@ class ScanIQCollector:
             value=value,
             started_monotonic=started,
             ended_monotonic=ended,
-            sample_count=settings.sample_count,
+            sample_count=windows_done * settings.fft_size,
             fft_windows=windows_done,
             time_source=settings.time_source,
             band_power_db=band_power_db,
