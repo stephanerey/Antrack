@@ -56,11 +56,11 @@ from antrack.tracking.scan_results import ScanEtaEstimator
 from antrack.tracking.scan_session import ScanSession
 from antrack.tracking.scan_spiral import generate_spiral_points
 from antrack.utils.paths import get_logs_dir
+from antrack.utils.settings_schema import DEFAULT_SCAN_SETTLE_TIMEOUT_MARGIN_S, scan_settle_timeout_margin_s
 
 
 _POSE_POLL_S = 0.02
 _MOVE_DISPATCH_TIMEOUT_S = 10.0
-_SETTLE_TIMEOUT_MARGIN_S = 20.0
 _TARGET_MAX_AGE_S = 1.0
 _SCAN_INTEGRATION_TOLERANCE_FACTOR = 2.0
 _SCAN_REFINEMENT_PHASES = {"grid_el", "fine"}
@@ -578,6 +578,7 @@ class ScanUiMixin:
             "step_deg": self.scan_step_spin.value(),
             "radial_step_deg": self.scan_step_spin.value(),
             "settle_s": self.scan_settle_spin.value(),
+            "settle_timeout_margin_s": scan_settle_timeout_margin_s(getattr(self, "settings", {})),
             "integration_s": self._scan_noise_average_s(),
             "bandwidth_hz": sdr_settings["bandwidth_hz"],
             "band_offset_hz": sdr_settings["band_offset_hz"],
@@ -1756,7 +1757,8 @@ EL +1  o--o--o--o--o
 
     def _scan_wait_for_settle(self, point: dict, config: dict, settle_s: float = 0.2) -> dict:
         config["_scan_point"] = point
-        deadline = time.monotonic() + settle_s + _SETTLE_TIMEOUT_MARGIN_S
+        timeout_s = settle_s + config.get("settle_timeout_margin_s", DEFAULT_SCAN_SETTLE_TIMEOUT_MARGIN_S)
+        deadline = time.monotonic() + timeout_s
         retry_after = config.get("_scan_retry_not_before_monotonic_s")
         stable_since = None
         last_position_time = None
@@ -1798,7 +1800,7 @@ EL +1  o--o--o--o--o
                             "move_applied_monotonic_s": config["_scan_motion_applied_monotonic_s"],
                         }
             time.sleep(_POSE_POLL_S)
-        raise _ScanPoseError("settle_timeout", f"Scan point did not settle before timeout. {last_reason}")
+        raise _ScanPoseError("settle_timeout", f"Scan point did not settle within {timeout_s:g} s. {last_reason}")
 
     def _scan_telemetry_snapshot(self) -> dict:
         position = self.telemetry.latest("antenna")

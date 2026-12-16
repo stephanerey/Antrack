@@ -1,4 +1,19 @@
-from antrack.utils.settings_schema import get_setting_spec, pointing_server_settings, validate_settings
+import pytest
+
+from antrack.utils.settings_schema import get_setting_spec, pointing_server_settings, scan_settle_timeout_margin_s, validate_settings
+
+
+@pytest.mark.parametrize(("value", "effective", "valid"), [
+    (0, 0, True), (60.5, 60.5, True), (-1, 20, False), ("nan", 20, False), ("legacy", 20, False),
+])
+def test_scan_settling_margin_is_validated_and_has_a_legacy_default(value, effective, valid):
+    settings = {"Scan": {"settle_timeout_margin_s": value}}
+    field = ("SCAN", "SETTLE_TIMEOUT_MARGIN_S")
+
+    assert get_setting_spec(*field).activation == "immediate"
+    assert scan_settle_timeout_margin_s({}) == 20
+    assert scan_settle_timeout_margin_s(settings) == effective
+    assert (validate_settings(settings, [field]) == {}) == valid
 
 
 def test_case_insensitive_lookup_and_activation_for_runtime_settings():

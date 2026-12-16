@@ -12,7 +12,7 @@ from antrack.gui.flyby_precision_ui import FlybyPrecisionPage
 from antrack.gui.settings_ui import SettingsDialog
 from antrack.tracking.horizon import HORIZON_SECTION, HorizonFormatError, load_artificial_horizon
 from antrack.utils.settings_loader import SettingsSnapshot, open_settings_snapshot
-from antrack.utils.settings_schema import get_setting_spec
+from antrack.utils.settings_schema import SCAN_SECTION, get_setting_spec
 
 
 class SettingsUiMixin:
@@ -97,7 +97,11 @@ class SettingsUiMixin:
         connection_updates = {}
         for section, values in snapshot.settings.items():
             for key, value in values.items():
-                if (section.casefold(), key.casefold()) not in changed:
+                field = (section.casefold(), key.casefold())
+                if field not in changed:
+                    continue
+                if field == (SCAN_SECTION.casefold(), "settle_timeout_margin_s"):
+                    self.settings.setdefault(SCAN_SECTION, {})[field[1]] = value
                     continue
                 spec = get_setting_spec(section, key)
                 if spec is not None and spec.activation == "reconnect":

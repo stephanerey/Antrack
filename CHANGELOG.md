@@ -1,5 +1,9 @@
 # Antrack changelog
 
+## [2.2.6] — 2026-12-16
+
+- Make the scan settling timeout margin configurable for slower antenna drives. **Settings → Configuration file → SCAN → Settle timeout margin** defaults to 20 seconds and applies when the next scan starts. A settling error shows the total wait allowed for the point.
+
 ## [2.2.5] — 2026-12-15
 
 - Use **SDR → Noise avg.** for each scan point. After settling, discard buffered IQ, start a fresh average and finish only once the configured duration and minimum FFT window count are met.
@@ -81,6 +85,7 @@ Hardware validation remains open for AxisDriver retreat, automatic repositioning
 
 - First phase of the Python application refactor, covering paths, logging and threads.
 
+[2.2.6]: https://github.com/stephanerey/Antrack/compare/2.2.5...2.2.6
 [2.2.5]: https://github.com/stephanerey/Antrack/compare/2.2.4...2.2.5
 [2.2.4]: https://github.com/stephanerey/Antrack/compare/2.2.3...2.2.4
 [2.2.3]: https://github.com/stephanerey/Antrack/compare/2.2.2...2.2.3

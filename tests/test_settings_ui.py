@@ -11,6 +11,7 @@ from antrack.core.application_config import APPLICATION_SECTION, load_applicatio
 from antrack.core.time_config import TIME_SYNC_SECTION, load_time_settings
 from antrack.gui.favorites import FavoriteTargets
 from antrack.gui.flyby_precision_ui import FlybyPrecisionPage
+from antrack.gui.settings_integration import SettingsUiMixin
 from antrack.gui.settings_ui import SettingsDialog
 from antrack.gui.time_sync_ui import TimeSyncPage
 from antrack.tracking.horizons_precision import FlybyDiagnostics, FlybyTable, ObserverSite, PrecisionSample, PrecisionWindow
@@ -188,6 +189,30 @@ def test_unset_fields_only_appear_on_request_and_only_edited_fields_are_written(
     assert dialog.file_page.sections.currentItem().text() == "PERFORMANCE"
     dialog.apply_button.click()
     assert open_settings_snapshot(path).raw_settings["PERFORMANCE"] == {"MAX_WORKERS": "4"}
+
+
+def test_scan_settle_timeout_margin_applies_to_the_running_application(application, config):
+    path, qt = config
+    window = SettingsUiMixin()
+    window.settings = {}
+    dialog = SettingsDialog(open_settings_snapshot(path), qt_settings=qt)
+    dialog.file_saved.connect(window._on_configuration_saved)
+    try:
+        dialog.file_page.show_unset.setChecked(True)
+        _select(dialog.file_page, "SCAN")
+        margin = dialog.findChild(QLineEdit, "setting:SCAN/SETTLE_TIMEOUT_MARGIN_S")
+        margin.setText("-1")
+        assert not dialog._check_current()
+        assert not dialog.apply_button.isEnabled()
+        margin.setText("42.5")
+        assert dialog.apply_button.isEnabled()
+        dialog.apply_button.click()
+
+        assert dialog.status.text() == "Configuration saved."
+        assert open_settings_snapshot(path).settings["SCAN"]["settle_timeout_margin_s"] == 42.5
+        assert window.settings == {"SCAN": {"settle_timeout_margin_s": 42.5}}
+    finally:
+        dialog.close()
 
 
 def test_legacy_powermeter_section_is_hidden_and_preserved_on_unrelated_save(application, config):

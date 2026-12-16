@@ -1,4 +1,4 @@
-# Antrack 2.2.5 User Manual
+# Antrack 2.2.6 User Manual
 
 Antrack predicts where an astronomical target is, points an antenna through a compatible controller, and records the pointing and RF measurements. You can browse targets, preview passes, inspect saved sessions, and try the SDR displays with the antenna disconnected.
 
@@ -196,6 +196,8 @@ Open **Analyze Step…** to review a recording or reopen a timing CSV. Use two s
 2. Choose **GRID** for a two-dimensional raster. It follows the raster with an elevation cut at the peak azimuth. **Cross (experimental)** takes one cut per axis. Spiral and adaptive modes are also marked experimental in the application.
 3. Set the span, angular step and measurement band. Choose **Band power** or a supported experimental SNR metric. Begin with a span and step that cover the expected beam with enough physical samples on both sides of the maximum. Verify that the whole requested region is reachable.
 4. Set **Settle (s)** for the stable-position dwell. Set **Noise avg.** in the SDR tab for the measurement that follows. The scan uses the value shown when the scan starts for every point. Antrack clears the measurement buffer after settling, averages fresh IQ for at least that duration and needs at least three complete, non-overlapping FFT windows. If a position update arrives too late during acquisition, the same point gets one retry after a new settle period. A UDP packet loss also permits one new measurement window at the same position. The Scan tab shows the cause if the scan stops on an error.
+
+   For slower antennas, open **Tools → Settings → Configuration file → SCAN** and adjust **Settle timeout margin** (`SETTLE_TIMEOUT_MARGIN_S`). In an existing profile, enable **Show unset settings** to reveal the option if needed. Each scan uses the saved value when it starts. The maximum wait per point is the margin plus **Settle (s)**. With the default margin of **20 s** and a stable-position dwell of **0.20 s**, the maximum wait is **20.20 s**.
 5. Press **Start** in the Scan tab. The status shows **MOVING**, **SETTLING** or **ACQUISITION** as each point runs. Check **Last measurement** and the estimate for completion. Use **Pause**, **Resume** and **Stop** as needed. Uncheck **Repeat While Tracking** for a single pass through a tracking-relative scan. Use **Auto export CSV** only when you want automatic files from a sequence.
 
 If a scan fails, a red banner at the top of the Scan tab shows the cause and the repeat countdown stops. The banner stays visible until the next scan starts.

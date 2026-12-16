@@ -22,6 +22,8 @@ SettingKind = Literal["text", "bool", "int", "float", "enum", "ranges"]
 Activation = Literal["restart", "reconnect", "immediate"]
 FieldKey = tuple[str, str]
 POINTING_SERVER_SECTION = "POINTING_SERVER"
+SCAN_SECTION = "SCAN"
+DEFAULT_SCAN_SETTLE_TIMEOUT_MARGIN_S = 20.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -269,6 +271,12 @@ SETTINGS_SCHEMA: Mapping[str, Mapping[str, SettingSpec]] = {
                                       minimum=0, maximum=5, whole=True),
         "MIN_MOVE_DURATION": _seconds("Minimum move duration", "Minimum duration of a positioning movement."),
     },
+    SCAN_SECTION: {
+        "SETTLE_TIMEOUT_MARGIN_S": replace(_seconds(
+            "Settle timeout margin",
+            "Extra time per point to reach the scan position. The scan adds Settle (s). Default is 20 seconds.",
+        ), activation="immediate"),
+    },
     "TLE": {
         "REFRESH_HOURS": _num("Catalog refresh interval", "Age after which cached orbital elements are refreshed.", "h", 0),
         "DOWNLOAD_TIMEOUT_S": _seconds("Download timeout", "Time allowed to download an orbital element catalog."),
@@ -485,6 +493,19 @@ def _field_error(section: str, key: str, value: object, spec: SettingSpec) -> st
         except ValueError:
             return "Enter a numeric IPv4 or IPv6 address."
     return None
+
+
+def scan_settle_timeout_margin_s(settings: Mapping[str, Mapping[str, object]]) -> float:
+    options = settings.get(SCAN_SECTION)
+    if options is None:
+        options = next((values for section, values in settings.items() if section.upper() == SCAN_SECTION), {})
+    values = {key.upper(): value for key, value in options.items()}
+    default = DEFAULT_SCAN_SETTLE_TIMEOUT_MARGIN_S
+    try:
+        margin = float(_as_text(values.get("SETTLE_TIMEOUT_MARGIN_S", default)))
+    except ValueError:
+        return default
+    return margin if math.isfinite(margin) and margin >= 0 else default
 
 
 def pointing_server_settings(settings: Mapping[str, Mapping[str, object]]) -> PointingServerSettings:

@@ -12,6 +12,9 @@ MODE = axis_driver
 [SDR]
 SOURCE_MODE = simulation
 
+[SCAN]
+SETTLE_TIMEOUT_MARGIN_S = 20
+
 [APPLICATION]
 START_WITH_WINDOWS = false
 START_MINIMIZED = false

@@ -100,6 +100,21 @@ def test_settle_restarts_if_a_position_update_was_skipped(scan):
     assert pose["stable_samples"] == 2
 
 
+def test_extended_settle_margin_allows_a_slow_scan_point(scan):
+    ui, config, point, clock, positions = scan
+    positions.extend([_position(125.0 + index * 0.1, index + 1) for index in range(4)])
+
+    with pytest.raises(_ScanPoseError, match="within 20.2 s") as failure:
+        ui._scan_wait_for_settle(point, config, settle_s=0.2)
+    assert failure.value.code == "settle_timeout"
+
+    clock.now = 100.0
+    config["settle_timeout_margin_s"] = 30.0
+    pose = ui._scan_wait_for_settle(point, config, settle_s=0.2)
+    assert pose["stable_since_monotonic_s"] == 125.0
+    assert pose["sample_monotonic_s"] >= 125.2
+
+
 def test_retry_settles_using_only_positions_captured_after_failure(scan):
     ui, config, point, clock, positions = scan
     config["_scan_retry_not_before_monotonic_s"] = 100.07
