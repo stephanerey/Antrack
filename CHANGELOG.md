@@ -1,5 +1,12 @@
 # Antrack changelog
 
+## [2.2.7] — 2026-12-16
+
+- Retry temporary SDR read failures up to three times per scan point, with fresh IQ for every attempt. Mark a lost point in purple on the map, record its failure in exports, and continue scanning. Changes to the RF configuration still stop the scan.
+- Show the strongest measured sample and the fitted peak separately, with fitted curves on the AZ and EL profiles. Toggle **Interpolate map** between repeated scans to switch **Theoretical Error** between measured peaks and fitted peaks where available.
+- Show separate measured AZ and EL widths at −3 dB. For a qualified solar fit, also show the corrected beam widths along both axes on the sky and the solar diameter used.
+- Show the observer-relative radial velocity and the total one-way downlink Doppler factor in **Selected Target**, with separate planet and orbital contributions when available.
+
 ## [2.2.6] — 2026-12-16
 
 - Make the scan settling timeout margin configurable for slower antenna drives. **Settings → Configuration file → SCAN → Settle timeout margin** defaults to 20 seconds and applies when the next scan starts. A settling error shows the total wait allowed for the point.
@@ -85,6 +92,7 @@ Hardware validation remains open for AxisDriver retreat, automatic repositioning
 
 - First phase of the Python application refactor, covering paths, logging and threads.
 
+[2.2.7]: https://github.com/stephanerey/Antrack/compare/2.2.6...2.2.7
 [2.2.6]: https://github.com/stephanerey/Antrack/compare/2.2.5...2.2.6
 [2.2.5]: https://github.com/stephanerey/Antrack/compare/2.2.4...2.2.5
 [2.2.4]: https://github.com/stephanerey/Antrack/compare/2.2.3...2.2.4

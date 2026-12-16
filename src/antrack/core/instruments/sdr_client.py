@@ -955,14 +955,18 @@ class SdrClient(QObject):
             "stream_id", "epoch", "rf_revision", "sample_rate_hz", "center_frequency_hz",
         ))
         changed = new_rf != old_rf
+        replay_changed = previous.get("replay") != block.replay
         resumed = self._udp_status != "receiving"
-        reset = changed or resumed or block.discontinuity
+        reset = changed or replay_changed or resumed or block.discontinuity
         with self._state_lock:
             if reset:
                 # A transport gap invalidates the current FFT, but does not
                 # change the RF settings of later points in the same scan.
                 self._reset_acquisition_locked(
-                    packet_gap=not (changed or resumed) and block.change_reason == "sample_gap",
+                    packet_gap=not (changed or replay_changed) and (
+                        block.change_reason in {"sample_gap", "source_discontinuity"}
+                        or (resumed and block.change_reason is None)
+                    ),
                 )
             if changed:
                 self.sample_rate = float(block.sample_rate_hz)
@@ -994,7 +998,7 @@ class SdrClient(QObject):
         if reset:
             self.data_reset.emit()
         self._cache_iq_block(block.samples)
-        if changed or resumed or previous.get("replay") != block.replay:
+        if changed or resumed or replay_changed:
             self._emit_settings_changed()
 
     def _check_udp_interruption(self, now: float) -> None:
@@ -1003,7 +1007,8 @@ class SdrClient(QObject):
         last_received = self._udp_metadata.get("received_monotonic")
         if last_received is not None and now - last_received >= _LIVE_IQ_MAX_AGE_S:
             self._udp_status = "interrupted"
-            self._reset_acquisition()
+            self._fail_scan_point("source_timeout", "SDRBridge stopped providing IQ during the scan point.")
+            self._reset_acquisition(keep_scan_settings=True)
             self._emit_status("SDRBridge UDP interrupted. Waiting for new IQ samples.")
             self._emit_settings_changed()
 
@@ -1241,21 +1246,21 @@ class SdrClient(QObject):
         with self._state_lock:
             has_iq = self._latest_iq is not None
         if has_iq:
-            self._reset_acquisition()
+            self._reset_acquisition(keep_scan_settings=True)
 
-    def _reset_acquisition(self) -> None:
+    def _reset_acquisition(self, *, keep_scan_settings: bool = False) -> None:
         with self._state_lock:
-            self._reset_acquisition_locked()
+            self._reset_acquisition_locked(keep_scan_settings=keep_scan_settings)
         self.data_reset.emit()
 
-    def _reset_acquisition_locked(self, *, packet_gap: bool = False) -> None:
+    def _reset_acquisition_locked(self, *, packet_gap: bool = False, keep_scan_settings: bool = False) -> None:
         if self._scan_point is not None:
             if packet_gap:
                 self._scan_point.notify_packet_gap()
-            else:
+            elif not keep_scan_settings:
                 self._scan_point.fail("stream_changed", "The SDR stream changed during the scan point.")
         self._data_generation += 1
-        if not packet_gap:
+        if not (packet_gap or keep_scan_settings):
             self._scan_generation += 1
         self._latest_iq = None
         self._latest_timestamp = 0.0
@@ -1796,20 +1801,20 @@ class SdrClient(QObject):
             "udp_metadata": metadata,
         }
 
-    def _scan_timing(self) -> tuple[str | None, str]:
+    def _scan_timing(self, *, require_live_iq: bool = True) -> tuple[str | None, str]:
         if self.source_mode == "simulation":
             return SIMULATION_CLOCK, ""
         if self.source_mode == "sdrbridge_udp":
             received = self._udp_metadata.get("received_monotonic")
-            if (self._udp_status != "receiving" or received is None
-                    or time.monotonic() - received >= _LIVE_IQ_MAX_AGE_S):
+            if require_live_iq and (self._udp_status != "receiving" or received is None
+                                   or time.monotonic() - received >= _LIVE_IQ_MAX_AGE_S):
                 return None, "Waiting for live SDRBridge UDP samples. Check the sender and UDP settings."
             if self._udp_metadata.get("replay"):
                 return None, "SDRBridge is replaying recorded IQ. Switch to live input before scanning."
             return UDP_RECEIVE_CLOCK, ""
         if self.mode != "hardware":
             return None, "Soapy direct has no active receiver. Connect a radio or select Simulation."
-        if self._latest_iq is None or time.monotonic() - self._latest_timestamp >= _LIVE_IQ_MAX_AGE_S:
+        if require_live_iq and (self._latest_iq is None or time.monotonic() - self._latest_timestamp >= _LIVE_IQ_MAX_AGE_S):
             return None, "Waiting for live samples from the Soapy receiver."
         return SOAPY_READ_CLOCK, ""
 
@@ -1918,7 +1923,7 @@ class SdrClient(QObject):
     def _check_scan_generation(self, settings: ScanMeasurementSettings) -> None:
         if not self.running:
             raise ScanAcquisitionError("stream_stopped", "Start the SDR before taking a scan measurement.")
-        clock, reason = self._scan_timing()
+        clock, reason = self._scan_timing(require_live_iq=False)
         if settings.generation != self._scan_generation or clock != settings.time_source:
             raise ScanAcquisitionError("stream_changed", reason or "The SDR source or RF setup changed during the scan.")
 
@@ -1965,19 +1970,7 @@ class SdrClient(QObject):
             point = ScanIQCollector(settings, time.monotonic())
             self._scan_point = point
         try:
-            try:
-                measurement = point.integrate(check_point)
-            except ScanAcquisitionError as exc:
-                if exc.code != "packet_gap" or settings.time_source != UDP_RECEIVE_CLOCK:
-                    raise
-                # One complete retry at the same verified pose. Never splice
-                # samples across a gap or retry a retune, stop or source change.
-                check_point()
-                with self._state_lock:
-                    self._check_scan_generation(settings)
-                    point = ScanIQCollector(settings, time.monotonic())
-                    self._scan_point = point
-                measurement = point.integrate(check_point)
+            measurement = point.integrate(check_point)
             self.validate_scan_measurement(settings)
             check_point()
             return measurement

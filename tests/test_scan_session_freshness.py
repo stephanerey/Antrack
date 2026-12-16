@@ -5,6 +5,8 @@ import pytest
 from PyQt5.QtCore import QObject
 from PyQt5.QtWidgets import QApplication
 
+from antrack.core.instruments.scan_measurement import ScanAcquisitionError
+from antrack.tracking.scan_results import scan_result_points
 from antrack.tracking.scan_session import ScanSession
 
 
@@ -101,6 +103,70 @@ def test_settle_failure_does_not_start_iq_integration(scan_config):
     assert [event["stage"] for event in progress] == ["move", "settle"]
     assert session.latest_result is None
     assert session.latest_failure == {"code": "timeout", "message": "No fresh stable antenna pose"}
+
+
+def test_scan_retries_each_sdr_read_up_to_three_times_and_finishes_around_a_lost_point(scan_config):
+    attempts = {}
+    moves = []
+    settles = []
+
+    def move(*, point, config):
+        moves.append(config["_progress_current"])
+
+    def settle(*, point, config, settle_s):
+        index = config["_progress_current"]
+        settles.append(index)
+        assert ("_scan_retry_not_before_monotonic_s" in config) == (index in attempts)
+
+    def measure(config):
+        index = config["_progress_current"]
+        attempts[index] = attempts.get(index, 0) + 1
+        if index == 2 or index == 1 and attempts[index] < 3:
+            raise ScanAcquisitionError("source_timeout", "No IQ data")
+        return -80.0 + index
+
+    session = ScanSession(move_to=move, wait_for_settle=settle, measure=measure)
+    session._run(scan_config)
+    result = session.latest_result
+
+    assert session.latest_failure is None
+    assert moves == list(range(1, 8))
+    assert attempts == {1: 3, 2: 3, 3: 1, 4: 1, 5: 1, 6: 1, 7: 1}
+    assert settles == [1, 1, 1, 2, 2, 2, 3, 4, 5, 6, 7]
+    assert result["samples"][0]["attempts"] == 3
+    assert result["samples"][1]["point_index"] == 3
+    lost, = result["lost_points"]
+    assert lost["point_index"] == 2 and lost["value"] is None
+    assert lost["failure"] == {"code": "source_timeout", "message": "No IQ data"}
+    assert scan_result_points(result)[1] == lost
+
+
+@pytest.mark.parametrize("strategy", ["grid", "cross", "adaptive", "spiral"])
+def test_scan_with_all_iq_points_lost_completes_without_a_peak(scan_config, strategy):
+    def measure(_config):
+        raise ScanAcquisitionError("overflow", "No usable samples")
+
+    session = ScanSession(measure=measure)
+    session._run({**scan_config, "strategy": strategy, "fine_step_deg": 0.2})
+    result = session.latest_result
+
+    assert session.latest_failure is None
+    assert result["samples"] == [] and result["lost_points"]
+    assert all(point["attempts"] == 3 for point in result["lost_points"])
+    assert result["peak_estimate"] is None and not result["error_trace"]
+
+
+def test_rf_change_during_a_read_retry_still_fails_the_scan(scan_config):
+    errors = iter(["source_timeout", "stream_changed"])
+
+    def measure(_config):
+        raise ScanAcquisitionError(next(errors), "SDR failure")
+
+    session = ScanSession(measure=measure)
+    session._run(scan_config)
+
+    assert session.latest_result is None
+    assert session.latest_failure["code"] == "stream_changed"
 
 
 @pytest.mark.parametrize("error_code", ["timeout", "overflow", "gap"])

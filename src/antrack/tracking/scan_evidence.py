@@ -80,6 +80,9 @@ def scan_point_record(sample: dict, *, scan_id: str | None, index: int, metric: 
         "requested_metric": metric,
         "unit": unit,
         "value": signal,
+        "status": sample.get("status", "measured"),
+        "attempts": sample.get("attempts", 1),
+        "failure": sample.get("failure"),
         "target_az_deg": _number(sample.get("az")),
         "target_el_deg": _number(sample.get("el")),
         "pre_measurement_actual_az_deg": _number(sample.get("actual_az")),
@@ -112,6 +115,7 @@ def scan_result_record(
     result: dict, *, scan_id: str | None, context: dict, metric: str, unit: str,
 ) -> dict:
     samples = result.get("samples") or ()
+    lost_count = len(result.get("lost_points") or ())
     sources = set()
     qualified_count = valid_iq_samples = 0
     for index, sample in enumerate(samples, 1):
@@ -121,7 +125,7 @@ def scan_result_record(
         if point["qualified_iq"]:
             qualified_count += 1
             valid_iq_samples += point["valid_iq_samples"]
-    qualified = bool(samples) and len(sources) == 1 and qualified_count == len(samples)
+    qualified = bool(samples) and not lost_count and len(sources) == 1 and qualified_count == len(samples)
     peak = result.get("peak_estimate") or {}
     summary = {
         "scan_id": scan_id,
@@ -131,6 +135,7 @@ def scan_result_record(
         "requested_metric": metric,
         "unit": unit,
         "sample_count": len(samples),
+        "lost_count": lost_count,
         "qualified_iq": qualified,
         "iq_time_source": next(iter(sources), None) if len(sources) == 1 else None,
         "valid_iq_samples": valid_iq_samples if qualified else None,

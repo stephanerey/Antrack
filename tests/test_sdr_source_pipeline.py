@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import asdict, replace
 import socket
 import struct
 from time import monotonic, sleep
@@ -13,6 +13,7 @@ from antrack.core.instruments import sdr_client
 from antrack.core.instruments.iq_sources import UDP_RECEIVE_CLOCK
 from antrack.core.instruments.scan_measurement import ScanAcquisitionError
 from antrack.core.instruments.sdrbridge_udp import SDBUIQBlock, SDBUSampleFormat, SDBUTimeDomain
+from antrack.tracking.scan_session import ScanSession
 
 
 @pytest.fixture
@@ -136,6 +137,22 @@ def test_scan_requires_live_udp_and_distinguishes_replay_and_retuning(no_soapy_a
         client.freeze_scan_measurement(**params)
 
 
+def test_udp_interruption_preserves_frozen_scan_until_a_real_reconfiguration(no_soapy_access, monkeypatch):
+    client = _udp_client()
+    monkeypatch.setattr(type(client), "running", property(lambda _self: True))
+    block = _remote_block()
+    client._accept_udp_block(block)
+    settings = client.freeze_scan_measurement(bandwidth_hz=25_000, band_offset_hz=0, integration_s=0, metric="band_power")
+
+    client._check_udp_interruption(monotonic() + 1)
+    client.validate_scan_measurement(settings)
+    client._accept_udp_block(replace(block, sequence=4, first_sample_index=2048))
+    client.validate_scan_measurement(settings)
+    client._accept_udp_block(replace(block, replay=True))
+    with pytest.raises(ScanAcquisitionError, match="replaying"):
+        client.validate_scan_measurement(settings)
+
+
 def test_live_udp_scan_integrates_new_iq_and_retries_one_lost_packet(no_soapy_access, monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     app = QApplication.instance() or QApplication([])
@@ -169,11 +186,19 @@ def test_live_udp_scan_integrates_new_iq_and_retries_one_lost_packet(no_soapy_ac
                 bandwidth_hz=25_000, band_offset_hz=0, integration_s=0.05, metric="band_power",
             )
             assert settings.time_source == UDP_RECEIVE_CLOCK
+
+            def acquire(config):
+                return asdict(client.measure_scan_point(
+                    settings, not_before_monotonic=config["_scan_settled_monotonic_s"],
+                    cancel_requested=lambda: False,
+                ))
+
+            session = ScanSession(measure=acquire)
             values = []
             for amplitude in (0.25, 0.5):
                 settled = monotonic()
                 measurement = worker.submit(
-                    client.measure_scan_point, settings, not_before_monotonic=settled, cancel_requested=lambda: False,
+                    session._measure_point, {"az": 0.0, "el": 0.0}, {"settle_s": 0},
                 )
                 inject_loss = not values
                 while not measurement.done() and monotonic() - settled < 3:
@@ -182,12 +207,14 @@ def test_live_udp_scan_integrates_new_iq_and_retries_one_lost_packet(no_soapy_ac
                         sequence += 1
                         inject_loss = False
                     send(0.9 if inject_loss else amplitude)
-                result = measurement.result(timeout=2)
-                assert result.started_monotonic >= settled + 0.1
-                assert result.ended_monotonic >= result.started_monotonic + settings.integration_s
-                assert result.sample_count >= settings.sample_count
-                assert result.sample_count == result.fft_windows * settings.fft_size
-                values.append(result.value)
+                sample = measurement.result(timeout=2)
+                assert sample.get("attempts", 1) == (1 if values else 2)
+                result = sample["iq_evidence"]
+                assert result["started_monotonic"] >= settled + 0.1
+                assert result["ended_monotonic"] >= result["started_monotonic"] + settings.integration_s
+                assert result["sample_count"] >= settings.sample_count
+                assert result["sample_count"] == result["fft_windows"] * settings.fft_size
+                values.append(sample["value"])
             assert client.snapshot_state()["udp_stats"]["lost_packets"] == 1
             assert values[1] - values[0] == pytest.approx(6.0206, abs=0.01)
     finally:

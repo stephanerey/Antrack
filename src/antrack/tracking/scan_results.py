@@ -70,7 +70,7 @@ class ScanEtaEstimator:
 
 def make_scan_sample(
     point: dict,
-    value: float,
+    value: float | None,
     *,
     theoretical_az_deg: float,
     theoretical_el_deg: float,
@@ -89,7 +89,7 @@ def make_scan_sample(
         {
             "az": az,
             "el": el,
-            "value": float(value),
+            "value": None if value is None else float(value),
             "timestamp": float(time.time() if timestamp is None else timestamp),
             "phase": point.get("phase", "main"),
             "axis": point.get("axis"),
@@ -148,30 +148,36 @@ def make_scan_result(
     peak_estimate: dict | None = None,
 ) -> dict:
     """Build the common scan result while preserving legacy keys."""
-    sample_list = list(samples)
-    if best_point is None:
+    points = list(samples)
+    sample_list = [point for point in points if point.get("value") is not None]
+    if best_point is None and sample_list:
         best_point = max(sample_list, key=lambda point: float(point["value"]))
-    if peak_estimate is None:
+    if peak_estimate is None and best_point is not None:
         peak_estimate = make_peak_estimate(
             best_point,
             theoretical_az_deg=best_point.get("theoretical_az", center_az_deg),
             theoretical_el_deg=best_point.get("theoretical_el", center_el_deg),
         )
 
-    az_offset = float(peak_estimate["az_error_deg"])
-    el_offset = float(peak_estimate["el_error_deg"])
     return {
         "strategy": str(strategy),
         "samples": sample_list,
+        "lost_points": [point for point in points if point.get("status") == "lost"],
         "best_point": best_point,
         "peak_estimate": peak_estimate,
         "estimated_peak": peak_estimate,
         "center_az_deg": float(center_az_deg),
         "center_el_deg": float(center_el_deg),
-        "az_offset_deg": az_offset,
-        "el_offset_deg": el_offset,
-        "error_trace": [peak_estimate],
+        "az_offset_deg": float(peak_estimate["az_error_deg"]) if peak_estimate else None,
+        "el_offset_deg": float(peak_estimate["el_error_deg"]) if peak_estimate else None,
+        "error_trace": [peak_estimate] if peak_estimate else [],
     }
+
+
+def scan_result_points(result: dict) -> list[dict]:
+    """Return all completed positions in scan order, including points lost to the SDR."""
+    points = [*(result.get("samples") or ()), *(result.get("lost_points") or ())]
+    return sorted(points, key=lambda point: point.get("point_index", 0))
 
 
 def scan_error_series(error_trace: Iterable[dict]) -> dict[str, list[float]]:

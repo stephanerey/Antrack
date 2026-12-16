@@ -4,12 +4,13 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from PyQt5.QtWidgets import QApplication, QLabel, QWidget
+from PyQt5.QtWidgets import QApplication, QGroupBox, QLabel, QPushButton, QWidget
 from skyfield.api import load
 
 from antrack.gui.calibration_ui import CalibrationUiMixin, _PreviewInputs
 from antrack.gui.tracking_ui import TrackingUiMixin
 from antrack.tracking import ephemeris_service
+from antrack.tracking.doppler import doppler_payload
 from antrack.tracking.ephemeris_service import EphemerisService
 from antrack.tracking.horizons import _datetime_to_jd
 from antrack.tracking.pass_predictions import PassWindow
@@ -24,6 +25,42 @@ UTC = timezone.utc
 def qt_application(monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     return QApplication.instance() or QApplication([])
+
+
+def test_selected_target_shows_three_doppler_factors_and_signed_radial_velocity(qt_application):
+    class TargetPanel(QGroupBox, TrackingUiMixin):
+        pass
+
+    panel = TargetPanel()
+    panel.groupBox_SelectedTarget = panel
+    panel.pushButton_antenna_track = QPushButton(panel)
+    panel._setup_selected_target_groupbox()
+
+    when = datetime(2026, 12, 16, tzinfo=UTC)
+    terms = doppler_payload(when, -24.0, is_spacecraft=True, primary_name="Mars",
+                            planet_rate_km_s=-19.0, spacecraft_rate_km_s=-5.0)
+    try:
+        panel._update_doppler_details({"object_type": "Spacecraft", "doppler": terms})
+        assert [title.text() for title, _ in panel._spacecraft_doppler_rows] == ["Observer – Planet", "Spacecraft – Planet"]
+        assert all(not value.isHidden() for _, value in panel._spacecraft_doppler_rows)
+        assert panel.target_doppler_title.text() == "Observer – Spacecraft"
+        assert panel.target_doppler_label.text() == format(terms["factor"], ".10f")
+        assert panel.target_doppler_planet_label.text() == format(terms["planet"]["factor"], ".10f")
+        assert panel.target_doppler_probe_label.text() == format(terms["spacecraft"]["factor"], ".10f")
+        assert panel.target_radial_velocity_label.text() == "-24.000000 km/s"
+
+        total_only = doppler_payload(when, 2.5, is_spacecraft=True)
+        panel._update_doppler_details({"object_type": "Spacecraft", "doppler": total_only})
+        assert panel.target_radial_velocity_label.text() == "+2.500000 km/s"
+        assert panel.target_doppler_planet_label.text() == "—"
+        assert panel.target_doppler_probe_label.text() == "—"
+
+        panel._update_doppler_details({"object_type": "Star"})
+        assert all(value.isHidden() for _, value in panel._spacecraft_doppler_rows)
+        assert panel.target_doppler_title.text() == "Doppler factor"
+        assert panel.target_radial_velocity_label.text() == "—"
+    finally:
+        panel.close()
 
 
 @pytest.fixture

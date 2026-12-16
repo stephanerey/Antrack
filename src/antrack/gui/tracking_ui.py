@@ -825,21 +825,27 @@ class TrackingUiMixin:
         add_row(11, "LOS", "target_los_label")
         add_row(12, "Max EL", "target_max_el_label")
         add_row(13, "Max EL @", "target_max_el_time_label")
-        add_row(14, "Doppler factor", "target_doppler_label")
-        self._spacecraft_detail_rows = (
-            add_row(15, "Planet term", "target_doppler_planet_label"),
-            add_row(16, "Probe term", "target_doppler_probe_label"),
-            add_row(17, "Occultation", "target_occultation_label"),
-            add_row(18, "Next transition", "target_occultation_event_label"),
-            add_row(19, "Trajectory", "target_trajectory_label"),
+        self._spacecraft_doppler_rows = (
+            add_row(14, "Observer – Planet", "target_doppler_planet_label"),
+            add_row(15, "Spacecraft – Planet", "target_doppler_probe_label"),
         )
-        for name, value in self._spacecraft_detail_rows:
+        self.target_doppler_title, _ = add_row(16, "Doppler factor", "target_doppler_label")
+        add_row(17, "Radial velocity", "target_radial_velocity_label")
+        self._spacecraft_detail_rows = (
+            add_row(18, "Occultation", "target_occultation_label"),
+            add_row(19, "Next transition", "target_occultation_event_label"),
+            add_row(20, "Trajectory", "target_trajectory_label"),
+        )
+        for name, value in (*self._spacecraft_doppler_rows, *self._spacecraft_detail_rows):
             name.hide()
             value.hide()
             value.setWordWrap(True)
 
+        for title, _ in self._spacecraft_doppler_rows:
+            title.setWordWrap(True)
+        self.target_doppler_title.setWordWrap(True)
         self.target_max_el_time_label.setWordWrap(True)
-        layout.setRowStretch(20, 1)
+        layout.setRowStretch(21, 1)
         self._selected_target_info_panel = panel
         install_selected_target_layout(group, self.label_tracked_object, self.pushButton_antenna_track, panel)
         return True
@@ -888,11 +894,13 @@ class TrackingUiMixin:
 
             def add_row(title: str, attr_name: str):
                 nonlocal row
-                grid.addWidget(QLabel(title), row, 0)
+                title_label = QLabel(title)
+                grid.addWidget(title_label, row, 0)
                 value = QLabel("-")
                 setattr(self, attr_name, value)
                 grid.addWidget(value, row, 1)
                 row += 1
+                return title_label, value
 
             add_row("Azimuth:", "azimuth_label")
             add_row("Elevation:", "elevation_label")
@@ -908,7 +916,15 @@ class TrackingUiMixin:
             add_row("Max EL:", "target_max_el_label")
             add_row("Max EL @ (UTC):", "target_max_el_time_label")
             add_row("EL NOW:", "target_el_now_label")
-            add_row("Doppler factor:", "target_doppler_label")
+            self._spacecraft_doppler_rows = (
+                add_row("Observer – Planet", "target_doppler_planet_label"),
+                add_row("Spacecraft – Planet", "target_doppler_probe_label"),
+            )
+            for title, value in self._spacecraft_doppler_rows:
+                title.hide()
+                value.hide()
+            self.target_doppler_title, _ = add_row("Doppler factor", "target_doppler_label")
+            add_row("Radial velocity", "target_radial_velocity_label")
 
             layout.addLayout(grid)
 
@@ -1066,6 +1082,13 @@ class TrackingUiMixin:
 
     def _update_doppler_details(self, payload: dict) -> None:
         doppler = payload.get("doppler") or {}
+        spacecraft = payload.get("object_type") == "Spacecraft"
+        if hasattr(self, "target_doppler_title"):
+            self.target_doppler_title.setText("Observer – Spacecraft" if spacecraft else "Doppler factor")
+        for title, value in getattr(self, "_spacecraft_doppler_rows", ()):
+            title.setVisible(spacecraft)
+            value.setVisible(spacecraft)
+
         rows = (
             ("target_doppler_label", doppler),
             ("target_doppler_planet_label", doppler.get("planet") or {}),
@@ -1086,7 +1109,21 @@ class TrackingUiMixin:
             radial = term.get("radial_velocity_km_s")
             if isinstance(radial, (int, float)) and isfinite(radial):
                 detail.insert(0, f"{radial:+.6f} km/s (positive away)")
+            detail.insert(0, "One-way Doppler factor. Multiply it by the transmit frequency to estimate the received frequency."
+                          if attr == "target_doppler_label" else "Doppler contribution along the observer–spacecraft line of sight.")
             label.setToolTip("\n".join(detail))
+
+        radial_label = getattr(self, "target_radial_velocity_label", None)
+        if radial_label is not None:
+            radial = doppler.get("radial_velocity_km_s")
+            if isinstance(radial, (int, float)) and isfinite(radial):
+                radial_label.setText(f"{radial:+.6f} km/s")
+                detail = ["Rate of change of the observer-to-target distance. Positive means moving away."]
+                detail.extend(value for value in (doppler.get("source"), doppler.get("sample_utc")) if value)
+                radial_label.setToolTip("\n".join(detail))
+            else:
+                radial_label.setText("—")
+                radial_label.setToolTip(_DOPPLER_DETAILS.get(doppler.get("reason"), "Radial velocity unavailable."))
 
     def ui_update_tracked_display(self, payload: dict):
         """

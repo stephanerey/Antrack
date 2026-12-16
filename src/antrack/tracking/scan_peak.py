@@ -26,6 +26,10 @@ def _rounded_key(value: float) -> float:
     return round(float(value), 9)
 
 
+def _sample_value(sample: dict) -> float:
+    return _finite_float(sample.get("value"), float("-inf"))
+
+
 def project_peak_profile(samples: Iterable[dict], axis: str) -> tuple[list[float], list[float]]:
     """Project a scan onto one axis by retaining the strongest value per coordinate."""
     if axis not in {"az", "el"}:
@@ -106,9 +110,20 @@ def parabolic_profile_peak(coordinates: Iterable[float], values: Iterable[float]
             "interpolation_used": True,
             "confidence": _fit_confidence(residual, tolerance),
             "fit_quality": _fit_quality(None, local_x.size, residual),
+            "profile_fit": _profile_fit(xs[local_start:local_stop], grid_position, scale, (a, b, c + grid_value)),
         }
     )
     return result
+
+
+def _profile_fit(coordinates, origin: float, scale: float, coefficients) -> dict:
+    return {"bounds": (float(coordinates[0]), float(coordinates[-1])), "origin": float(origin),
+            "scale": float(scale), "coefficients": tuple(float(value) for value in coefficients)}
+
+
+def evaluate_profile_fit(fit: dict, coordinates) -> np.ndarray:
+    normalized = (np.asarray(coordinates, dtype=float) - fit["origin"]) / fit["scale"]
+    return np.polyval(fit["coefficients"], normalized)
 
 
 def _fit_quality(reason: str | None, sample_count: int, residual: float | None = None) -> dict:
@@ -232,24 +247,26 @@ def beam_width_at_minus_db(
     return {"level_db": level, "left_deg": left, "right_deg": right, "width_deg": right - left}
 
 
-def _corner_map(samples: Iterable[dict]) -> dict[tuple[float, float], dict]:
+def _corner_map(samples: Iterable[dict], *, preserve_missing: bool = False) -> dict[tuple[float, float], dict]:
     points = {}
     for sample in samples:
         az = _finite_float(sample.get("az"), float("nan"))
         el = _finite_float(sample.get("el"), float("nan"))
-        value = _finite_float(sample.get("value"), float("nan"))
-        if not (math.isfinite(az) and math.isfinite(el) and math.isfinite(value)):
+        value = _sample_value(sample)
+        if not (math.isfinite(az) and math.isfinite(el) and (preserve_missing or math.isfinite(value))):
             continue
         key = (_rounded_key(az), _rounded_key(el))
-        if key not in points or value > _finite_float(points[key].get("value"), float("-inf")):
+        if key not in points or value > _sample_value(points[key]):
             points[key] = sample
     return points
 
 
-def _analysis_points(samples: Iterable[dict], relative: bool) -> dict[tuple[float, float], dict]:
+def _analysis_points(
+    samples: Iterable[dict], relative: bool, *, preserve_missing: bool = False,
+) -> dict[tuple[float, float], dict]:
     if not relative:
-        return _corner_map(samples)
-    return _corner_map(
+        return _corner_map(samples, preserve_missing=preserve_missing)
+    points = (
         {
             **sample,
             "az": sample.get("relative_az_deg", sample.get("offset_az")),
@@ -257,6 +274,7 @@ def _analysis_points(samples: Iterable[dict], relative: bool) -> dict[tuple[floa
         }
         for sample in samples
     )
+    return _corner_map(points, preserve_missing=preserve_missing)
 
 
 def _absolute_peak(az: float, el: float, value: float, reference: dict, relative: bool) -> dict:
@@ -304,6 +322,8 @@ def _peak_on_cut(points: dict[tuple[float, float], dict], axis: str) -> dict | N
     if not points or len({coordinate[fixed] for coordinate in points}) != 1:
         return None
     ordered = sorted(points, key=lambda coordinate: coordinate[varying])
+    if any(not math.isfinite(_sample_value(points[coordinate])) for coordinate in ordered):
+        return None
     return parabolic_profile_peak(
         (coordinate[varying] for coordinate in ordered),
         (points[coordinate]["value"] for coordinate in ordered),
@@ -314,18 +334,18 @@ def estimate_cut_peak(samples: Iterable[dict], axis: str, *, relative: bool = Fa
     """Fit a single measured cut in its command frame."""
     if axis not in {"az", "el"}:
         raise ValueError(f"Unsupported scan profile axis: {axis}")
-    return _peak_on_cut(_analysis_points(samples, relative), axis)
+    return _peak_on_cut(_analysis_points(samples, relative, preserve_missing=True), axis)
 
 
 def estimate_cross_peak(
     az_samples: Iterable[dict], el_samples: Iterable[dict], *, relative: bool = False,
 ) -> dict | None:
     """Estimate a beam maximum only from two measured one-dimensional profiles."""
-    az_points = _analysis_points(az_samples, relative)
-    el_points = _analysis_points(el_samples, relative)
-    if not az_points and not el_points:
+    az_points = _analysis_points(az_samples, relative, preserve_missing=True)
+    el_points = _analysis_points(el_samples, relative, preserve_missing=True)
+    best = max((*az_points.values(), *el_points.values()), default=None, key=_sample_value)
+    if best is None or not math.isfinite(_sample_value(best)):
         return None
-    best = max((*az_points.values(), *el_points.values()), key=lambda sample: float(sample["value"]))
     az_peak = _peak_on_cut(az_points, "az")
     el_peak = _peak_on_cut(el_points, "el")
     if az_peak is None or el_peak is None:
@@ -338,10 +358,12 @@ def estimate_cross_peak(
         return _measured_peak(best, _fit_quality("unverified_cut_azimuth", len(el_points)), relative)
     point = _absolute_peak(az_position, el_peak["interpolated_position"], el_peak["interpolated_value"], best, relative)
     quality = _combined_quality(az_peak["fit_quality"], el_peak["fit_quality"])
-    return _qualified_peak(
+    peak = _qualified_peak(
         point, best, quality, relative=relative, method="separable_parabolic",
         confidence=min(az_peak["confidence"], el_peak["confidence"]),
     )
+    peak["profile_fits"] = {"az": az_peak["profile_fit"], "el": el_peak["profile_fit"]}
+    return peak
 
 
 def _combined_quality(*parts: dict) -> dict:
@@ -361,7 +383,8 @@ def _local_raster_fit(points: dict[tuple[float, float], dict], best: dict) -> tu
     local_az = az_values[az_index - 1:az_index + 2]
     local_el = el_values[el_index - 1:el_index + 2]
     neighborhood = [(az, el) for el in local_el for az in local_az]
-    if any(coordinate not in points for coordinate in neighborhood):
+    if any(coordinate not in points or not math.isfinite(_sample_value(points[coordinate]))
+           for coordinate in neighborhood):
         return None, _fit_quality("incomplete_neighborhood", len(points))
 
     peak_value = float(best["value"])
@@ -385,14 +408,21 @@ def _local_raster_fit(points: dict[tuple[float, float], dict], best: dict) -> tu
     if not (local_az[0] < az < local_az[-1] and local_el[0] < el < local_el[-1]):
         return None, _fit_quality("boundary", len(neighborhood), residual)
     local_keys = set(neighborhood)
-    outside = np.array([float(sample["value"]) for coordinate, sample in points.items() if coordinate not in local_keys])
+    outside = np.array([_sample_value(sample) for coordinate, sample in points.items() if coordinate not in local_keys])
     if _competing_peak(outside, peak_value, residual):
         return None, _fit_quality("competing_peak", len(neighborhood), residual)
     vertex_value = peak_value + constant + float(0.5 * np.dot([linear_x, linear_y], vertex))
     if not math.isfinite(vertex_value) or vertex_value < peak_value - tolerance:
         return None, _fit_quality("poor_fit", len(neighborhood), residual)
     quality = _fit_quality(None, len(neighborhood), residual)
-    return (float(az), float(el), vertex_value, _fit_confidence(residual, tolerance)), quality
+    fit_x, fit_y = vertex
+    profiles = {
+        "az": _profile_fit(local_az, peak_az, scale[0],
+                           (xx, xy * fit_y + linear_x, (yy * fit_y + linear_y) * fit_y + constant + peak_value)),
+        "el": _profile_fit(local_el, peak_el, scale[1],
+                           (yy, xy * fit_x + linear_y, (xx * fit_x + linear_x) * fit_x + constant + peak_value)),
+    }
+    return (float(az), float(el), vertex_value, _fit_confidence(residual, tolerance), profiles), quality
 
 
 def estimate_grid_peak(
@@ -400,19 +430,19 @@ def estimate_grid_peak(
     relative: bool = False, method: str = "auto",
 ) -> dict | None:
     """Fit a measured raster and, when present, refine the result with its elevation cut."""
-    raster = _analysis_points(raster_samples, relative)
-    refinement = _analysis_points(elevation_samples, relative)
-    if not raster:
+    raster = _analysis_points(raster_samples, relative, preserve_missing=True)
+    refinement = _analysis_points(elevation_samples, relative, preserve_missing=True)
+    raster_best = max(raster.values(), key=_sample_value, default=None)
+    if raster_best is None or not math.isfinite(_sample_value(raster_best)):
         return None
-    raster_best = max(raster.values(), key=lambda sample: float(sample["value"]))
-    best = max((*raster.values(), *refinement.values()), key=lambda sample: float(sample["value"]))
+    best = max((raster_best, *refinement.values()), key=_sample_value)
     if method == "best_sample":
         return _measured_peak(best, _fit_quality("measured_only", len(raster) + len(refinement)), relative)
     experimental = method in {"4point", "four_point", "four_point_divergence", "divergence"}
     if experimental:
         estimate = estimate_four_point_divergence_peak(raster.values())
         candidate = None if estimate is None else (
-            estimate["az"], estimate["el"], estimate["value"], estimate["confidence"],
+            estimate["az"], estimate["el"], estimate["value"], estimate["confidence"], {},
         )
         quality = _fit_quality("insufficient_samples", len(raster)) if estimate is None else {
             **_fit_quality(None, 4), "status": "experimental",
@@ -421,13 +451,14 @@ def estimate_grid_peak(
         candidate, quality = _local_raster_fit(raster, raster_best)
     if candidate is None:
         return _measured_peak(best, quality, relative)
-    az, el, value, confidence = candidate
+    az, el, value, confidence, profiles = candidate
     method_name = "four_point_divergence" if experimental else "quadratic_2d"
     if refinement:
         cut = _peak_on_cut(refinement, "el")
         anchored = math.isclose(next(iter(refinement))[0], az, rel_tol=0.0, abs_tol=1e-8)
         if cut is not None and cut["interpolation_used"] and anchored:
             el, value = cut["interpolated_position"], cut["interpolated_value"]
+            profiles["el"] = cut["profile_fit"]
             confidence = min(confidence, cut["confidence"])
             if not experimental:
                 quality = _combined_quality(quality, cut["fit_quality"])
@@ -437,12 +468,14 @@ def estimate_grid_peak(
             cut_quality = cut["fit_quality"] if cut is not None and anchored else _fit_quality(reason, len(refinement))
             return _measured_peak(best, cut_quality, relative)
     point = _absolute_peak(az, el, value, best, relative)
-    return _qualified_peak(point, best, quality, relative=relative, method=method_name, confidence=confidence)
+    peak = _qualified_peak(point, best, quality, relative=relative, method=method_name, confidence=confidence)
+    peak["profile_fits"] = profiles
+    return peak
 
 
 def build_raster_heatmap(samples: Iterable[dict], *, relative: bool = False) -> dict | None:
     """Retain the rectangular measured grid in antenna coordinates or target-relative offsets."""
-    points = _analysis_points(samples, relative)
+    points = _analysis_points(samples, relative, preserve_missing=True)
     az_values = sorted({az for az, _ in points})
     el_values = sorted({el for _, el in points})
     if not points or len(az_values) * len(el_values) > 4 * len(points):
@@ -451,7 +484,7 @@ def build_raster_heatmap(samples: Iterable[dict], *, relative: bool = False) -> 
     el_rows = {el: row for row, el in enumerate(el_values)}
     grid = np.full((len(el_values), len(az_values)), np.nan)
     for (az, el), sample in points.items():
-        grid[el_rows[el], az_columns[az]] = float(sample["value"])
+        grid[el_rows[el], az_columns[az]] = _finite_float(sample.get("value"), float("nan"))
     return {"az_values": np.asarray(az_values), "el_values": np.asarray(el_values), "grid": grid}
 
 
@@ -494,7 +527,7 @@ def interpolate_heatmap(heatmap: dict, *, subdivisions: int = 5) -> dict | None:
 
 def find_best_four_point_cell(samples: Iterable[dict]) -> dict | None:
     """Return the best complete adjacent 4-point cell from a grid-like sample set."""
-    points = _corner_map(samples)
+    points = _corner_map(samples, preserve_missing=True)
     if not points:
         return None
     az_values = sorted({key[0] for key in points})
@@ -513,6 +546,8 @@ def find_best_four_point_cell(samples: Iterable[dict]) -> dict | None:
                 continue
             corners = [points[key] for key in keys]
             values = np.asarray([corner["value"] for corner in corners], dtype=np.float64)
+            if not np.isfinite(values).all():
+                continue
             score = float(np.max(values) + np.mean(values) * 1e-3)
             if score > best_score:
                 best_score = score

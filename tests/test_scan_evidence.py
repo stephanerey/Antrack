@@ -1,3 +1,4 @@
+import csv
 import json
 from threading import Event
 from types import SimpleNamespace
@@ -7,6 +8,7 @@ import pytest
 from antrack.core.instruments.iq_sources import SOAPY_READ_CLOCK, UDP_RECEIVE_CLOCK
 from antrack.gui import scan_ui
 from antrack.tracking.scan_evidence import point_approach, scan_point_record, scan_result_record, write_solar_result
+from antrack.tracking.scan_results import scan_result_points
 
 
 def _solar_sample():
@@ -68,6 +70,27 @@ def test_point_approach_handles_azimuth_wrap_and_unknown_direction():
     assert (result["az"], result["el"], result["delta_az_deg"]) == (1, -1, 2.0)
     assert point_approach(after, after, az_tolerance=0.05, el_tolerance=0.05)["az"] is None
     assert not point_approach(None, after, az_tolerance=0.05, el_tolerance=0.05)
+
+
+def test_lost_scan_point_is_exported_without_a_power_value(tmp_path):
+    measured = dict(_solar_sample(), point_index=2)
+    lost = {"az": 0.0, "el": 35.0, "value": None, "point_index": 1, "status": "lost", "attempts": 3,
+            "failure": {"code": "source_timeout", "message": "No samples"}}
+    result = {"samples": [measured], "lost_points": [lost]}
+    summary = scan_result_record(result, scan_id="sun", context={}, metric="band_power", unit="dBFS")
+
+    assert summary["sample_count"] == summary["lost_count"] == 1
+    assert not summary["qualified_iq"]
+    path = write_solar_result(tmp_path / "points.json", summary, scan_result_points(result))
+    points = json.loads(path.read_text(encoding="utf-8"))["samples"]
+    assert points[0]["value"] is None and points[0]["failure"] == lost["failure"]
+    assert points[1]["value"] == measured["value"]
+
+    path = scan_ui.ScanUiMixin._write_completed_scan_csv(result, tmp_path / "points.csv", scan_id=1)
+    with path.open(encoding="utf-8", newline="") as handle:
+        missing_row, measured_row = list(csv.DictReader(handle))
+    assert (missing_row["status"], missing_row["value"], missing_row["attempts"]) == ("lost", "", "3")
+    assert measured_row["value"] == str(measured["value"])
 
 
 def test_solar_save_exports_frozen_target_and_point_evidence(tmp_path, monkeypatch):

@@ -234,8 +234,9 @@ measured value. Power and SNR require at least three complete FFT windows,
 including with the **0.0 s** setting.
 
 The antenna must report distinct positions within the configured AZ and EL
-tolerances, with three readings and 0.05° per axis by default. Antrack allows
-up to the requested dwell plus 20 s for settling. Position readings expire
+tolerances, with three readings and 0.05° per axis by default. The settling
+deadline is the dwell plus **Settle timeout margin** in the SCAN settings
+(20 s by default). Position readings expire
 after three position-poll intervals, bounded to 0.15–1 s. The position must
 stay within tolerance through the first reading at or after the last IQ
 sample. The IQ budget is twice the duration rounded to whole FFT windows plus
@@ -243,8 +244,9 @@ sample. The IQ budget is twice the duration rounded to whole FFT windows plus
 
 **Estimated timing** means the live scan uses the PC's reception clock.
 After settling, Antrack waits at least 100 ms and discards at least 100 ms
-of samples before integrating. It retries a point once after a UDP packet
-gap. A retune, stream restart or persistent loss interrupts the scan.
+of samples before integrating. Temporary SDR read failures allow up to three
+attempts per point. After three failures, the scan marks the point lost and
+continues. A change to the SDR source or RF settings interrupts the scan.
 Radio and network buffering can delay IQ, so these results are excluded
 from precision pointing diagnostics. **Simulation** uses its own generation
 clock. The sample CSV records the timing source in `iq_time_source`.

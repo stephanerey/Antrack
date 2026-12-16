@@ -14,6 +14,7 @@ from typing import Callable, Optional
 
 from PyQt5.QtCore import QObject, pyqtSignal, pyqtSlot
 
+from antrack.core.instruments.scan_measurement import RETRYABLE_SCAN_READ_ERRORS, ScanAcquisitionError
 from antrack.tracking.scan_cross import generate_cross_points, generate_elevation_cut
 from antrack.tracking.scan_grid import generate_grid_elevation_refinement, generate_grid_points
 from antrack.tracking.scan_peak import (
@@ -22,9 +23,12 @@ from antrack.tracking.scan_peak import (
     estimate_cut_peak,
     estimate_grid_peak,
 )
-from antrack.tracking.scan_results import make_scan_result, make_scan_sample
+from antrack.tracking.scan_results import make_scan_result, make_scan_sample, scan_result_points
 from antrack.tracking.scan_spiral import generate_spiral_points, spiral_samples_to_grid
 from antrack.tracking.solar_beam import fit_solar_beam
+
+
+_MAX_POINT_ATTEMPTS = 3
 
 
 class _ScanPointError(RuntimeError):
@@ -168,6 +172,10 @@ class ScanSession(QObject):
                     "offset_az",
                     "offset_el",
                     "iq_time_source",
+                    "status",
+                    "attempts",
+                    "failure_code",
+                    "failure_message",
                 ],
             )
             writer.writeheader()
@@ -184,6 +192,10 @@ class ScanSession(QObject):
                         "offset_az": sample.get("offset_az"),
                         "offset_el": sample.get("offset_el"),
                         "iq_time_source": (sample.get("iq_evidence") or {}).get("time_source"),
+                        "status": sample.get("status", "measured"),
+                        "attempts": sample.get("attempts", 1),
+                        "failure_code": (sample.get("failure") or {}).get("code"),
+                        "failure_message": (sample.get("failure") or {}).get("message"),
                     }
                 )
         return path
@@ -314,27 +326,39 @@ class ScanSession(QObject):
         if self.measure is None:
             raise RuntimeError("No measure callback configured for ScanSession.")
 
-        for attempt in range(2):
+        failure = None
+        pose_retry_used = False
+        for attempt in range(1, _MAX_POINT_ATTEMPTS + 1):
             pose_evidence = self._settle_point(point, config, settle_s, progress)
             settled_monotonic_s = time.monotonic()
             self._require_current_run(run_id)
             config["_scan_settled_monotonic_s"] = settled_monotonic_s
             config["_scan_pose_evidence"] = pose_evidence
-            self._run_event.emit(run_id, "progress", {**progress, "stage": "measure"})
+            self._run_event.emit(run_id, "progress", {**progress, "stage": "measure", "attempt": attempt})
             self._require_current_run(run_id)
             telemetry = self._telemetry_snapshot()
             self._require_current_run(run_id)
             try:
                 measurement = self.measure(config)
             except Exception as exc:
-                if attempt or self.wait_for_settle is None or getattr(exc, "code", None) != "pose_stale":
+                code = getattr(exc, "code", None)
+                read_failure = isinstance(exc, ScanAcquisitionError) and code in RETRYABLE_SCAN_READ_ERRORS
+                if read_failure and attempt == _MAX_POINT_ATTEMPTS:
+                    failure = {"code": code, "message": str(exc)}
+                    measurement = None
+                    self.logger.warning("Scan point %d/%d lost after %d attempts: %s", current, total, attempt, exc)
+                    break
+                retry_pose = (code == "pose_stale" and self.wait_for_settle is not None
+                              and not pose_retry_used and attempt < _MAX_POINT_ATTEMPTS)
+                if not (read_failure or retry_pose):
                     raise
+                pose_retry_used |= retry_pose
                 self._wait_if_paused_or_stopped(run_id)
                 config["_scan_retry_not_before_monotonic_s"] = time.monotonic()
                 config.pop("_scan_settled_monotonic_s")
                 config.pop("_scan_pose_evidence")
                 self.logger.warning(
-                    "Waiting for fresh antenna positions to retry scan point %d/%d: %s", current, total, exc,
+                    "Settling again before retrying scan point %d/%d after attempt %d: %s", current, total, attempt, exc,
                 )
             else:
                 break
@@ -376,7 +400,9 @@ class ScanSession(QObject):
             offset_error_el,
         )
         iq_evidence = None
-        if isinstance(measurement, dict):
+        if failure is not None:
+            value = None
+        elif isinstance(measurement, dict):
             iq_evidence = dict(measurement)
             value = float(iq_evidence.pop("value"))
             if iq_evidence.get("started_monotonic") is not None:
@@ -385,7 +411,7 @@ class ScanSession(QObject):
                     raise _ScanPointError("The IQ measurement started before the antenna settled.")
         else:
             value = float(measurement)
-        if not math.isfinite(value):
+        if value is not None and not math.isfinite(value):
             raise _ScanPointError("The SDR did not return a finite measurement.")
         sample = make_scan_sample(
             point,
@@ -401,6 +427,12 @@ class ScanSession(QObject):
         sample["offset_error_az"] = offset_error_az
         sample["offset_error_el"] = offset_error_el
         sample["_scan_run_id"] = run_id
+        if current > 0:
+            sample["point_index"] = current
+        if failure is not None:
+            sample.update(status="lost", failure=failure, attempts=attempt)
+        elif attempt > 1:
+            sample["attempts"] = attempt
         sample["settled_monotonic_s"] = settled_monotonic_s
         if isinstance(pose_evidence, dict):
             sample["pose_evidence"] = dict(pose_evidence)
@@ -409,7 +441,7 @@ class ScanSession(QObject):
         self._require_current_run(run_id)
         self._run_event.emit(run_id, "point", sample)
         self.logger.debug(
-            "[ScanPoint] idx=%d/%d value=%.3f target_az=%.3f target_el=%.3f theo_az=%.3f theo_el=%.3f offset_az=%.3f offset_el=%.3f actual_az=%s actual_el=%s actual_offset_az=%s actual_offset_el=%s offset_error_az=%s offset_error_el=%s",
+            "[ScanPoint] idx=%d/%d value=%s target_az=%.3f target_el=%.3f theo_az=%.3f theo_el=%.3f offset_az=%.3f offset_el=%.3f actual_az=%s actual_el=%s actual_offset_az=%s actual_offset_el=%s offset_error_az=%s offset_error_el=%s",
             current,
             total,
             value,
@@ -426,7 +458,7 @@ class ScanSession(QObject):
             offset_error_az,
             offset_error_el,
         )
-        self._run_event.emit(run_id, "progress", {**progress, "point": sample, "stage": "done"})
+        self._run_event.emit(run_id, "progress", {**progress, "point": sample, "stage": "lost" if failure else "done"})
         return sample
 
     def _measure_scan_points(
@@ -496,8 +528,8 @@ class ScanSession(QObject):
             ),
         )
         result.update(
-            raster_samples=raster_samples,
-            elevation_samples=elevation_samples,
+            raster_samples=[point for point in raster_samples if point.get("value") is not None],
+            elevation_samples=[point for point in elevation_samples if point.get("value") is not None],
             heatmap=build_raster_heatmap(raster_samples, relative=relative),
             refinement_az_deg=(
                 refinement_points[0]["relative_az_deg" if relative else "az"] if refinement_points else None
@@ -515,9 +547,12 @@ class ScanSession(QObject):
         az_samples = list(samples)
         relative = self._uses_dynamic_center(config)
         measured_only = str(config.get("peak_estimator", "auto")).strip().lower() == "best_sample"
-        best_az_point = max(az_samples, key=lambda point: point["value"])
+        best_az_point = max((point for point in az_samples if point.get("value") is not None),
+                            key=lambda point: point["value"], default=None)
         az_peak = estimate_cut_peak(az_samples, "az", relative=relative)
-        if az_peak is None or measured_only:
+        if best_az_point is None:
+            refinement_az = 0.0 if relative else center_az
+        elif az_peak is None or measured_only:
             refinement_az = best_az_point["relative_az_deg" if relative else "az"]
         else:
             refinement_az = az_peak["interpolated_position"]
@@ -539,7 +574,8 @@ class ScanSession(QObject):
         )
         result.update(
             best_az_point=best_az_point,
-            best_el_point=max(el_samples, key=lambda point: point["value"]),
+            best_el_point=max((point for point in el_samples if point.get("value") is not None),
+                              key=lambda point: point["value"], default=None),
             refinement_az_deg=refinement_az,
         )
         return result
@@ -553,10 +589,11 @@ class ScanSession(QObject):
         )
         samples: list[dict] = []
         self._measure_scan_points(coarse_points, config, samples, total=len(coarse_points))
-        coarse_best = max(samples, key=lambda point: point["value"])
+        coarse_best = max((point for point in samples if point.get("value") is not None),
+                          key=lambda point: point["value"], default={})
         fine_span = float(config.get("fine_span_deg", max(0.2, float(config.get("span_deg", 2.0)) / 5.0)))
-        fine_center_az = center_az + float(coarse_best["relative_az_deg"])
-        fine_center_el = center_el + float(coarse_best["relative_el_deg"])
+        fine_center_az = center_az + float(coarse_best.get("relative_az_deg", 0.0))
+        fine_center_el = center_el + float(coarse_best.get("relative_el_deg", 0.0))
         fine_points = generate_grid_points(
             fine_center_az, fine_center_el, fine_span, fine_span,
             float(config.get("fine_step_deg", max(0.05, float(config.get("step_deg", 0.5)) / 5.0))),
@@ -577,17 +614,19 @@ class ScanSession(QObject):
         relative = self._uses_dynamic_center(config)
         method = str(config.get("peak_estimator", "auto")).strip().lower()
         peak = estimate_grid_peak(samples[len(coarse_points):], relative=relative, method=method)
-        best_sample = max(samples, key=lambda point: point["value"])
+        best_sample = max((point for point in samples if point.get("value") is not None),
+                          key=lambda point: point["value"], default=None)
         result = make_scan_result(
             strategy="adaptive",
             samples=samples,
             center_az_deg=center_az,
             center_el_deg=center_el,
             best_point=best_sample,
-            peak_estimate=peak if peak is not None and peak["value"] >= best_sample["value"] else None,
+            peak_estimate=peak if peak is not None and best_sample is not None and peak["value"] >= best_sample["value"] else None,
         )
-        result["raster_samples"] = samples[:len(coarse_points)]
-        result["heatmap"] = build_raster_heatmap(result["raster_samples"], relative=relative)
+        raster_samples = samples[:len(coarse_points)]
+        result["raster_samples"] = [point for point in raster_samples if point.get("value") is not None]
+        result["heatmap"] = build_raster_heatmap(raster_samples, relative=relative)
         return result
 
     def _run_spiral(self, config: dict, center_az: float, center_el: float) -> dict:
@@ -638,7 +677,7 @@ class ScanSession(QObject):
                 fit = fit_solar_beam(result["raster_samples"], solar_diameter_deg=diameter)
                 result["solar_beam"] = {**fit, "disk_source": disk_source}
             if self.export_dir is not None and config.get("export_name"):
-                export_path = self.export_csv(result["samples"], Path(self.export_dir) / str(config["export_name"]))
+                export_path = self.export_csv(scan_result_points(result), Path(self.export_dir) / str(config["export_name"]))
                 result["export_path"] = str(export_path)
 
             self._require_current_run(run_id)

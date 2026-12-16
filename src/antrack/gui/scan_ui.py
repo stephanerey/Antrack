@@ -12,8 +12,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+import numpy as np
 import pyqtgraph as pg
-from PyQt5.QtCore import QEvent, QObject, QSignalBlocker, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QEvent, QObject, Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -51,8 +52,8 @@ from antrack.tracking.scan_evidence import (
     write_solar_result,
 )
 from antrack.tracking.scan_grid import generate_grid_points
-from antrack.tracking.scan_peak import beam_width_at_minus_db, interpolate_heatmap
-from antrack.tracking.scan_results import ScanEtaEstimator
+from antrack.tracking.scan_peak import beam_width_at_minus_db, evaluate_profile_fit, interpolate_heatmap
+from antrack.tracking.scan_results import ScanEtaEstimator, make_peak_estimate, scan_result_points
 from antrack.tracking.scan_session import ScanSession
 from antrack.tracking.scan_spiral import generate_spiral_points
 from antrack.utils.paths import get_logs_dir
@@ -69,6 +70,7 @@ _SCAN_PHASE_TEXT = {
     "settle": "SETTLING",
     "measure": "ACQUISITION",
     "done": "POINT MEASURED",
+    "lost": "POINT LOST",
     "waiting": "WAITING FOR NEXT SCAN",
 }
 _SCAN_PHASE_COLOR = {
@@ -76,6 +78,7 @@ _SCAN_PHASE_COLOR = {
     "settle": "#ffce82",
     "measure": "#84e0a2",
     "error": "#ff9eaa",
+    "lost": "#ee9cff",
 }
 _SCAN_FAILURE_HINTS = {
     "pose_blocked": "Reduce the scan span or move the scan centre farther from the travel limits.",
@@ -328,6 +331,19 @@ class ScanUiMixin:
         )
         self.scan_horizontal_plot.addItem(self.scan_horizontal_theoretical_marker)
         self.scan_horizontal_plot.addItem(self.scan_horizontal_real_marker)
+        fit_pen = pg.mkPen(70, 235, 245, width=2, style=Qt.DashLine)
+        self.scan_horizontal_fit_curve = self.scan_horizontal_plot.plot(pen=fit_pen)
+        self.scan_vertical_fit_curve = self.scan_vertical_plot.plot(pen=fit_pen)
+        self.scan_horizontal_fit_marker = pg.ScatterPlotItem(symbol="d", size=11, brush=pg.mkBrush(70, 235, 245), pen=pg.mkPen("k"))
+        self.scan_vertical_fit_marker = pg.ScatterPlotItem(symbol="d", size=11, brush=pg.mkBrush(70, 235, 245), pen=pg.mkPen("k"))
+        self.scan_horizontal_plot.addItem(self.scan_horizontal_fit_marker)
+        self.scan_vertical_plot.addItem(self.scan_vertical_fit_marker)
+        for marker in (self.scan_horizontal_fit_marker, self.scan_vertical_fit_marker):
+            marker.setToolTip("Fitted peak")
+        for marker in (self.scan_horizontal_real_marker, self.scan_vertical_real_marker):
+            marker.setToolTip("Strongest measured sample on this profile")
+        for curve in (self.scan_horizontal_fit_curve, self.scan_vertical_fit_curve):
+            curve.setToolTip("Section through the fitted peak")
         self.scan_horizontal_minus3_line = pg.InfiniteLine(angle=0, movable=False, pen=beam_pen)
         self.scan_horizontal_beam_left_line = pg.InfiniteLine(angle=90, movable=False, pen=beam_pen)
         self.scan_horizontal_beam_right_line = pg.InfiniteLine(angle=90, movable=False, pen=beam_pen)
@@ -353,6 +369,7 @@ class ScanUiMixin:
         self.scan_post_samples_value = QLabel("-", post_process_panel)
         self.scan_post_grid_value = QLabel("-", post_process_panel)
         self.scan_post_peak_detected_value = QLabel("-", post_process_panel)
+        self.scan_post_interpolated_peak_value = QLabel("-", post_process_panel)
         self.scan_post_fit_quality_value = QLabel("-", post_process_panel)
         self.scan_post_el_cut_value = QLabel("-", post_process_panel)
         self.scan_post_peak_value_value = QLabel("-", post_process_panel)
@@ -362,14 +379,21 @@ class ScanUiMixin:
         self.scan_post_min_value = QLabel("-", post_process_panel)
         self.scan_post_max_value = QLabel("-", post_process_panel)
         self.scan_post_dynamic_range_value = QLabel("-", post_process_panel)
-        self.scan_post_az_width_value = QLabel("-", post_process_panel)
-        self.scan_post_el_width_value = QLabel("-", post_process_panel)
+        self.scan_post_measured_az_width_value = QLabel("-", post_process_panel)
+        self.scan_post_measured_el_width_value = QLabel("-", post_process_panel)
+        self.scan_post_measured_az_width_value.setToolTip(
+            "Width of the measured azimuth profile in antenna azimuth degrees, including the source."
+        )
+        self.scan_post_measured_el_width_value.setToolTip(
+            "Width of the measured elevation profile, including the source."
+        )
         for label in (
             self.scan_post_strategy_value,
             self.scan_post_unit_value,
             self.scan_post_samples_value,
             self.scan_post_grid_value,
             self.scan_post_peak_detected_value,
+            self.scan_post_interpolated_peak_value,
             self.scan_post_fit_quality_value,
             self.scan_post_el_cut_value,
             self.scan_post_peak_value_value,
@@ -379,8 +403,8 @@ class ScanUiMixin:
             self.scan_post_min_value,
             self.scan_post_max_value,
             self.scan_post_dynamic_range_value,
-            self.scan_post_az_width_value,
-            self.scan_post_el_width_value,
+            self.scan_post_measured_az_width_value,
+            self.scan_post_measured_el_width_value,
         ):
             label.setWordWrap(True)
         post_process_layout.addWidget(QLabel("Strategy"), 0, 0)
@@ -391,13 +415,13 @@ class ScanUiMixin:
         post_process_layout.addWidget(self.scan_post_samples_value, 2, 1)
         post_process_layout.addWidget(QLabel("Grid"), 3, 0)
         post_process_layout.addWidget(self.scan_post_grid_value, 3, 1)
-        post_process_layout.addWidget(QLabel("Peak Detected"), 4, 0)
+        post_process_layout.addWidget(QLabel("Measured peak"), 4, 0)
         post_process_layout.addWidget(self.scan_post_peak_detected_value, 4, 1)
-        post_process_layout.addWidget(QLabel("Fit Quality"), 5, 0)
-        post_process_layout.addWidget(self.scan_post_fit_quality_value, 5, 1)
-        post_process_layout.addWidget(QLabel("EL cut at AZ"), 6, 0)
-        post_process_layout.addWidget(self.scan_post_el_cut_value, 6, 1)
-        post_process_layout.addWidget(QLabel("Peak Value"), 7, 0)
+        post_process_layout.addWidget(QLabel("Interpolated peak"), 5, 0)
+        post_process_layout.addWidget(self.scan_post_interpolated_peak_value, 5, 1)
+        post_process_layout.addWidget(QLabel("Fit Quality"), 6, 0)
+        post_process_layout.addWidget(self.scan_post_fit_quality_value, 6, 1)
+        post_process_layout.addWidget(QLabel("Selected peak level"), 7, 0)
         post_process_layout.addWidget(self.scan_post_peak_value_value, 7, 1)
         post_process_layout.addWidget(QLabel("AZ error"), 8, 0)
         post_process_layout.addWidget(self.scan_post_az_error_value, 8, 1)
@@ -411,25 +435,29 @@ class ScanUiMixin:
         post_process_layout.addWidget(self.scan_post_max_value, 12, 1)
         post_process_layout.addWidget(QLabel("Dynamic Range"), 13, 0)
         post_process_layout.addWidget(self.scan_post_dynamic_range_value, 13, 1)
-        post_process_layout.addWidget(QLabel("Az Width (-3 dB)"), 14, 0)
-        post_process_layout.addWidget(self.scan_post_az_width_value, 14, 1)
-        post_process_layout.addWidget(QLabel("El Width (-3 dB)"), 15, 0)
-        post_process_layout.addWidget(self.scan_post_el_width_value, 15, 1)
-        self.scan_post_solar_title = QLabel("Solar beam (-3 dB)")
+        post_process_layout.addWidget(QLabel("EL cut at AZ"), 14, 0)
+        post_process_layout.addWidget(self.scan_post_el_cut_value, 14, 1)
+        post_process_layout.addWidget(QLabel("Measured AZ width (-3 dB)"), 15, 0)
+        post_process_layout.addWidget(self.scan_post_measured_az_width_value, 15, 1)
+        post_process_layout.addWidget(QLabel("Measured EL width (-3 dB)"), 16, 0)
+        post_process_layout.addWidget(self.scan_post_measured_el_width_value, 16, 1)
+        self.scan_post_solar_title = QLabel("Solar-corrected beam (-3 dB)")
         self.scan_post_solar_value = QLabel()
         self.scan_post_solar_value.setWordWrap(True)
         self.scan_post_solar_title.hide()
         self.scan_post_solar_value.hide()
-        post_process_layout.addWidget(self.scan_post_solar_title, 16, 0)
-        post_process_layout.addWidget(self.scan_post_solar_value, 16, 1)
+        post_process_layout.addWidget(self.scan_post_solar_title, 17, 0, Qt.AlignTop)
+        post_process_layout.addWidget(self.scan_post_solar_value, 17, 1)
         post_process_layout.setColumnStretch(1, 1)
-        post_process_layout.setRowStretch(17, 1)
+        post_process_layout.setRowStretch(18, 1)
         self.scan_detail_tabs.addTab(post_process_panel, "Post Process")
 
         history_panel = QWidget(self.scan_detail_tabs)
         history_layout = QVBoxLayout(history_panel)
         history_layout.setContentsMargins(0, 0, 0, 0)
         history_layout.setSpacing(6)
+        self.scan_error_peak_mode_label = QLabel("Measured peaks", history_panel)
+        history_layout.addWidget(self.scan_error_peak_mode_label)
         self.scan_az_history_plot = pg.PlotWidget(history_panel)
         self.scan_az_history_plot.addLegend()
         self.scan_az_history_plot.showGrid(x=True, y=True)
@@ -495,6 +523,7 @@ class ScanUiMixin:
         self.scan_session.state_changed.connect(self._on_scan_state_changed)
 
         self._scan_samples = []
+        self._scan_lost_points = []
         self._scan_current_result = None
         self._scan_last_completed_result = None
         self._scan_saving_result = None
@@ -721,6 +750,7 @@ EL +1  o--o--o--o--o
         self.scan_orbit_scan_label.setText(f"{self._scan_orbit_scan_count}")
         self._scan_repeat_pending = False
         self._scan_samples = []
+        self._scan_lost_points = []
         self._scan_current_result = None
         self._scan_plan_points = self._build_scan_preview_points(config)
         self._scan_current_point = None
@@ -782,8 +812,10 @@ EL +1  o--o--o--o--o
         remaining_text = self._format_scan_duration(snapshot.get("remaining_s"))
         estimated_end = snapshot.get("estimated_end_s")
         end_text = "--" if estimated_end is None else time.strftime("%H:%M:%S", time.localtime(float(estimated_end)))
+        lost_count = len(getattr(self, "_scan_lost_points", ()))
+        lost_text = f" | Lost: {lost_count}" if lost_count else ""
         self.scan_eta_label.setText(
-            f"Points: {int(current)} / {int(total)} | Elapsed: {elapsed_text} | "
+            f"Points: {int(current)} / {int(total)}{lost_text} | Elapsed: {elapsed_text} | "
             f"Remaining: {remaining_text} | End: {end_text}"
         )
 
@@ -831,7 +863,7 @@ EL +1  o--o--o--o--o
     def _format_scan_width_value(value: float | None) -> str:
         if value is None or not math.isfinite(float(value)):
             return "-"
-        return f"{float(value):.3f} deg"
+        return f"{float(value):.3f}°"
 
     @staticmethod
     def _estimate_profile_width(xs: list[float], ys: list[float], *, drop_db: float = 3.0) -> float | None:
@@ -922,7 +954,7 @@ EL +1  o--o--o--o--o
             pass
 
     def _sync_scan_profile_metric_ranges(self, az_metrics: list[float], el_metrics: list[float]) -> None:
-        values = [float(value) for value in [*az_metrics, *el_metrics] if isinstance(value, (int, float))]
+        values = [float(value) for value in [*az_metrics, *el_metrics] if math.isfinite(value)]
         if not values:
             self._reset_scan_profile_metric_ranges()
             return
@@ -1004,6 +1036,7 @@ EL +1  o--o--o--o--o
             "span_deg", "step_deg", "az", "el", "value", "timestamp", "phase", "axis",
             "theoretical_az", "theoretical_el", "offset_az", "offset_el",
             "relative_az_deg", "relative_el_deg", "iq_time_source",
+            "status", "attempts", "failure_code", "failure_message",
         ]
 
     @staticmethod
@@ -1032,6 +1065,10 @@ EL +1  o--o--o--o--o
             "relative_az_deg": sample.get("relative_az_deg", ""),
             "relative_el_deg": sample.get("relative_el_deg", ""),
             "iq_time_source": (sample.get("iq_evidence") or {}).get("time_source", ""),
+            "status": sample.get("status", "measured"),
+            "attempts": sample.get("attempts", 1),
+            "failure_code": (sample.get("failure") or {}).get("code", ""),
+            "failure_message": (sample.get("failure") or {}).get("message", ""),
         }
 
     def _write_scan_auto_export_sample(self, sample: dict) -> None:
@@ -1044,7 +1081,7 @@ EL +1  o--o--o--o--o
             if path is None:
                 return
             config = getattr(self, "_scan_active_config", {}) or {}
-            current_index = len(getattr(self, "_scan_samples", []))
+            current_index = len(getattr(self, "_scan_samples", ())) + len(getattr(self, "_scan_lost_points", ()))
             fieldnames = self._scan_sample_csv_fieldnames()
             row = self._scan_sample_csv_row(
                 sample,
@@ -1067,8 +1104,8 @@ EL +1  o--o--o--o--o
             path = self._scan_auto_export_summary_path
             if path is None:
                 return
-            peak = result.get("peak_estimate", {}) if isinstance(result, dict) else {}
-            best = result.get("best_point", {}) if isinstance(result, dict) else {}
+            peak = result.get("peak_estimate") or {}
+            best = result.get("best_point") or {}
             config = getattr(self, "_scan_active_config", {}) or {}
             fieldnames = [
                 "session_id",
@@ -1080,6 +1117,7 @@ EL +1  o--o--o--o--o
                 "span_deg",
                 "step_deg",
                 "sample_count",
+                "lost_count",
                 "best_az",
                 "best_el",
                 "best_value",
@@ -1106,6 +1144,7 @@ EL +1  o--o--o--o--o
                 "span_deg": config.get("span_deg", ""),
                 "step_deg": config.get("step_deg", ""),
                 "sample_count": len(result.get("samples", []) if isinstance(result, dict) else []),
+                "lost_count": len(result.get("lost_points") or ()),
                 "best_az": best.get("az", ""),
                 "best_el": best.get("el", ""),
                 "best_value": best.get("value", ""),
@@ -1129,7 +1168,7 @@ EL +1  o--o--o--o--o
 
     @classmethod
     def _write_completed_scan_csv(cls, result: dict, path: Path, *, scan_id: int) -> Path:
-        samples = list(result.get("samples", []))
+        samples = scan_result_points(result)
         if not samples:
             raise ValueError("Completed scan has no samples")
         config = dict(result.get("config", {}) or {})
@@ -1165,7 +1204,7 @@ EL +1  o--o--o--o--o
         if getattr(self, "_scan_saving_result", None) is not None:
             return
         result = getattr(self, "_scan_last_completed_result", None)
-        if not isinstance(result, dict) or not result.get("samples"):
+        if not isinstance(result, dict) or not (result.get("samples") or result.get("lost_points")):
             self.status_bar.showMessage("Save scan unavailable: no completed scan", 4000)
             return
         evidence = result.get("evidence") or {}
@@ -1199,13 +1238,14 @@ EL +1  o--o--o--o--o
         self._scan_saving_result = result
         self.scan_save_button.setEnabled(False)
         result_copy = dict(result)
-        result_copy["samples"] = [dict(sample) for sample in result.get("samples", [])]
+        for key in ("samples", "lost_points"):
+            result_copy[key] = [dict(sample) for sample in result.get(key) or ()]
         scan_id = max(1, int(self._scan_orbit_scan_count))
 
         def worker() -> None:
             try:
                 if save_solar:
-                    saved = write_solar_result(path, evidence, result_copy["samples"])
+                    saved = write_solar_result(path, evidence, scan_result_points(result_copy))
                 else:
                     saved = self._write_completed_scan_csv(result_copy, path, scan_id=scan_id)
             except Exception as exc:
@@ -1292,30 +1332,9 @@ EL +1  o--o--o--o--o
     def _update_scan_postprocess_summary(self, result: dict | None = None) -> None:
         result = result if isinstance(result, dict) else {}
         samples = list(result.get("samples", self._scan_samples or []))
-        best = result.get("best_point")
-        if not best and samples:
-            best = max(samples, key=lambda point: float(point.get("value", float("-inf"))))
-        peak = result.get("peak_estimate")
-        if not peak and isinstance(best, dict):
-            theoretical_az = float(best.get("theoretical_az", best.get("az", 0.0)))
-            theoretical_el = float(best.get("theoretical_el", best.get("el", 0.0)))
-            az_error = float(best.get("az", 0.0)) - theoretical_az
-            el_error = float(best.get("el", 0.0)) - theoretical_el
-            cross_el_error = az_error * math.cos(math.radians(theoretical_el))
-            peak = {
-                "az": float(best.get("az", 0.0)),
-                "el": float(best.get("el", 0.0)),
-                "value": float(best.get("value", 0.0)),
-                "theoretical_az": theoretical_az,
-                "theoretical_el": theoretical_el,
-                "az_error_deg": az_error,
-                "el_error_deg": el_error,
-                "cross_el_error_deg": cross_el_error,
-                "total_pointing_error_deg": math.hypot(cross_el_error, el_error),
-                "angular_error_deg": math.hypot(cross_el_error, el_error),
-                "method": "live_best_sample",
-                "confidence": 0.0,
-            }
+        measured, fitted = self._scan_comparison_peaks(result, samples)
+        use_fit = fitted is not None and self.scan_interpolate_checkbox.isChecked()
+        peak = fitted if use_fit else measured
 
         strategy = str(result.get("strategy", self._scan_active_strategy()))
         metric = str(
@@ -1334,27 +1353,32 @@ EL +1  o--o--o--o--o
         max_value = max(values) if values else None
         dynamic_range = (max_value - min_value) if min_value is not None and max_value is not None else None
 
-        peak_value = None
-        if isinstance(peak, dict) and math.isfinite(float(peak.get("value", float("nan")))):
-            peak_value = float(peak.get("value", 0.0))
-        elif isinstance(best, dict) and math.isfinite(float(best.get("value", float("nan")))):
-            peak_value = float(best.get("value", 0.0))
+        peak_value = peak.get("value") if peak is not None else None
 
         relative = str(getattr(self, "_scan_active_center_mode", "fixed")).strip().lower() == "tracking_relative"
-        az_xs, az_ys = self._project_scan_profile(samples, "az", relative=relative, strategy=strategy)
-        el_xs, el_ys = self._project_scan_profile(samples, "el", relative=relative, strategy=strategy)
+        lost = result.get("lost_points", getattr(self, "_scan_lost_points", ()))
+        profile_samples = [*samples, *lost]
+        az_xs, az_ys = self._project_scan_profile(profile_samples, "az", relative=relative, strategy=strategy)
+        el_xs, el_ys = self._project_scan_profile(profile_samples, "el", relative=relative, strategy=strategy)
         self.scan_horizontal_curve.setData(az_xs, az_ys)
         self.scan_vertical_curve.setData(el_ys, el_xs)
-        self._sync_scan_profile_metric_ranges(az_ys, el_ys)
+        fit_az_ys, fit_el_ys = [], []
+        if result:
+            fit_az_ys, fit_el_ys = self._update_profile_markers(
+                az_xs, az_ys, el_xs, el_ys, measured, fitted if use_fit else None,
+            )
+        self._sync_scan_profile_metric_ranges(az_ys + fit_az_ys, el_ys + fit_el_ys)
         az_width = self._estimate_profile_width(az_xs, az_ys)
         el_width = self._estimate_profile_width(el_xs, el_ys)
         self._update_profile_beam_items(az_xs, az_ys, el_xs, el_ys)
 
         self.scan_post_strategy_value.setText(strategy or "-")
         self.scan_post_unit_value.setText(metric_unit)
-        self.scan_post_samples_value.setText(str(len(samples)))
+        self.scan_post_samples_value.setText(f"{len(samples)} · {len(lost)} lost" if lost else str(len(samples)))
+        self.scan_post_peak_detected_value.setText(self._scan_peak_coordinates(measured))
+        self.scan_post_interpolated_peak_value.setText(self._scan_peak_coordinates(fitted))
         self.scan_post_grid_value.setText(self._scan_grid_summary_text(result))
-        fit_label, fit_detail = self._scan_fit_summary(peak or {})
+        fit_label, fit_detail = self._scan_fit_summary(result.get("peak_estimate") or {})
         self.scan_post_fit_quality_value.setText(fit_label)
         self.scan_post_fit_quality_value.setToolTip(fit_detail)
         refinement_az = result.get("refinement_az_deg")
@@ -1368,19 +1392,6 @@ EL +1  o--o--o--o--o
             cut_label = "-"
         self.scan_post_el_cut_value.setText(cut_label)
         if isinstance(peak, dict) and peak:
-            method = {
-                "quadratic_2d": "2D fit",
-                "quadratic_2d_el_refined": "2D fit + EL cut",
-                "separable_parabolic": "1D fits",
-                "four_point_divergence": "four-point estimate",
-                "best_sample": "measured",
-                "live_best_sample": "measured",
-                "grid_peak": "measured",
-            }.get(peak.get("method"), "measured")
-            self.scan_post_peak_detected_value.setText(
-                f"AZ={float(peak.get('az', 0.0)):.3f} EL={float(peak.get('el', 0.0)):.3f} "
-                f"({method})"
-            )
             self.scan_post_az_error_value.setText(f"{float(peak.get('az_error_deg', 0.0)):+.3f} deg")
             self.scan_post_el_error_value.setText(f"{float(peak.get('el_error_deg', 0.0)):+.3f} deg")
             total_error = float(peak.get("total_pointing_error_deg", peak.get("angular_error_deg", 0.0)))
@@ -1388,7 +1399,6 @@ EL +1  o--o--o--o--o
             cross_el_error = float(peak.get("cross_el_error_deg", peak.get("az_error_deg", 0.0)))
             self.scan_post_total_error_value.setToolTip(f"Cross-EL error: {cross_el_error:+.3f} deg")
         else:
-            self.scan_post_peak_detected_value.setText("-")
             self.scan_post_az_error_value.setText("-")
             self.scan_post_el_error_value.setText("-")
             self.scan_post_total_error_value.setText("-")
@@ -1399,9 +1409,25 @@ EL +1  o--o--o--o--o
         self.scan_post_dynamic_range_value.setText(
             f"{float(dynamic_range):.2f} dB" if dynamic_range is not None and math.isfinite(float(dynamic_range)) else "-"
         )
-        self.scan_post_az_width_value.setText(self._format_scan_width_value(az_width))
-        self.scan_post_el_width_value.setText(self._format_scan_width_value(el_width))
+        self.scan_post_measured_az_width_value.setText(self._format_scan_width_value(az_width))
+        self.scan_post_measured_el_width_value.setText(self._format_scan_width_value(el_width))
         self._show_solar_beam(result.get("solar_beam"))
+
+    @staticmethod
+    def _scan_comparison_peaks(result: dict, samples: list[dict]) -> tuple[dict | None, dict | None]:
+        best = result.get("best_point")
+        if not best and samples:
+            best = max(samples, key=lambda point: point["value"])
+        measured = make_peak_estimate(best) if best else None
+        estimate = result.get("peak_estimate") or {}
+        return measured, estimate if estimate.get("interpolation_used") else None
+
+    def _scan_peak_coordinates(self, peak: dict | None) -> str:
+        if not peak:
+            return "-"
+        if self._scan_active_center_mode == "tracking_relative" and "az_error_deg" in peak and "el_error_deg" in peak:
+            return f"ΔAZ {peak['az_error_deg']:+.3f}° · ΔEL {peak['el_error_deg']:+.3f}°"
+        return f"AZ {peak['az']:.3f}° · EL {peak['el']:.3f}°"
 
     def _show_solar_beam(self, fit: dict | None) -> None:
         for label in (self.scan_post_solar_title, self.scan_post_solar_value):
@@ -1409,9 +1435,14 @@ EL +1  o--o--o--o--o
         if not fit:
             return
         if fit["status"] == "accepted":
-            self.scan_post_solar_value.setText(f"{fit['beam_major_deg']:.3f}° × {fit['beam_minor_deg']:.3f}°")
+            self.scan_post_solar_value.setText(
+                f"AZ on sky {fit['beam_az_deg']:.3f}°\n"
+                f"EL {fit['beam_el_deg']:.3f}°\n"
+                f"Solar diameter {fit['solar_diameter_deg']:.3f}°"
+            )
             details = [
-                "Major and minor axes of the beam with the solar disk removed.",
+                "Beam widths on the sky with the solar disk removed. AZ is the cross-elevation direction.",
+                f"Major × minor axes {fit['beam_major_deg']:.3f}° × {fit['beam_minor_deg']:.3f}°.",
                 f"Uniform disk {fit['solar_diameter_deg']:.3f}° · {fit['disk_source']}.",
                 f"Fit residual {fit['rmse_db']:.3f} dB over {fit['sample_count']} measured raster points.",
             ]
@@ -1434,6 +1465,7 @@ EL +1  o--o--o--o--o
         self.scan_post_samples_value.setText("-")
         self.scan_post_grid_value.setText("-")
         self.scan_post_peak_detected_value.setText("-")
+        self.scan_post_interpolated_peak_value.setText("-")
         self.scan_post_fit_quality_value.setText("-")
         self.scan_post_fit_quality_value.setToolTip("")
         self.scan_post_el_cut_value.setText("-")
@@ -1445,8 +1477,8 @@ EL +1  o--o--o--o--o
         self.scan_post_min_value.setText("-")
         self.scan_post_max_value.setText("-")
         self.scan_post_dynamic_range_value.setText("-")
-        self.scan_post_az_width_value.setText("-")
-        self.scan_post_el_width_value.setText("-")
+        self.scan_post_measured_az_width_value.setText("-")
+        self.scan_post_measured_el_width_value.setText("-")
         self._show_solar_beam(None)
         for line in (
             self.scan_horizontal_minus3_line,
@@ -1554,6 +1586,10 @@ EL +1  o--o--o--o--o
             self.scan_metric_combo, self.scan_peak_estimator_combo,
         ):
             widget.setEnabled(enabled)
+        if enabled:
+            self._update_scan_interpolation()
+        else:
+            self.scan_interpolate_checkbox.setEnabled(False)
         self._refresh_scan_integration_label(active=not enabled)
 
     def _stop_scan_session(self) -> None:
@@ -1875,29 +1911,29 @@ EL +1  o--o--o--o--o
         return self._scan_combo_value(self.scan_strategy_combo, "grid") if hasattr(self, "scan_strategy_combo") else "grid"
 
     def _on_scan_interpolate_toggled(self, _checked: bool) -> None:
-        if not self._scan_visual_reset_pending:
+        if self._scan_current_result and not self._scan_visual_reset_pending:
             self._update_scan_interpolation()
             self._refresh_scan_path_visuals()
+            self._update_scan_postprocess_summary(self._scan_current_result)
+            self._update_scan_error_plot(self._scan_error_history)
 
     def _update_scan_interpolation(self) -> None:
         result = self._scan_current_result or {}
         heatmap = result.get("heatmap")
-        available = (
+        has_grid = (
             result.get("strategy") in {"grid", "adaptive"}
             and isinstance(heatmap, dict)
             and len(heatmap.get("az_values", [])) > 1
             and len(heatmap.get("el_values", [])) > 1
         )
-        tooltip = "Available after a completed 2D scan."
-        if available:
-            tooltip = "Fill between measured grid points. White rings show acquired samples."
-            if self.scan_interpolate_checkbox.isChecked() and self._scan_interpolated_heatmap is None:
-                self._scan_interpolated_heatmap = interpolate_heatmap(heatmap)
-                if self._scan_interpolated_heatmap is None:
-                    with QSignalBlocker(self.scan_interpolate_checkbox):
-                        self.scan_interpolate_checkbox.setChecked(False)
-                    available = False
-                    tooltip = "The measured grid cannot support interpolation."
+        if has_grid and self._scan_interpolated_heatmap is None:
+            self._scan_interpolated_heatmap = interpolate_heatmap(heatmap)
+        has_fit = bool((result.get("peak_estimate") or {}).get("interpolation_used"))
+        available = bool(result) and (self._scan_interpolated_heatmap is not None or has_fit)
+        tooltip = (
+            "Interpolate supported grid cells and show fitted profiles. Theoretical Error uses the fitted peak when available."
+            if available else "Interpolation is available when a completed scan has sufficient measurements."
+        )
         self.scan_interpolate_checkbox.setEnabled(available)
         self.scan_interpolate_checkbox.setToolTip(tooltip)
 
@@ -1909,19 +1945,26 @@ EL +1  o--o--o--o--o
             if (coords := self._scan_plot_coordinates(point)) is not None
         ]
         measured = [coords for coords, _value, _phase in samples]
+        lost = [
+            (coords, point.get("phase"))
+            for point in getattr(self, "_scan_lost_points", ())
+            if (coords := self._scan_plot_coordinates(point)) is not None
+        ]
+        lost_coords = [coords for coords, _phase in lost]
         current = self._scan_plot_coordinates(self._scan_current_point)
-        self.scan_heatmap_widget.set_scan_points(planned, measured, current)
+        self.scan_heatmap_widget.set_scan_points(planned, measured + lost_coords, current)
         x_min, x_max, y_min, y_max = self._scan_plot_bounds()
         self.scan_heatmap_widget.set_scan_bounds(x_min, x_max, y_min, y_max)
         current_result = getattr(self, "_scan_current_result", None) or {}
         strategy = current_result.get("strategy", self._scan_active_strategy())
-        image = self._scan_interpolated_heatmap if self.scan_interpolate_checkbox.isChecked() else None
+        show_interpolation = current_result and self.scan_interpolate_checkbox.isChecked()
+        image = self._scan_interpolated_heatmap if show_interpolation else None
         if strategy == "spiral":
             image = current_result.get("heatmap")
         self.scan_heatmap_widget.set_acquired_points(measured if image is not None else [])
-        peak = current_result.get("peak_estimate", {})
+        peak = current_result.get("peak_estimate") or {}
         self.scan_heatmap_widget.set_estimated_peak(
-            self._scan_plot_coordinates(peak) if peak.get("interpolation_used") else None,
+            self._scan_plot_coordinates(peak) if show_interpolation and peak.get("interpolation_used") else None,
         )
         if image is not None:
             self.scan_heatmap_widget.set_heatmap(image["az_values"], image["el_values"], image["grid"])
@@ -1947,6 +1990,9 @@ EL +1  o--o--o--o--o
                 [coords for coords, _value, _phase in dots], [value for _coords, value, _phase in dots],
                 size=symbol_size, levels=levels,
             )
+        lost_raster = [coords for coords, phase in lost if phase not in _SCAN_REFINEMENT_PHASES] if strategy in {"grid", "adaptive"} else []
+        width, height = self._scan_grid_cell_size()
+        self.scan_heatmap_widget.set_lost_points(lost_coords, lost_raster, cell_width=width, cell_height=height)
         try:
             self.scan_horizontal_plot.enableAutoRange(x=False)
             self.scan_horizontal_plot.setXRange(float(x_min), float(x_max), padding=0.0)
@@ -2035,27 +2081,34 @@ EL +1  o--o--o--o--o
             if samples and not el_cut:
                 perpendicular = "el" if axis == "az" else "az"
                 cut_key = f"relative_{perpendicular}_deg" if relative else perpendicular
-                best = max(samples, key=lambda sample: sample.get("value", float("-inf")))
+                best = max((sample for sample in samples if isinstance(sample.get("value"), (int, float))
+                            and math.isfinite(sample["value"])), key=lambda sample: sample["value"], default=None)
+                if best is None:
+                    return [], []
                 cut = best.get(cut_key)
                 samples = [sample for sample in samples if sample.get(cut_key) == cut]
         buckets: dict[float, float] = {}
         for sample in samples:
             coord = sample.get(axis_key)
             value = sample.get("value")
-            if not isinstance(coord, (int, float)) or not isinstance(value, (int, float)):
+            if not isinstance(coord, (int, float)) or not math.isfinite(coord):
                 continue
             key = round(float(coord), 6)
-            buckets[key] = max(float(value), buckets.get(key, float("-inf")))
+            if isinstance(value, (int, float)) and math.isfinite(value):
+                buckets[key] = max(float(value), buckets.get(key, float("-inf")))
+            else:
+                buckets.setdefault(key, float("-inf"))
         xs = sorted(buckets)
-        ys = [buckets[x] for x in xs]
+        ys = [buckets[x] if math.isfinite(buckets[x]) else float("nan") for x in xs]
         return xs, ys
 
     @staticmethod
     def _nearest_curve_value(xs: list[float], ys: list[float], target_x: float) -> float | None:
         if not xs or not ys or len(xs) != len(ys):
             return None
-        index = min(range(len(xs)), key=lambda idx: abs(xs[idx] - target_x))
-        return float(ys[index])
+        index = min((index for index, value in enumerate(ys) if math.isfinite(value)),
+                    key=lambda index: abs(xs[index] - target_x), default=None)
+        return float(ys[index]) if index is not None else None
 
     def _scan_measure(self, config: dict) -> dict:
         sdr_client = config["_scan_sdr_client"]
@@ -2130,15 +2183,21 @@ EL +1  o--o--o--o--o
     def _on_scan_point_measured(self, sample: dict) -> None:
         if self._scan_visual_reset_pending:
             self._clear_scan_visuals_for_new_scan()
-        self._scan_samples.append(sample)
-        _, unit = self._scan_metric_axis_metadata()
-        self.scan_last_measurement_label.setText(f"Last measurement {float(sample['value']):.2f} {unit}")
+        if sample.get("status") == "lost":
+            self._scan_lost_points.append(sample)
+            self.scan_last_measurement_label.setText(f"Point lost after {sample['attempts']} SDR attempts")
+        else:
+            self._scan_samples.append(sample)
+            _, unit = self._scan_metric_axis_metadata()
+            self.scan_last_measurement_label.setText(f"Last measurement {float(sample['value']):.2f} {unit}")
+        current = len(self._scan_samples) + len(getattr(self, "_scan_lost_points", ()))
+        total = max(self._scan_progress_total, current)
         if getattr(self, "telemetry", None) is not None:
             config = getattr(self, "_scan_active_config", {}) or {}
             metric = config.get("metric", "band_power")
             point = scan_point_record(
                 sample, scan_id=getattr(self, "_scan_telemetry_id", None),
-                index=len(self._scan_samples), metric=metric, unit=self._scan_metric_axis_metadata(metric)[1],
+                index=current, metric=metric, unit=self._scan_metric_axis_metadata(metric)[1],
             )
             self._publish_scan_event(
                 "scan_measurement", point,
@@ -2146,18 +2205,11 @@ EL +1  o--o--o--o--o
                 measured_monotonic=point["integration_ended_monotonic_s"] if point["qualified_iq"] else None,
                 valid=point["value"] is not None,
             )
-        eta_snapshot = self._scan_eta.point_completed(
-            current=len(self._scan_samples),
-            total=max(self._scan_progress_total, len(self._scan_samples)),
-        )
-        self._update_scan_eta_label(
-            current=len(self._scan_samples),
-            total=max(self._scan_progress_total, len(self._scan_samples)),
-            snapshot=eta_snapshot,
-        )
+        eta_snapshot = self._scan_eta.point_completed(current=current, total=total)
+        self._update_scan_eta_label(current=current, total=total, snapshot=eta_snapshot)
         self._write_scan_auto_export_sample(sample)
         self._refresh_scan_path_visuals()
-        best = max(self._scan_samples, key=lambda point: float(point.get("value", float("-inf"))))
+        best = max(self._scan_samples, key=lambda point: float(point["value"]), default=None)
         best_coords = self._scan_plot_coordinates(best)
         if best_coords is not None:
             cell_width, cell_height = self._scan_grid_cell_size()
@@ -2179,6 +2231,8 @@ EL +1  o--o--o--o--o
         self._scan_current_stage = stage
         if not self._scan_paused:
             self._set_scan_phase_label(stage)
+            if stage == "measure" and snapshot.get("attempt", 1) > 1:
+                self.scan_phase_label.setText(f"ACQUISITION · Attempt {snapshot['attempt']}")
         self._scan_current_point = point if stage in {"move", "settle", "measure"} else None
         planned_segment = snapshot.get("planned_segment")
         if planned_segment:
@@ -2216,7 +2270,8 @@ EL +1  o--o--o--o--o
         current = int(getattr(self, "_scan_progress_current", 0))
         total = int(getattr(self, "_scan_progress_total", 0))
         self.scan_progress_label.setText(f"{current}/{total}")
-        self.scan_eta_label.setText(f"Points: {len(self._scan_samples)} / {total}")
+        lost_count = len(getattr(self, "_scan_lost_points", ()))
+        self.scan_eta_label.setText(f"Points: {len(self._scan_samples) + lost_count} / {total}")
         self.status_bar.showMessage(detail, 5000)
 
     def _on_scan_completed(self, result: dict) -> None:
@@ -2241,9 +2296,8 @@ EL +1  o--o--o--o--o
         self._reset_scan_probe_offset()
         self._scan_current_point = None
         self._scan_current_stage = "completed"
-        self._scan_progress_current = int(len(result.get("samples", [])))
-        self._scan_progress_total = max(self._scan_progress_total, self._scan_progress_current)
-        peak = result.get("peak_estimate", {})
+        self._scan_progress_current = len(result.get("samples") or ()) + len(result.get("lost_points") or ())
+        self._scan_progress_total = self._scan_progress_current
         best = result.get("best_point", {})
         self.scan_progress_label.setText(f"{self._scan_progress_current}/{self._scan_progress_total}")
         completed_eta = {
@@ -2262,14 +2316,17 @@ EL +1  o--o--o--o--o
             self.scan_heatmap_widget.set_best_point(best_coords[0], best_coords[1], cell_width=cell_width, cell_height=cell_height)
         self._update_scan_interpolation()
         self._refresh_scan_path_visuals()
-        self._append_scan_error_history(peak)
+        measured, fitted = self._scan_comparison_peaks(result, result.get("samples", ()))
+        self._append_scan_error_history(measured, fitted)
         self._update_scan_error_plot(self._scan_error_history)
-        self._update_profile_markers(peak)
         self._update_scan_postprocess_summary(result)
         self._schedule_next_scan_sequence()
 
     def _update_scan_error_plot(self, error_trace: list[dict]) -> None:
-        points = [point for point in error_trace if isinstance(point, dict)]
+        points = self._scan_error_points(error_trace)
+        self.scan_error_peak_mode_label.setText(
+            "Interpolated peaks where available" if self.scan_interpolate_checkbox.isChecked() else "Measured peaks"
+        )
         y_extent = max(0.1, float(self.scan_span_spin.value()) / 2.0)
         self.scan_az_history_plot.setYRange(-y_extent, y_extent, padding=0.0)
         self.scan_el_history_plot.setYRange(-y_extent, y_extent, padding=0.0)
@@ -2286,9 +2343,14 @@ EL +1  o--o--o--o--o
         self.scan_az_error_curve.setData(az_x, az_y)
         self.scan_el_error_curve.setData(el_x, el_y)
 
-    def _append_scan_error_history(self, peak: dict) -> None:
-        if isinstance(peak, dict) and peak:
-            point = dict(peak)
+    def _scan_error_points(self, error_trace: list[dict]) -> list[dict]:
+        use_fit = self.scan_interpolate_checkbox.isChecked()
+        return [(point.get("_fitted_peak") or point) if use_fit else point
+                for point in error_trace if isinstance(point, dict)]
+
+    def _append_scan_error_history(self, measured: dict | None, fitted: dict | None) -> None:
+        if measured:
+            point = dict(measured, _fitted_peak=fitted)
             point.setdefault("timestamp", time.time())
             self._scan_error_history.append(point)
 
@@ -2339,41 +2401,55 @@ EL +1  o--o--o--o--o
             self.scan_next_wait_label.setText("0s")
             self._scan_repeat_countdown_timer.stop()
 
-    def _update_profile_markers(self, peak: dict) -> None:
+    def _update_profile_markers(
+        self, az_xs: list[float], az_ys: list[float], el_xs: list[float], el_ys: list[float],
+        measured: dict | None, fitted: dict | None,
+    ) -> tuple[list[float], list[float]]:
         relative = str(getattr(self, "_scan_active_center_mode", "fixed")).strip().lower() == "tracking_relative"
-        strategy = self._scan_active_strategy()
-        az_xs, az_ys = self._project_scan_profile(self._scan_samples, "az", relative=relative, strategy=strategy)
-        el_xs, el_ys = self._project_scan_profile(self._scan_samples, "el", relative=relative, strategy=strategy)
-        theoretical_az_x = 0.0 if relative else float(peak.get("theoretical_az", 0.0))
-        theoretical_el_y = 0.0 if relative else float(peak.get("theoretical_el", 0.0))
-        az_peak_x = float(peak.get("az_error_deg", 0.0)) if relative else float(peak.get("az", 0.0))
-        el_peak_y = float(peak.get("el_error_deg", 0.0)) if relative else float(peak.get("el", 0.0))
-        horizontal_theoretical_points = []
-        horizontal_real_points = []
-        vertical_theoretical_points = []
-        vertical_real_points = []
-        az_theoretical_metric = self._nearest_curve_value(az_xs, az_ys, theoretical_az_x)
-        az_peak_y = self._nearest_curve_value(az_xs, az_ys, az_peak_x)
-        el_theoretical_metric = self._nearest_curve_value(el_xs, el_ys, theoretical_el_y)
-        el_peak_metric = self._nearest_curve_value(el_xs, el_ys, el_peak_y)
-        if az_theoretical_metric is not None:
-            horizontal_theoretical_points.append({"pos": (theoretical_az_x, az_theoretical_metric)})
-        if az_peak_y is not None:
-            horizontal_real_points.append({"pos": (az_peak_x, az_peak_y)})
-        if el_theoretical_metric is not None:
-            vertical_theoretical_points.append({"pos": (el_theoretical_metric, theoretical_el_y)})
-        if el_peak_metric is not None:
-            vertical_real_points.append({"pos": (el_peak_metric, el_peak_y)})
-        self.scan_horizontal_theoretical_marker.setData(horizontal_theoretical_points)
-        self.scan_horizontal_real_marker.setData(horizontal_real_points)
-        self.scan_vertical_theoretical_marker.setData(vertical_theoretical_points)
-        self.scan_vertical_real_marker.setData(vertical_real_points)
+        fit_profiles = (fitted or {}).get("profile_fits", {})
+        fit_levels = []
+        for axis, xs, ys, theoretical, real, curve, marker in (
+            ("az", az_xs, az_ys, self.scan_horizontal_theoretical_marker, self.scan_horizontal_real_marker,
+             self.scan_horizontal_fit_curve, self.scan_horizontal_fit_marker),
+            ("el", el_xs, el_ys, self.scan_vertical_theoretical_marker, self.scan_vertical_real_marker,
+             self.scan_vertical_fit_curve, self.scan_vertical_fit_marker),
+        ):
+            reverse = axis == "el"
+            best_index = max((index for index, value in enumerate(ys) if math.isfinite(value)),
+                             key=ys.__getitem__, default=None)
+            if measured and best_index is not None:
+                target = 0.0 if relative else measured[f"theoretical_{axis}"]
+                target_value = self._nearest_curve_value(xs, ys, target)
+                theoretical_pos, real_pos = (target, target_value), (xs[best_index], ys[best_index])
+                theoretical.setData([{"pos": theoretical_pos[::-1] if reverse else theoretical_pos}])
+                real.setData([{"pos": real_pos[::-1] if reverse else real_pos}])
+            else:
+                theoretical.clear()
+                real.clear()
+            model = fit_profiles.get(axis)
+            if model is None or fitted is None:
+                curve.clear()
+                marker.clear()
+                fit_levels.append([])
+                continue
+            fit_xs = np.linspace(*model["bounds"], 65)
+            fit_ys = evaluate_profile_fit(model, fit_xs)
+            fit_peak = fitted[f"{axis}_error_deg"] if relative else fitted[axis]
+            fit_pos = (fit_peak, float(evaluate_profile_fit(model, fit_peak)))
+            curve.setData(*((fit_ys, fit_xs) if reverse else (fit_xs, fit_ys)))
+            marker.setData([{"pos": fit_pos[::-1] if reverse else fit_pos}])
+            fit_levels.append(fit_ys.tolist())
+        return fit_levels[0], fit_levels[1]
 
     def _clear_scan_profile_markers(self) -> None:
         self.scan_horizontal_theoretical_marker.setData([])
         self.scan_horizontal_real_marker.setData([])
         self.scan_vertical_theoretical_marker.setData([])
         self.scan_vertical_real_marker.setData([])
+        self.scan_horizontal_fit_curve.clear()
+        self.scan_vertical_fit_curve.clear()
+        self.scan_horizontal_fit_marker.clear()
+        self.scan_vertical_fit_marker.clear()
 
     def _publish_scan_event(
         self, kind: str, payload: dict, *, completed_epoch_s: float | None = None,
@@ -2414,7 +2490,12 @@ EL +1  o--o--o--o--o
                 self._set_scan_phase_label("paused" if self._scan_paused else self._scan_current_stage)
             elif state == "completed":
                 self._set_scan_phase_label("waiting" if self._scan_repeat_pending else "completed")
-                self._show_scan_outcome("Scan completed.")
+                lost_count = len(getattr(self, "_scan_lost_points", ()))
+                if lost_count:
+                    unit = "point" if lost_count == 1 else "points"
+                    self._show_scan_outcome(f"Scan completed with {lost_count} lost {unit}.")
+                else:
+                    self._show_scan_outcome("Scan completed.")
         if state in {"stopped", "error"}:
             self._scan_repeat_active = False
             self._scan_repeat_pending = False
@@ -2438,7 +2519,7 @@ EL +1  o--o--o--o--o
             self.status_bar.showMessage(f"Scan state: {state}", 3000)
 
     def _export_scan_error_csv(self) -> None:
-        points = [point for point in getattr(self, "_scan_error_history", []) if isinstance(point, dict)]
+        points = self._scan_error_points(getattr(self, "_scan_error_history", []))
         if not points:
             QMessageBox.information(self, "Scan", "Aucune courbe d'erreur a exporter.")
             return

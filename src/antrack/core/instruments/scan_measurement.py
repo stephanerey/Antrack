@@ -25,6 +25,9 @@ _CHECK_INTERVAL_S = 0.020
 # Drain both queued bursts and slow arrivals. This reduces buffer carry-over,
 # but cannot turn a receiver clock into a hardware acquisition timestamp.
 RECEIVE_GUARD_S = 0.1
+RETRYABLE_SCAN_READ_ERRORS = frozenset({
+    "source_timeout", "stream_error", "overflow", "timeout", "packet_gap", "discontinuity",
+})
 
 
 class ScanAcquisitionError(RuntimeError):

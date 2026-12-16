@@ -35,6 +35,9 @@ class HeatmapWidget(QWidget):
         self.estimated_marker = pg.ScatterPlotItem(symbol="d", size=12, brush=pg.mkBrush(70, 235, 245), pen=pg.mkPen("k"))
         self.estimated_marker.setZValue(25)
         self.estimated_marker.setToolTip("Estimated peak (cyan diamond)")
+        self.lost_marker = pg.ScatterPlotItem(symbol="x", size=13, brush=pg.mkBrush(255, 190, 255), pen=pg.mkPen("k"))
+        self.lost_marker.setZValue(15)
+        self.lost_marker.setToolTip("Point skipped after failed SDR reads")
         self.planned_marker = pg.ScatterPlotItem(size=8, brush=pg.mkBrush(180, 180, 180, 90), pen=pg.mkPen(120, 120, 120, 120))
         self.current_marker = pg.ScatterPlotItem(size=13, brush=pg.mkBrush(255, 170, 40, 220), pen=pg.mkPen("k"))
         self.best_outline = QGraphicsRectItem()
@@ -48,7 +51,10 @@ class HeatmapWidget(QWidget):
         self.plot.addItem(self.best_outline)
         self.plot.addItem(self.acquired_marker)
         self.plot.addItem(self.estimated_marker)
+        self.plot.addItem(self.lost_marker)
         self._grid_cell_items: list[QGraphicsRectItem] = []
+        self._lost_cell_items: list[QGraphicsRectItem] = []
+        self._lost_overlay_key = None
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -93,6 +99,33 @@ class HeatmapWidget(QWidget):
             self.estimated_marker.clear()
         else:
             self.estimated_marker.setData([point[0]], [point[1]])
+
+    def set_lost_points(
+        self,
+        points: list[tuple[float, float]],
+        raster_points: list[tuple[float, float]],
+        *,
+        cell_width: float,
+        cell_height: float,
+    ) -> None:
+        overlay_key = (tuple(points), tuple(raster_points), cell_width, cell_height)
+        if overlay_key == self._lost_overlay_key:
+            return
+        self._lost_overlay_key = overlay_key
+        for item in self._lost_cell_items:
+            self.plot.removeItem(item)
+        self._lost_cell_items.clear()
+        if not points:
+            self.lost_marker.clear()
+            return
+        self.lost_marker.setData(*zip(*points))
+        for az, el in raster_points:
+            cell = QGraphicsRectItem(az - cell_width / 2.0, el - cell_height / 2.0, cell_width, cell_height)
+            cell.setBrush(pg.mkBrush(155, 40, 160, 215))
+            cell.setPen(pg.mkPen(235, 130, 240))
+            cell.setZValue(4)
+            self.plot.addItem(cell)
+            self._lost_cell_items.append(cell)
 
     def set_grid_cells(
         self,
@@ -230,6 +263,7 @@ class HeatmapWidget(QWidget):
         self.sample_cells.clear()
         self.acquired_marker.clear()
         self.estimated_marker.clear()
+        self.set_lost_points([], [], cell_width=1.0, cell_height=1.0)
         self.planned_marker.clear()
         self.current_marker.clear()
         self.best_outline.setVisible(False)

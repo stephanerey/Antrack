@@ -6,6 +6,7 @@ from antrack.tracking.scan_peak import (
     estimate_cross_peak,
     estimate_cut_peak,
     estimate_grid_peak,
+    evaluate_profile_fit,
     interpolate_heatmap,
 )
 
@@ -38,6 +39,10 @@ def test_twisted_2d_lobe_and_its_elevation_cut_recover_true_peak():
     assert (peak["az"], peak["el"], peak["value"]) == pytest.approx((0.21, -0.24, -90.0))
     assert peak["discrete_peak"] == {"az": 0.0, "el": 0.0, "value": _beam(0.0, 0.0)}
     assert peak["fit_quality"]["rmse_db"] == pytest.approx(0.0, abs=1e-9)
+    az_curve = peak["profile_fits"]["az"]
+    el_curve = peak["profile_fits"]["el"]
+    assert evaluate_profile_fit(az_curve, [0.0, 0.21]) == pytest.approx([_beam(0.0, -0.24), -90.0])
+    assert evaluate_profile_fit(el_curve, [-0.24, 0.0]) == pytest.approx([-90.0, _beam(0.21, 0.0)])
 
     cut_az = peak["az"]
     cut = [_point(cut_az, el, _beam(cut_az, el)) for el in (-0.6, -0.4, -0.2, 0.0, 0.2)]
@@ -126,3 +131,14 @@ def test_display_interpolation_preserves_samples_and_does_not_fill_missing_cells
     assert np.isnan(rendered["grid"][1, 3])
     assert np.allclose(rendered["grid"][::2, ::2], grid, equal_nan=True)
     assert np.isnan(raw["grid"][1, 2])
+
+
+def test_lost_row_remains_in_the_grid_and_breaks_the_peak_neighborhood():
+    raster = [_point(az, el, _beam(az, el) if el != 1.0 else None)
+              for az in (-1.0, 0.0, 1.0) for el in (-2.0, -1.0, 0.0, 1.0, 2.0)]
+    heatmap = build_raster_heatmap(raster)
+    assert np.isnan(heatmap["grid"][3]).all()
+    assert np.isnan(interpolate_heatmap(heatmap, subdivisions=2)["grid"][5:8]).all()
+    peak = estimate_grid_peak(raster)
+    assert peak["method"] == "best_sample"
+    assert peak["fit_quality"]["reason"] == "incomplete_neighborhood"

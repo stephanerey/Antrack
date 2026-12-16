@@ -6,6 +6,7 @@ from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QDoubleSpinBox, QStatusBar, QWidget
 
 from antrack.gui.scan_ui import ScanUiMixin
+from antrack.tracking.scan_peak import build_raster_heatmap, estimate_grid_peak
 
 
 class _ScanView(QWidget, ScanUiMixin):
@@ -136,6 +137,90 @@ def test_grid_profiles_use_one_raster_row_and_the_measured_el_cut():
 
     assert ScanUiMixin._project_scan_profile(samples, "az", relative=True) == ([-1.0, 0.5], [-2.0, -7.0])
     assert ScanUiMixin._project_scan_profile(samples, "el", relative=True) == ([-0.25, 0.1, 0.25], [-19.0, -16.0, -18.0])
+
+
+def test_repeat_wait_switches_profiles_and_error_history_with_a_lost_grid_cell(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    view = _ScanView()
+    view._scan_active_center_mode = "current_position"
+    view._scan_active_config = {"strategy": "grid", "center_az_deg": 120.0, "center_el_deg": 36.0, "span_deg": 2.0}
+    view._scan_repeat_pending = True
+    azimuths = (119.0, 119.5, 120.0, 120.5, 121.0)
+    elevations = (35.0, 35.5, 36.0, 36.5, 37.0)
+    raster = [
+        {"az": az, "el": el, "theoretical_az": 120.0, "theoretical_el": 36.0, "phase": "main",
+         "value": -30.0 - 8 * (az - 120.1) ** 2 - 7 * (el - 36.2) ** 2}
+        for az in azimuths for el in elevations
+    ]
+    missing = {**raster[-1], "status": "lost", "value": None}
+    samples = raster[:-1]
+    mixed = [*samples, missing]
+    view._scan_plan_points = mixed
+    view._scan_samples = samples
+    view._scan_lost_points = [missing]
+    result = {"strategy": "grid", "samples": samples, "lost_points": [missing],
+              "peak_estimate": estimate_grid_peak(mixed), "heatmap": build_raster_heatmap(mixed),
+              "solar_beam": {"status": "accepted", "beam_major_deg": 0.5, "beam_minor_deg": 0.4,
+                             "beam_az_deg": 0.48, "beam_el_deg": 0.42,
+                             "solar_diameter_deg": 0.533, "disk_source": "ephemeris", "rmse_db": 0.01,
+                             "sample_count": 24}}
+    view._scan_current_result = result
+    view._append_scan_error_history(*view._scan_comparison_peaks(result, samples))
+    view._on_scan_state_changed("completed")
+    view._on_scan_interpolate_toggled(False)
+    assert view.scan_interpolate_checkbox.isEnabled()
+    assert view.scan_phase_label.text() == "WAITING FOR NEXT SCAN"
+    assert view.scan_az_error_curve.yData[0] == 0.0
+    assert view.scan_horizontal_fit_curve.xData is None
+    assert view.scan_post_peak_detected_value.text() == "AZ 120.000° · EL 36.000°"
+    assert view.scan_post_interpolated_peak_value.text() == "AZ 120.100° · EL 36.200°"
+    assert view.scan_post_samples_value.text() == "24 · 1 lost"
+    assert view.scan_post_measured_az_width_value.text() == "1.188°"
+    assert view.scan_post_measured_el_width_value.text() == "1.320°"
+    assert view.scan_post_solar_value.text().splitlines() == ["AZ on sky 0.480°", "EL 0.420°", "Solar diameter 0.533°"]
+    assert "0.500° × 0.400°" in view.scan_post_solar_value.toolTip()
+    assert len(view.scan_heatmap_widget._lost_cell_items) == 1
+    lost_cell = view.scan_heatmap_widget._lost_cell_items[0]
+
+    view.scan_interpolate_checkbox.setChecked(True)
+    assert len(view.scan_horizontal_fit_curve.xData) == 65
+    assert len(view.scan_vertical_fit_curve.yData) == 65
+    assert np.isclose(view.scan_az_error_curve.yData[0], 0.1)
+    assert np.isclose(view.scan_el_error_curve.yData[0], 0.2)
+    assert view.scan_heatmap_widget._lost_cell_items == [lost_cell]
+    assert len(view.scan_heatmap_widget.estimated_marker.points()) == 1
+    view.scan_interpolate_checkbox.setChecked(False)
+    assert view.scan_az_error_curve.yData[0] == 0.0
+    assert len(view.scan_heatmap_widget.estimated_marker.points()) == 0
+    view._reset_scan_postprocess_summary()
+    assert view.scan_post_measured_az_width_value.text() == "-"
+    assert view.scan_post_measured_el_width_value.text() == "-"
+    assert view.scan_post_solar_value.isHidden()
+    view.close()
+    app.processEvents()
+
+
+def test_completed_scan_with_only_lost_points_keeps_missing_cells_and_has_no_peak(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    view = _ScanView()
+    view._scan_active_center_mode = "current_position"
+    view._scan_active_config = {"strategy": "grid", "center_az_deg": 120.0, "center_el_deg": 35.0, "span_deg": 1.0}
+    lost = {"az": 120.0, "el": 35.0, "phase": "main", "status": "lost", "value": None}
+    view._scan_plan_points = [lost]
+    view._scan_lost_points = [lost]
+    view._on_scan_completed({"strategy": "grid", "samples": [], "lost_points": [lost], "best_point": None,
+                             "peak_estimate": None, "heatmap": build_raster_heatmap([lost])})
+    view._on_scan_state_changed("completed")
+    assert view.scan_post_samples_value.text() == "0 · 1 lost"
+    assert view.scan_post_peak_detected_value.text() == "-"
+    assert view.scan_post_interpolated_peak_value.text() == "-"
+    assert len(view.scan_heatmap_widget._lost_cell_items) == 1
+    assert view._scan_error_history == []
+    assert not view.scan_interpolate_checkbox.isEnabled()
+    view.close()
+    app.processEvents()
 
 
 def test_cross_profiles_keep_axis_samples_and_report_fit_fallback():

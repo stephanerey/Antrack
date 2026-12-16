@@ -188,6 +188,11 @@ def test_soapy_reads_have_local_reception_time_only(monkeypatch):
     assert settings.time_source == SOAPY_READ_CLOCK
     monkeypatch.setattr(type(client), "running", property(lambda _self: True))
     client.validate_scan_measurement(settings)
+    client._reset_if_iq_exists()
+    assert not client.snapshot_state()["scan_available"]
+    client.validate_scan_measurement(settings)
+    client._cache_iq_block(first.samples)
+    client.validate_scan_measurement(settings)
     old_gain = client.rf_gain
     client.update_rf_gain(old_gain + 1)
     client.update_rf_gain(old_gain)
