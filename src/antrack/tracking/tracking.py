@@ -140,6 +140,7 @@ class Tracker:
         self._command_lock = threading.Lock()
         self._runtime_settings_lock = threading.Lock()
         self._pending_runtime_settings = None
+        self._applied_runtime_revision = None
         self._unconfirmed_runtime_previous = None
         self._restore_runtime_after_cycle = None
         self._runtime_cycle_active = False
@@ -191,20 +192,28 @@ class Tracker:
         self._last_el_speed_requested = None
         self._last_rate_target = None
 
-    def stage_runtime_settings(self, settings: dict, allowed) -> bool:
+    @property
+    def runtime_settings_generation(self):
+        return self._motion_generation
+
+    def stage_runtime_settings(self, settings: dict, allowed, *, revision=None) -> bool:
         """Queue one private snapshot and acknowledge it after a tracking cycle."""
         with self._runtime_settings_lock:
-            if not self._runtime_cycle_active and self.settings == settings:
+            acknowledged = self.settings == settings if revision is None else self._applied_runtime_revision == revision
+            if not self._runtime_cycle_active and acknowledged:
                 self._pending_runtime_settings = None
                 self._unconfirmed_runtime_previous = None
                 return True
-            if self._pending_runtime_settings is None or self._pending_runtime_settings[0] != settings:
-                self._pending_runtime_settings = deepcopy(settings), allowed
+            pending = self._pending_runtime_settings
+            generation = self._motion_generation
+            if pending is None or pending[0] != settings or pending[2] != revision or pending[3] is not generation:
+                self._pending_runtime_settings = deepcopy(settings), allowed, revision, generation
             return False
 
     def cancel_runtime_settings(self) -> None:
         with self._runtime_settings_lock:
             self._pending_runtime_settings = None
+            self._applied_runtime_revision = None
             previous = self._unconfirmed_runtime_previous
             self._unconfirmed_runtime_previous = None
             if previous is not None:
@@ -220,6 +229,7 @@ class Tracker:
                 return False
             self.settings = deepcopy(settings)
             self._pending_runtime_settings = None
+            self._applied_runtime_revision = None
             self._unconfirmed_runtime_previous = None
         if diagnostics_changed:
             self._tracking_diag.close()
@@ -544,6 +554,7 @@ class Tracker:
                 return
             # Cancel later commands before waiting for the one already in flight.
             self._motion_generation = None
+            self.cancel_runtime_settings()
             try:
                 if self.tracking_manager is not None:
                     self.tracking_manager.unregister_tracker(self)
@@ -601,7 +612,7 @@ class Tracker:
         applied = False
         old_settings = self.settings
         try:
-            if update is not None and update[1]():
+            if update is not None and update[3] is generation and update[1]():
                 with self._runtime_settings_lock:
                     # Cancel or replace may have happened while checking the guard.
                     if self._pending_runtime_settings is update:
@@ -618,8 +629,9 @@ class Tracker:
         else:
             if applied:
                 with self._runtime_settings_lock:
-                    if self._pending_runtime_settings is update:
+                    if self._pending_runtime_settings is update and generation is self._motion_generation:
                         self._pending_runtime_settings = None
+                        self._applied_runtime_revision = update[2]
                         if self._unconfirmed_runtime_previous is None:
                             self._unconfirmed_runtime_previous = old_settings
                     else:

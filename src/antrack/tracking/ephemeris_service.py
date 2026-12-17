@@ -24,7 +24,7 @@ from antrack.tracking.horizons_precision import (
 from antrack.tracking.occultation import primary_occulting_body
 from antrack.tracking.pass_predictions import horizon_elevations
 from antrack.tracking.tracking import convert_float_to_hms, decimal_degrees_to_dms
-from antrack.tracking.satellites import TLERepository, DEFAULT_GROUPS as DEFAULT_TLE_GROUPS
+from antrack.tracking.satellites import DEFAULT_TLE_DOWNLOAD_TIMEOUT_S, DEFAULT_TLE_REFRESH_HOURS, TLERepository
 from antrack.tracking.radiosources import RadioSourceCatalog
 from antrack.tracking.spacecrafts import SpacecraftRepo
 from antrack.utils.paths import (
@@ -103,8 +103,8 @@ class EphemerisService:
         parent=None,
         tle_dir: Optional[str] = None,
         tle_groups: Optional[List[str]] = None,
-        tle_refresh_hours: float = 6.0,
-        tle_download_timeout_s: float = 8.0,
+        tle_refresh_hours: float = DEFAULT_TLE_REFRESH_HOURS,
+        tle_download_timeout_s: float = DEFAULT_TLE_DOWNLOAD_TIMEOUT_S,
         radiosrc_dir: Optional[str] = None,
         spacecraft_dir: Optional[str] = None,
         atnf_refresh_days: float = 7.0,
@@ -154,7 +154,7 @@ class EphemerisService:
         try:
             self._tle_repo = TLERepository(
                 tle_dir=tle_dir,
-                groups=tle_groups or DEFAULT_TLE_GROUPS,
+                groups=tle_groups,
                 refresh_hours=tle_refresh_hours,
                 download_timeout_s=tle_download_timeout_s,
                 logger=self.logger
@@ -255,9 +255,10 @@ class EphemerisService:
             return
         tle, data = config["TLE"], config["EPHEMERIS_DATA"]
         if self._tle_repo is not None:
-            self._tle_repo.refresh_delta = timedelta(hours=float(tle.get("refresh_hours", 6)))
-            self._tle_repo.download_timeout_s = max(1.0, float(tle.get("download_timeout_s", 8)))
-            self._tle_repo.set_groups(config["TLE_GROUPS"] or DEFAULT_TLE_GROUPS)
+            self._tle_repo.configure(
+                config["TLE_GROUPS"], refresh_hours=tle.get("refresh_hours", DEFAULT_TLE_REFRESH_HOURS),
+                download_timeout_s=tle.get("download_timeout_s", DEFAULT_TLE_DOWNLOAD_TIMEOUT_S),
+            )
         if self._rs_catalog is not None:
             self._rs_catalog.atnf_refresh_days = max(0.25, float(data.get("atnf_refresh_days", 7)))
             self._rs_catalog.download_timeout_s = max(1.0, float(data.get("catalog_download_timeout_s", 60)))
@@ -1202,6 +1203,8 @@ class EphemerisService:
         )
 
     def _compute_payload(self, obj_type: str, name: str, t) -> dict:
+        if not getattr(self.observer, "configured", True):
+            return {"az": None, "el": None, "el_now_deg": None, "data_error": "Site not configured"}
         az = el = dist_km = dist_au = None
         ra_hms = dec_dms = None
         data_error = None

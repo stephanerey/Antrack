@@ -85,6 +85,13 @@ from antrack.core.instruments.scan_measurement import (
     ScanIQMeasurement,
     ScanMeasurementSettings,
 )
+from antrack.core.instruments.sdr_profile import (
+    DEFAULT_SDRBRIDGE_BIND_HOST,
+    DEFAULT_SDRBRIDGE_BIND_PORT,
+    SDR_PROFILE_DEFAULTS,
+    SDR_SOURCE_MODES,
+    normalize_plot_refresh_fps,
+)
 
 from antrack.core.instruments.soapy_runtime import load_soapy, runtime_status
 
@@ -110,9 +117,6 @@ SMOOTHING_PRESETS = {
     "strong": 0.18,
 }
 
-SDR_SOURCE_MODES = ("soapy", "sdrbridge_udp", "simulation")
-DEFAULT_SDRBRIDGE_BIND_HOST = "127.0.0.1"
-DEFAULT_SDRBRIDGE_BIND_PORT = 7355
 _LIVE_IQ_MAX_AGE_S = 0.75
 
 
@@ -205,45 +209,45 @@ class SdrClient(QObject):
         self._display_timer.timeout.connect(self._maybe_publish_inline)
         self.stopped.connect(self._stop_display_timer_if_idle, Qt.QueuedConnection)
 
-        cfg = self._sdr_settings()
-        self.source_mode = str(cfg.get("source_mode", "soapy")).strip().lower()
+        cfg = {**SDR_PROFILE_DEFAULTS, **self._sdr_settings()}
+        self.source_mode = str(cfg["source_mode"]).strip().lower()
         if self.source_mode not in SDR_SOURCE_MODES:
             self.logger.warning("Unknown SDR source mode %s. Using Soapy direct.", self.source_mode)
             self.source_mode = "soapy"
-        self.udp_bind_host = str(cfg.get("udp_bind_host", DEFAULT_SDRBRIDGE_BIND_HOST)).strip()
-        self.udp_bind_port = cfg.get("udp_bind_port", DEFAULT_SDRBRIDGE_BIND_PORT)
+        self.udp_bind_host = str(cfg["udp_bind_host"]).strip()
+        self.udp_bind_port = cfg["udp_bind_port"]
         self.udp_peer_host = str(cfg.get("udp_peer_host") or "").strip() or None
         perf = self._performance_settings()
         self.cpu_optimized = bool(self._to_bool(perf.get("cpu_optimized", False)))
-        self.sample_rate = float(cfg.get("sample_rate_hz", 2_000_000.0))
-        self.center_freq = float(cfg.get("center_freq_hz", 137_000_000.0))
+        self.sample_rate = float(cfg["sample_rate_hz"])
+        self.center_freq = float(cfg["center_freq_hz"])
         self.receiver_freq_hz = float(cfg.get("receiver_freq_hz", self.center_freq))
-        self.buff_size = int(cfg.get("buffer_size", 16_384))
-        self.fft_fps = float(cfg.get("fft_fps", 20.0))
+        self.buff_size = int(cfg["buffer_size"])
+        self.fft_fps = float(cfg["fft_fps"])
         self.fft_size = int(cfg.get("fft_size", select_fft_size(self.sample_rate, self.buff_size)))
-        self.if_gain = int(cfg.get("if_gain", 40))
-        self.rf_gain = int(cfg.get("rf_gain", 4))
-        self.agc = bool(self._to_bool(cfg.get("agc", False)))
-        self.antenna = str(cfg.get("antenna", "Antenna A"))
-        self.noise_floor_ref_db = float(cfg.get("noise_floor_ref_db", -110.0))
-        self.snr_mode = str(cfg.get("snr_mode", "relative")).strip().lower() or "relative"
-        self.fft_size_mode = self._normalize_fft_size_mode(cfg.get("fft_size_mode", "auto"))
-        self.plot_refresh_fps = self._normalize_plot_refresh_fps(cfg.get("plot_refresh_fps", "auto"))
-        self.auto_table_enabled = bool(self._to_bool(cfg.get("auto_table", True)))
-        self.bias_tee = bool(self._to_bool(cfg.get("bias_tee", False)))
-        self.fm_notch = bool(self._to_bool(cfg.get("fm_notch", False)))
-        self.dab_notch = bool(self._to_bool(cfg.get("dab_notch", False)))
-        self.ppm = float(cfg.get("ppm", 0.0))
-        self.bandwidth_hz = float(cfg.get("bandwidth_hz", 25_000.0))
-        self.smoothing = self._normalize_smoothing(cfg.get("smoothing", "light"))
-        self.fft_window = str(cfg.get("fft_window", "blackman")).strip().lower()
+        self.if_gain = int(cfg["if_gain"])
+        self.rf_gain = int(cfg["rf_gain"])
+        self.agc = bool(self._to_bool(cfg["agc"]))
+        self.antenna = str(cfg["antenna"])
+        self.noise_floor_ref_db = float(cfg["noise_floor_ref_db"])
+        self.snr_mode = str(cfg["snr_mode"]).strip().lower() or "relative"
+        self.fft_size_mode = self._normalize_fft_size_mode(cfg["fft_size_mode"])
+        self.plot_refresh_fps = self._normalize_plot_refresh_fps(cfg["plot_refresh_fps"])
+        self.auto_table_enabled = bool(self._to_bool(cfg["auto_table"]))
+        self.bias_tee = bool(self._to_bool(cfg["bias_tee"]))
+        self.fm_notch = bool(self._to_bool(cfg["fm_notch"]))
+        self.dab_notch = bool(self._to_bool(cfg["dab_notch"]))
+        self.ppm = float(cfg["ppm"])
+        self.bandwidth_hz = float(cfg["bandwidth_hz"])
+        self.smoothing = self._normalize_smoothing(cfg["smoothing"])
+        self.fft_window = str(cfg["fft_window"]).strip().lower()
         if self.fft_window not in WINDOW_ENBW_FACTORS:
             self.fft_window = "blackman"
-        self.if_mode = str(cfg.get("if_mode", "auto")).strip().lower()
+        self.if_mode = str(cfg["if_mode"]).strip().lower()
         if self.if_mode not in {"auto", "2048", "450", "zero_if"}:
             self.if_mode = "auto"
-        self.source_index = int(cfg.get("source_index", 0))
-        self.source_key = str(cfg.get("source_key", "")).strip()
+        self.source_index = int(cfg["source_index"])
+        self.source_key = str(cfg["source_key"]).strip()
         self._apply_cpu_optimized_profile()
         self._heal_frequency_state()
         if self.source_mode == "sdrbridge_udp":
@@ -256,7 +260,7 @@ class SdrClient(QObject):
         self._fft_win_power = 1.0
         self._freq_axis = None
         self._freq_axis_key = None
-        self.data_storage = DataStorage(max_history_size=int(cfg.get("history_size", 150)))
+        self.data_storage = DataStorage(max_history_size=int(cfg["history_size"]))
         self.data_storage.set_compute_average_enabled(False)
         self.data_storage.set_compute_peak_max_enabled(False)
         self.data_storage.set_compute_peak_min_enabled(False)
@@ -289,14 +293,7 @@ class SdrClient(QObject):
 
     @staticmethod
     def _normalize_plot_refresh_fps(value: Any) -> float | None:
-        text = str(value or "auto").strip().lower()
-        if text in {"", "auto", "none"}:
-            return None
-        try:
-            fps = float(value)
-        except Exception:
-            return None
-        return float(max(1.0, fps))
+        return normalize_plot_refresh_fps(value)
 
     def _effective_fft_fps(self) -> float:
         if self.plot_refresh_fps is not None:
@@ -427,13 +424,16 @@ class SdrClient(QObject):
             return
         perf = self._performance_settings()
         self.fft_fps = float(max(1.0, min(self.fft_fps, float(perf.get("fft_fps", self.fft_fps)))))
-        plot_cap = self._normalize_plot_refresh_fps(perf.get("plot_refresh_fps", self.plot_refresh_fps))
-        if plot_cap is not None:
-            if self.plot_refresh_fps is None:
-                self.plot_refresh_fps = plot_cap
-            else:
-                self.plot_refresh_fps = float(max(1.0, min(self.plot_refresh_fps, plot_cap)))
+        self.plot_refresh_fps = self._capped_plot_refresh_fps(self.plot_refresh_fps)
         self.fft_size = int(self._clamp_fft_size(self.fft_size))
+
+    def _capped_plot_refresh_fps(self, requested: float | None) -> float | None:
+        if not self.cpu_optimized:
+            return requested
+        cap = self._normalize_plot_refresh_fps(self._performance_settings().get("plot_refresh_fps"))
+        if cap is None:
+            return requested
+        return cap if requested is None else min(requested, cap)
 
     def _emit_status(self, message: str) -> None:
         self.logger.info(message)
@@ -1689,6 +1689,9 @@ class SdrClient(QObject):
         else:
             mode = "manual"
             next_size = int(self._clamp_fft_size(int(fft_size)))
+        self._set_fft_configuration(mode, next_size)
+
+    def _set_fft_configuration(self, mode: str, next_size: int) -> None:
         if mode == self.fft_size_mode and next_size == int(self.fft_size):
             return
         self.fft_size_mode = mode
@@ -1704,12 +1707,7 @@ class SdrClient(QObject):
         self._emit_settings_changed()
 
     def set_plot_refresh_fps(self, fps: float | None) -> None:
-        normalized = None if fps is None else float(max(1.0, fps))
-        if normalized is not None and self.cpu_optimized:
-            perf = self._performance_settings()
-            cap = self._normalize_plot_refresh_fps(perf.get("plot_refresh_fps", normalized))
-            if cap is not None:
-                normalized = float(max(1.0, min(normalized, cap)))
+        normalized = self._capped_plot_refresh_fps(normalize_plot_refresh_fps(fps, strict=True))
         if normalized == self.plot_refresh_fps:
             return
         self.plot_refresh_fps = normalized
@@ -1889,6 +1887,7 @@ class SdrClient(QObject):
             "fft_size_mode": str(self.fft_size_mode),
             "fft_window": str(self.fft_window),
             "plot_refresh_fps": None if self.plot_refresh_fps is None else float(self.plot_refresh_fps),
+            "effective_plot_fps": self._effective_fft_fps(),
             "if_gain": int(self.if_gain),
             "rf_gain": int(self.rf_gain),
             "agc": bool(self.agc),

@@ -4,13 +4,16 @@ from threading import Event
 from types import SimpleNamespace
 
 import pytest
+from PyQt5.QtWidgets import QApplication, QWidget
 
 from antrack.core.antenna.types import AntennaConnectionMode
 from antrack.gui.motion_settings import MotionSettingsMixin
+from antrack.gui.settings_runtime import SettingsRuntimeMixin
 from antrack.tracking.pass_trackability import PreviewLimits
 from antrack.tracking.reacquisition import MotionEnvelope
 from antrack.tracking.tracking import Tracker, TrackedObject, automatic_tracking_elevation_allowed
 from antrack.tracking.tracking_manager import TrackingManager
+from antrack.utils.settings_loader import open_settings_snapshot, save_settings_batch
 
 
 class DummyThreadManager:
@@ -23,6 +26,9 @@ class DummyThreadManager:
 
     def start_thread(self, *_args):
         return None
+
+    def stop_thread(self, _name):
+        pass
 
 
 class RecordingTrackingManager(TrackingManager):
@@ -147,6 +153,77 @@ def test_tracking_settings_take_effect_together_without_restarting_motion():
     assert "move_up" in client.commands
     assert "stop_az" not in client.commands and "move_cw" not in client.commands
     assert tracker.stage_runtime_settings(new, lambda: True)
+
+
+@pytest.mark.parametrize("idle_first", [True, False])
+def test_wait_for_idle_does_not_share_next_cycle_permission(tmp_path, idle_first):
+    app = QApplication.instance() or QApplication([])
+    path = tmp_path / "settings.json"
+    path.write_text('{"schema_version": 1}', encoding="utf-8")
+    snapshot = save_settings_batch(open_settings_snapshot(path), _tracking_settings())
+
+    class Runtime(QWidget, SettingsRuntimeMixin, MotionSettingsMixin):
+        pass
+
+    view = Runtime()
+    view.settings = snapshot.settings
+    view.setup_settings_runtime(snapshot)
+    client = AxisDriverClient()
+    target = _tracked_object()
+    target.az_set, target.el_set = 35.0, 20.04
+    view.tracker = Tracker(client, settings=view.settings, thread_manager=None, tracked_object=target)
+    tracking = True
+    view.tracker.is_running = lambda: tracking
+
+    def save_change(key, value, next_cycle):
+        nonlocal snapshot
+        snapshot = save_settings_batch(snapshot, {"ANTENNA": {key: value}})
+        view._schedule_settings_activation(snapshot, {("ANTENNA", key)}, allow_cycle=next_cycle)
+
+    try:
+        view.tracker.step()
+        client.commands.clear()
+        changes = [("AZ_SPEED_FAR_TRACKING", 450, False), ("EL_TRACKING_ERROR_THRESHOLD", 0.03, True)]
+        if not idle_first:
+            changes.reverse()
+        for change in changes:
+            save_change(*change)
+        view.tracker.step()
+        view._apply_pending_settings()
+
+        assert view.settings["ANTENNA"]["el_tracking_error_threshold"] == 0.03
+        assert view.tracker.settings["ANTENNA"]["az_speed_far_tracking"] == 500
+        assert ("set_az_speed", 450) not in client.commands
+        assert view._settings_pending["tracking"].fields == {("ANTENNA", "AZ_SPEED_FAR_TRACKING")}
+
+        tracking = False
+        client.commands.clear()
+        view._apply_pending_settings()
+        assert not view._settings_pending
+        assert view.tracker.settings["ANTENNA"]["az_speed_far_tracking"] == 450
+        assert client.commands == []
+    finally:
+        view.close_settings_runtime()
+        view.deleteLater()
+        app.processEvents()
+
+
+@pytest.mark.parametrize("consumed", [False, True])
+def test_a_cycle_revision_is_not_valid_after_stop_and_restart(consumed):
+    client = AxisDriverClient()
+    old = _tracking_settings()
+    tracker = Tracker(client, settings=old, thread_manager=DummyThreadManager(), tracked_object=_tracked_object())
+    new = {"ANTENNA": {**old["ANTENNA"], "az_speed_far_tracking": 450}}
+    assert not tracker.stage_runtime_settings(new, lambda: True, revision=1)
+    if consumed:
+        tracker.step()
+        assert tracker.settings == new
+    tracker.stop()
+    tracker.start()
+    client.commands.clear()
+    tracker.step()
+    assert tracker.settings == old
+    assert ("set_az_speed", 450) not in client.commands
 
 
 def test_tracking_settings_defer_during_scan_and_stop_keeps_priority():

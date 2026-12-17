@@ -12,6 +12,7 @@ from PyQt5.QtCore import QSettings, QSignalBlocker, Qt, QTimer, QUrl, pyqtSignal
 from PyQt5.QtGui import QDesktopServices, QKeySequence
 from PyQt5.QtWidgets import (
     QApplication,
+    QCheckBox,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
@@ -41,11 +42,12 @@ from antrack.core.application_config import (
     APPLICATION_SECTION, APPLICATION_SETTING_KEYS, LEGACY_APPLICATION_SECTION, ApplicationSettings, ApplicationSettingsError,
     load_application_settings,
 )
+from antrack.core.antenna.config import load_antenna_connection_config
 from antrack.core.time_config import TIME_SYNC_SECTION
 from antrack.gui.favorites import FavoriteTargets
 from antrack.gui.flyby_precision_ui import FlybyPrecisionPage
 from antrack.gui.horizon_settings_ui import HorizonSettingsPage
-from antrack.gui.instruments.sdr_settings import DISPLAY_DEFAULTS
+from antrack.gui.instruments.sdr_settings import sdr_setting_default
 from antrack.gui.settings_editors import _BOOL, _decode_favorites, _text_label, make_editor
 from antrack.gui.settings_presentation import (
     CHOICE_LABELS, LABELS, PAGE_BY_ID, PAGES, SPEED_MATRIX, TOLERANCE_MATRIX,
@@ -54,15 +56,18 @@ from antrack.gui.settings_presentation import (
 from antrack.gui.time_sync_ui import TimeSyncPage
 from antrack.tracking.horizon import HORIZON_SECTION
 from antrack.tracking.horizons_precision import PRECISION_SECTION
-from antrack.tracking.motion_refresh import motion_setting_value
+from antrack.tracking.motion_refresh import motion_setting_value, tracking_speed_ranges
+from antrack.tracking.pass_trackability import PreviewLimits
+from antrack.tracking.satellites import DEFAULT_TLE_DOWNLOAD_TIMEOUT_S, DEFAULT_TLE_REFRESH_HOURS, effective_tle_groups
 from antrack.utils.qt_settings import open_qt_preferences
-from antrack.utils.settings_activation import activation_group
+from antrack.utils.settings_activation import activation_group, replace_settings_fields
 from antrack.utils.settings_loader import (
     SettingsConflictError, SettingsSnapshot, open_settings_snapshot, preview_settings_batch, rebase_settings_changes,
     save_settings_batch,
 )
 from antrack.utils.settings_schema import (
-    SETTINGS_SCHEMA, SettingSpec, get_setting_spec, pointing_server_settings, scan_settle_timeout_margin_s,
+    SETTINGS_SCHEMA, ObserverSettingsError, SettingSpec, get_setting_spec, observer_site_config, pointing_server_settings,
+    scan_settle_timeout_margin_s,
     validate_settings,
 )
 
@@ -132,14 +137,17 @@ class SettingsDialog(QDialog):
 
     file_saved = pyqtSignal(object, object)
     preferences_saved = pyqtSignal(object)
-    retry_requested = pyqtSignal()
-    revert_requested = pyqtSignal()
+    retry_requested = pyqtSignal(str)
+    revert_requested = pyqtSignal(str)
 
     def __init__(
         self, snapshot: SettingsSnapshot, parent=None, *, qt_settings: QSettings | None = None,
         qt_defaults: Mapping[str, object] | None = None, audio_outputs: Iterable[tuple[str, str]] = (),
         axis_parameters: QWidget | None = None, flyby_precision: FlybyPrecisionPage | None = None,
         time_sync: TimeSyncPage | None = None, tracking_active: Callable[[], bool] | None = None,
+        tracking_generation: Callable[[], object] | None = None,
+        active_settings: Callable[[], Mapping] | None = None,
+        check_approval: Callable[[SettingsSnapshot, set[_FieldId]], object] | None = None,
         pointing_status: Callable[[], str] | None = None,
         axis_parameters_factory: Callable[[], QWidget] | None = None,
         flyby_precision_factory: Callable[[], FlybyPrecisionPage] | None = None,
@@ -148,6 +156,11 @@ class SettingsDialog(QDialog):
         self.setWindowTitle("Settings")
         self.resize(940, 660)
         self._snapshot = snapshot
+        self._reviewed_values = self._effective_map(snapshot)
+        self._active_settings = active_settings or (lambda: snapshot.settings)
+        self._check_approval = check_approval
+        self._tracking_generation = tracking_generation
+        self.confirmed_tracking_generation = None
         self._is_json = snapshot.path.suffix.casefold() == ".json"
         self._qt = qt_settings if qt_settings is not None else (None if self._is_json else open_qt_preferences())
         self._qt_defaults = dict(qt_defaults or {})
@@ -156,10 +169,12 @@ class SettingsDialog(QDialog):
         self._draft: _Draft = {}
         self._reload_fields: set[_FieldId] = set()
         self._external_conflict = False
+        self._external_review_pending = False
         self._errors: dict[_FieldId, str] = {}
         self._fields: dict[_FieldId, _Field] = {}
         self._editors: dict[_FieldId, QWidget] = {}
         self._error_labels: dict[_FieldId, QLabel] = {}
+        self._speed_ranges = None
         self._tree_items = {}
         self._sections = {}
         self._page_id = "startup"
@@ -318,8 +333,8 @@ class SettingsDialog(QDialog):
                     value = getattr(pointing_server_settings(self._snapshot.settings), key.lower())
                 elif section == "ANTENNA":
                     value = motion_setting_value(runtime.get(section, {}), key.lower())
-                elif section == "SDR" and value is None:
-                    value = DISPLAY_DEFAULTS.get(key.lower())
+                if value is None:
+                    value = self._inherited_value(self._snapshot, identity)
                 fields[identity] = _file_field(section, key, explicit.get(identity, self._text_value(value)), spec,
                                                unset=identity not in explicit)
         for identity, value in explicit.items():
@@ -336,6 +351,22 @@ class SettingsDialog(QDialog):
         fields.update(self._preference_fields(explicit))
         self._fields = fields
         self._rebuild_navigation()
+
+    @staticmethod
+    def _inherited_value(snapshot: SettingsSnapshot, identity: _FieldId):
+        section, key = identity
+        if section in {"SDR", "PERFORMANCE"}:
+            return sdr_setting_default(snapshot.settings, section, key)
+        if section == "AXIS_DRIVER" and key in {"COMPORT", "BAUDRATE"}:
+            return getattr(load_antenna_connection_config({}).axis_driver, key.lower())
+        if section == "TLE":
+            return {"REFRESH_HOURS": DEFAULT_TLE_REFRESH_HOURS,
+                    "DOWNLOAD_TIMEOUT_S": DEFAULT_TLE_DOWNLOAD_TIMEOUT_S}.get(key)
+        if section == "ANTENNA" and key in {"AZ_FORBIDDEN_RANGES", "EL_FORBIDDEN_RANGES"}:
+            limits = PreviewLimits.from_settings(snapshot.settings)
+            ranges = limits.az_forbidden if key.startswith("AZ") else limits.el_forbidden
+            return ", ".join(f"{low:g}-{high:g}" for low, high in ranges)
+        return None
 
     def _preference_fields(self, explicit) -> dict[_FieldId, _Field]:
         defaults = {
@@ -489,6 +520,7 @@ class SettingsDialog(QDialog):
         self._description.setText(page.description)
         self._editors.clear()
         self._error_labels.clear()
+        self._speed_ranges = None
         self._sections.clear()
         if page_id == "axis_readback" and self.axis_parameters_page is None and self._make_axis_parameters is not None:
             self.axis_parameters_page = self._make_axis_parameters()
@@ -537,6 +569,16 @@ class SettingsDialog(QDialog):
         if page_id == "speeds":
             self._add_axis_matrix(layout, fields, "Controller speeds", SPEED_MATRIX, "controller units")
             self._add_axis_matrix(layout, fields, "Thresholds and tolerances", TOLERANCE_MATRIX, "°")
+            self._speed_ranges = _text_label()
+            self._speed_ranges.setAccessibleName("Effective tracking speed ranges")
+            layout.addWidget(self._speed_ranges)
+        elif page_id == "observer":
+            try:
+                configured = observer_site_config(self._snapshot.settings) is not None
+            except ObserverSettingsError:
+                configured = False
+            if not configured:
+                layout.addWidget(_text_label("Site not configured. Enter latitude, longitude and altitude to enable astronomical pointing."))
         elif page_id == "references":
             self._add_reference_matrix(layout, fields)
         groups: dict[str, list[_Field]] = {}
@@ -545,9 +587,16 @@ class SettingsDialog(QDialog):
         for group, entries in groups.items():
             self._add_group(layout, page_id, group, entries)
         if page_id == "tle":
+            layout.addWidget(_text_label("Checked groups are used in the Target catalog. Keep at least one group or restore the default selection."))
+            row = QHBoxLayout()
             add = QPushButton("Add catalog group…")
             add.clicked.connect(self._add_tle_group)
-            layout.addWidget(add, alignment=Qt.AlignLeft)
+            row.addWidget(add)
+            restore = QPushButton("Restore default groups")
+            restore.clicked.connect(lambda: self._replace_tle_group_draft({}))
+            row.addWidget(restore)
+            row.addStretch(1)
+            layout.addLayout(row)
         if page_id == "flyby_precision" and self.flyby_precision_page is not None:
             layout.addWidget(self.flyby_precision_page, 1)
             self.flyby_precision_page.show()
@@ -562,6 +611,7 @@ class SettingsDialog(QDialog):
             self._status_timer.start()
         layout.addStretch(1)
         self._form_scroll.setWidget(content)
+        self._refresh_speed_ranges()
 
     def _refresh_pointing_status(self) -> None:
         if self._pointing_status_label is not None:
@@ -581,6 +631,17 @@ class SettingsDialog(QDialog):
         for field in fields:
             label = _text_label(field.label)
             box = self._field_box(field)
+            identity = self._identity(*field.identity)
+            if identity[0] == "TLE_GROUPS":
+                key = identity[1]
+                selected = key in self._tle_group_values()
+                label = QCheckBox(field.label)
+                label.setChecked(selected)
+                label.setAccessibleName(f"Use the {key.lower()} catalog group")
+                label.toggled.connect(lambda enabled, name=key: self._toggle_tle_group(name, enabled))
+                box.setEnabled(selected)
+                form.addRow(label, box)
+                continue
             label.setBuddy(self._editors[self._identity(*field.identity)])
             form.addRow(label, box)
         if page_id == "axis_driver" and group != "Serial link and devices":
@@ -650,15 +711,18 @@ class SettingsDialog(QDialog):
         editor.setObjectName(f"setting:{identity[0]}/{identity[1]}")
         editor.setAccessibleName(field.label)
         self._editors[identity] = editor
+        inherited = identity[1].lower() in self._snapshot.settings.get(identity[0], {})
+        source = "Saved override"
+        if field.unset:
+            source = "Inherited from profile defaults" if inherited else "Built-in default" if field.value else "Unset"
         metadata = " · ".join(item for item in (
-            f"{identity[0]}.{identity[1]}", field.unit, field.activation,
-            "Uses default" if field.unset else "Saved override", field.help,
+            f"{identity[0]}.{identity[1]}", field.unit, field.activation, source, field.help,
         ) if item)
         editor.setToolTip(metadata)
         row.addWidget(editor, 1)
         if field.unit and not compact:
             row.addWidget(_text_label(field.unit, role="muted"))
-        if not field.readonly and self._is_json:
+        if not field.readonly and self._is_json and identity[0] != "TLE_GROUPS":
             reset = QToolButton()
             reset.setText("↶")
             reset.setToolTip("Reset to default")
@@ -667,7 +731,7 @@ class SettingsDialog(QDialog):
             row.addWidget(reset)
         column.addLayout(row)
         if not compact and field.unset:
-            column.addWidget(_text_label("Inherited" if field.value else "Uses default", role="muted"))
+            column.addWidget(_text_label(source, role="muted"))
         error = _text_label(self._errors.get(identity, ""), role="danger")
         error.setVisible(bool(error.text()))
         self._error_labels[identity] = error
@@ -692,6 +756,8 @@ class SettingsDialog(QDialog):
                     value = scan_settle_timeout_margin_s(cleared.settings)
                 elif _PREFERENCE_KEYS.get(identity) == _FAVORITES:
                     value = self._qt_defaults.get(_FAVORITES, {})
+                if value is None:
+                    value = self._inherited_value(cleared, identity)
                 value = self._text_value(value)
             except (IniError, ValueError):
                 value = ""
@@ -708,6 +774,11 @@ class SettingsDialog(QDialog):
                 same = json.loads(value) == json.loads(original)
             except ValueError:
                 pass
+        if identity[0] == "TLE_GROUPS":
+            groups = self._tle_group_values()
+            if groups[identity[1]] != value:
+                self._replace_tle_group_draft({**groups, identity[1]: value}, rebuild=False)
+            return
         if same:
             self._draft.pop(identity, None)
         else:
@@ -721,16 +792,67 @@ class SettingsDialog(QDialog):
             return
         if not key or not all(character.isalnum() or character in "_-" for character in key):
             self.status.setText("Use letters, digits, hyphens or underscores for a catalog group ID.")
-        elif ("TLE_GROUPS", key) in self._fields:
+        elif key in self._tle_group_values():
             self._focus_field(("TLE_GROUPS", key))
         else:
-            self._draft["TLE_GROUPS", key] = ""
+            self._replace_tle_group_draft({**self._tle_group_values(), key: ""}, focus=key)
+
+    def _tle_group_values(self) -> dict[str, str]:
+        stored = self._snapshot.raw_settings.get("TLE_GROUPS", {})
+        groups = {key.upper(): value for key, value in stored.items()}
+        edited = [(key, value) for (section, key), value in self._draft.items() if section == "TLE_GROUPS"]
+        for key, value in edited:
+            if value is None:
+                groups.pop(key, None)
+            else:
+                groups[key] = value
+        return {name.upper(): groups.get(name.upper(), "") for name in effective_tle_groups(groups)}
+
+    def _replace_tle_group_draft(self, groups, *, focus=None, rebuild=True) -> None:
+        stored = {key.upper(): value for key, value in self._snapshot.raw_settings.get("TLE_GROUPS", {}).items()}
+        for identity in tuple(self._draft):
+            if identity[0] == "TLE_GROUPS":
+                self._draft.pop(identity)
+        for key in stored:
+            if key not in groups:
+                self._draft["TLE_GROUPS", key] = None
+        for key, value in groups.items():
+            if key not in stored or stored[key] != value:
+                self._draft["TLE_GROUPS", key] = value
+        if rebuild:
             self._load_fields()
-            self.open_page("tle", ("TLE_GROUPS", key))
-            self._check_current()
+            self.open_page("tle", ("TLE_GROUPS", focus) if focus is not None else None)
+        self._check_current()
+
+    def _toggle_tle_group(self, key: str, enabled: bool) -> None:
+        groups = self._tle_group_values()
+        if enabled:
+            groups.setdefault(key, "")
+        else:
+            groups.pop(key, None)
+        if not groups:
+            self._show_page("tle")
+            self.status.setText("Keep at least one catalog group or restore the default groups.")
+            return
+        self._replace_tle_group_draft(groups, focus=key if enabled else None)
+        if not enabled:
+            self.status.setText(f"{key.lower()} will be removed from the Target catalog on Apply.")
 
     def _reset_page(self) -> None:
         self._reset_fields(identity for identity in self._fields if self._route(identity) == self._page_id)
+
+    def _refresh_speed_ranges(self) -> None:
+        if self._speed_ranges is None:
+            return
+        changes = {key: value for (section, key), value in self._draft.items() if section == "ANTENNA"}
+        try:
+            snapshot = preview_settings_batch(self._snapshot, {"ANTENNA": changes}) if changes else self._snapshot
+            ranges = [tracking_speed_ranges(snapshot.settings.get("ANTENNA", {}), axis) for axis in ("az", "el")]
+        except (IniError, TypeError, ValueError):
+            self._speed_ranges.clear()
+            return
+        self._speed_ranges.setText("\n".join(band for band, _ in ranges) +
+                                   "".join(f"\nWarning · {warning}" for _, warning in ranges if warning))
 
     def _reset_fields(self, identities: Iterable[_FieldId]) -> None:
         if not self._is_json:
@@ -838,13 +960,16 @@ class SettingsDialog(QDialog):
                 changes.setdefault(section, {})[key] = value
         if changes:
             candidate = {section.upper(): dict(values) for section, values in self._snapshot.settings.items()}
+            defaults = (self._snapshot.document or {}).get("default", {})
             for section, values in changes.items():
                 options = candidate.setdefault(section.upper(), {})
+                inherited = {} if section.upper() in {"FAVORITES", "NOISE_MONITOR"} else defaults
                 for key, value in values.items():
-                    if value is None:
-                        options.pop(key.lower(), None)
+                    key = key.lower()
+                    if value is None and key not in inherited:
+                        options.pop(key, None)
                     else:
-                        options[key.lower()] = value
+                        options[key] = inherited[key] if value is None else value
             keys = (self._identity(section, key) for section, values in changes.items() for key in values)
             errors.update(validate_settings(candidate, keys))
         return changes, preferences, errors
@@ -852,6 +977,7 @@ class SettingsDialog(QDialog):
     def _check_current(self) -> bool:
         if self._saving:
             return True
+        self._refresh_speed_ranges()
         try:
             changes, preferences, errors = self._batch()
         except (IniError, OSError, ValueError) as exc:
@@ -870,6 +996,8 @@ class SettingsDialog(QDialog):
             self.status.setText(f"{section} / {key} · {message}")
         elif self._external_conflict:
             self.status.setText("Settings changed outside this draft. Reload to review the differences.")
+        elif self._external_review_pending and not self._reload_fields:
+            self.status.setText("External changes to review. Use Reload from disk.")
         elif pending:
             self.status.setText("Unsaved changes" if not self._reload_fields else "Review disk changes, then Apply to activate them.")
         else:
@@ -878,14 +1006,35 @@ class SettingsDialog(QDialog):
 
     @staticmethod
     def _effective_map(snapshot: SettingsSnapshot) -> dict[_FieldId, object]:
-        return {(section.upper(), key.upper()): value
-                for section, values in snapshot.settings.items() for key, value in values.items()}
+        settings = dict(snapshot.settings)
+        if snapshot.document is not None and "default" in snapshot.document:
+            settings["DEFAULT"] = snapshot.document["default"]
+        return {(section.upper(), key.upper()): value for section, values in settings.items() for key, value in values.items()}
 
     def _changed_keys(self, latest: SettingsSnapshot) -> set[_FieldId]:
-        before = self._effective_map(self._snapshot)
-        after = self._effective_map(latest)
+        def explicit(snapshot):
+            return {(section.upper(), key.upper()): value for section, values in snapshot.raw_settings.items()
+                    for key, value in values.items()}
+
+        return (self._different_keys(self._effective_map(self._snapshot), self._effective_map(latest))
+                | self._different_keys(explicit(self._snapshot), explicit(latest)))
+
+    @staticmethod
+    def _different_keys(before: dict, after: dict) -> set[_FieldId]:
         missing = object()
-        return {key for key in before.keys() | after.keys() if before.get(key, missing) != after.get(key, missing)}
+        return {key for key in before.keys() | after.keys()
+                if before.get(key, missing) != after.get(key, missing)
+                or type(before.get(key, missing)) is not type(after.get(key, missing))}
+
+    def check_external_changes(self) -> None:
+        try:
+            latest = open_settings_snapshot(self._snapshot.path)
+        except (IniError, OSError, ValueError) as exc:
+            self.status.setText(f"Could not read changes on disk · {exc}")
+            return
+        self._external_review_pending = bool(self._changed_keys(latest)
+                                             or self._different_keys(self._reviewed_values, self._effective_map(latest)))
+        self._check_current()
 
     def _adopt_snapshot(self, latest: SettingsSnapshot) -> None:
         focused = QApplication.focusWidget()
@@ -905,6 +1054,7 @@ class SettingsDialog(QDialog):
         """Refresh intact fields when a direct control saves a new revision."""
         if self._saving or snapshot.path != self._snapshot.path:
             return
+        self._reviewed_values = self._effective_map(snapshot)
         try:
             changes, _, errors = self._batch()
             if errors and set(self._draft) & self._changed_keys(snapshot):
@@ -919,12 +1069,16 @@ class SettingsDialog(QDialog):
         for identity in requested - outstanding:
             self._draft.pop(identity, None)
         self._adopt_snapshot(snapshot)
+        self.check_external_changes()
 
     def _reload_from_disk(self) -> None:
         try:
             latest = open_settings_snapshot(self._snapshot.path)
-            changed = self._changed_keys(latest)
+            after = self._effective_map(latest)
+            unreviewed = self._different_keys(self._reviewed_values, after)
+            changed = self._changed_keys(latest) | unreviewed
             if not changed:
+                self._external_review_pending = False
                 self._adopt_snapshot(latest)
                 self.status.setText("The settings file has no changes.")
                 return
@@ -944,8 +1098,7 @@ class SettingsDialog(QDialog):
                 use_disk = box.clickedButton() is discard
                 if not use_disk and box.clickedButton() is not keep:
                     return
-            before = self._effective_map(self._snapshot)
-            after = self._effective_map(latest)
+            before = {**self._effective_map(self._snapshot), **self._reviewed_values}
             preview = "\n".join(f"{section}.{key}  {before.get((section, key), 'default')} → {after.get((section, key), 'default')}"
                                 for section, key in sorted(changed))
             box = QMessageBox(
@@ -962,22 +1115,38 @@ class SettingsDialog(QDialog):
                     self.horizon_page.load_settings(latest.settings)
                 if self.time_sync_page is not None and any(section == TIME_SYNC_SECTION for section, _ in changed):
                     self.time_sync_page.load_settings(latest.settings)
-            self._reload_fields.update(changed)
+            self._reload_fields.update(unreviewed)
+            self._external_review_pending = False
             self._adopt_snapshot(latest)
         except (IniError, OSError, ValueError) as exc:
             self.status.setText(f"Could not reload settings · {exc}")
 
+    def _tracking_change_summary(self, keys: set[_FieldId], candidate: SettingsSnapshot) -> str:
+        tracking = {key for key in keys if activation_group(*key) == "tracking"}
+        if not tracking:
+            return ""
+        active = self._active_settings()
+        before = active.get("ANTENNA", {})
+        after = replace_settings_fields(active, candidate.settings, tracking).get("ANTENNA", {})
+        effects = tracking | {("ANTENNA", f"{axis}_{phase}_ERROR_THRESHOLD")
+                              for axis in ("AZ", "EL") for phase in ("TRACKING", "APPROACH", "CLOSE")}
+        lines = []
+        for key in sorted(effects):
+            old, new = (motion_setting_value(options, key[1].lower()) for options in (before, after))
+            if old == new:
+                continue
+            spec = get_setting_spec(*key)
+            unit = f" {spec.unit}" if spec.unit else ""
+            lines.append(f"{spec.label}: {old}{unit} → {new}{unit}")
+        return "\n".join(lines)
+
     def _confirm_tracking_cycle(self, keys: set[_FieldId], candidate: SettingsSnapshot) -> bool:
         self.apply_on_next_cycle = False
-        tracking = {key for key in keys if activation_group(*key) == "tracking"}
-        if not tracking or not self._tracking_active():
+        self.confirmed_tracking_generation = None
+        summary = self._tracking_change_summary(keys, candidate)
+        if not summary or not self._tracking_active():
             return True
-        before = self._effective_map(self._snapshot)
-        after = self._effective_map(candidate)
-        summary = "\n".join(
-            f"{self._fields[key].label}: {before.get(key, 'Default')} → {after.get(key, 'Default')}"
-            for key in sorted(tracking)
-        )
+        generation = self._tracking_generation() if self._tracking_generation is not None else None
         box = QMessageBox(QMessageBox.Question, "Apply tracking settings", summary, parent=self)
         next_cycle = box.addButton("Apply on next cycle", QMessageBox.AcceptRole)
         wait = box.addButton("Wait until idle", QMessageBox.AcceptRole)
@@ -985,8 +1154,18 @@ class SettingsDialog(QDialog):
         box.setDefaultButton(wait)
         box.setEscapeButton(cancel)
         box.exec()
-        self.apply_on_next_cycle = box.clickedButton() is next_cycle
-        return box.clickedButton() in (next_cycle, wait)
+        selected = box.clickedButton()
+        if selected not in (next_cycle, wait):
+            return False
+        if summary != self._tracking_change_summary(keys, candidate) or (
+            selected is next_cycle and (not self._tracking_active()
+                or self._tracking_generation is not None and self._tracking_generation() is not generation)
+        ):
+            self.status.setText("Active tracking changed while reviewing. Apply again to see the current differences.")
+            return False
+        self.apply_on_next_cycle = selected is next_cycle
+        self.confirmed_tracking_generation = generation if self.apply_on_next_cycle else None
+        return True
 
     def _apply_current(self) -> bool:
         if not self._check_current():
@@ -1009,6 +1188,9 @@ class SettingsDialog(QDialog):
                 return False
             if not self._confirm_tracking_cycle(keys, candidate):
                 return False
+            confirmed_summary = self._tracking_change_summary(keys, candidate)
+            if self._check_approval is not None:
+                self._check_approval(candidate, keys)
             self._saving = True
             if not self._is_json and preferences:
                 self._check_legacy_preferences(preferences)
@@ -1028,17 +1210,29 @@ class SettingsDialog(QDialog):
                         self.open_page(self._route(field), field)
                         self.status.setText(f"{field[0]} / {field[1]} · {message}")
                         return False
+                    if self._tracking_change_summary(keys, candidate) != confirmed_summary:
+                        if not self._confirm_tracking_cycle(keys, candidate):
+                            return False
+                    if self._check_approval is not None:
+                        self._check_approval(candidate, keys)
                     self._snapshot = save_settings_batch(latest, changes)
             if not self._is_json and preferences:
                 self._save_legacy_preferences(preferences)
             self._draft.clear()
             self._reload_fields.clear()
             self._external_conflict = False
+            saved_values = self._effective_map(self._snapshot)
+            for key in keys:
+                if key in saved_values:
+                    self._reviewed_values[key] = saved_values[key]
+                else:
+                    self._reviewed_values.pop(key, None)
+            self._external_review_pending = bool(self._different_keys(self._reviewed_values, saved_values))
             self._load_specialized()
             self._load_fields()
             self._show_page(self._page_id)
             self.apply_button.setEnabled(False)
-            self.status.setText("Settings saved.")
+            self.status.setText("Settings saved. External changes to review." if self._external_review_pending else "Settings saved.")
             if keys:
                 self.file_saved.emit(self._snapshot, frozenset(keys))
             if preferences:
@@ -1105,18 +1299,27 @@ class SettingsDialog(QDialog):
         buttons = QDialogButtonBox(QDialogButtonBox.Close)
         locate = buttons.addButton("Open setting", QDialogButtonBox.ActionRole)
         locate.setEnabled(False)
-        retry = buttons.addButton("Retry", QDialogButtonBox.ActionRole)
-        revert = buttons.addButton("Restore active values…", QDialogButtonBox.ActionRole)
+        retry = buttons.addButton("Retry group", QDialogButtonBox.ActionRole)
+        revert = buttons.addButton("Restore group’s active values…", QDialogButtonBox.ActionRole)
 
-        def retry_groups() -> None:
-            dialog.accept()
-            self.retry_requested.emit()
+        def selected_group():
+            row = table.currentRow()
+            return rows[row][0] if 0 <= row < len(rows) else None
+
+        def retry_group() -> None:
+            if group := selected_group():
+                dialog.accept()
+                self.retry_requested.emit(group)
 
         def restore() -> None:
+            group = selected_group()
+            if group is None:
+                return
+            summary = "\n".join(f"{label}: {saved} → {active}" for name, label, active, saved, *_ in rows if name == group)
             if QMessageBox.question(dialog, "Restore active values",
-                                    "Replace the saved pending values with the active settings?") == QMessageBox.Yes:
+                                    f"Restore the active values for this group?\n\n{summary}") == QMessageBox.Yes:
                 dialog.accept()
-                self.revert_requested.emit()
+                self.revert_requested.emit(group)
 
         def open_selected() -> None:
             row = table.currentRow()
@@ -1126,12 +1329,17 @@ class SettingsDialog(QDialog):
                 dialog.accept()
                 self.open_page(self._route(field), field)
 
-        table.itemSelectionChanged.connect(lambda: locate.setEnabled(
-            0 <= table.currentRow() < len(rows) and len(rows[table.currentRow()]) > 5
-        ))
+        def refresh_actions() -> None:
+            group = selected_group()
+            locate.setEnabled(group is not None and len(rows[table.currentRow()]) > 5)
+            retry.setEnabled(group is not None)
+            revert.setEnabled(group is not None)
+
+        table.itemSelectionChanged.connect(refresh_actions)
+        refresh_actions()
         table.cellDoubleClicked.connect(lambda *_: open_selected())
         locate.clicked.connect(open_selected)
-        retry.clicked.connect(retry_groups)
+        retry.clicked.connect(retry_group)
         revert.clicked.connect(restore)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)

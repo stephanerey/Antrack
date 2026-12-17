@@ -169,9 +169,6 @@ class SdrUiMixin:
         self.sdr_antenna_combo = QComboBox(controls_widget)
         self.sdr_fft_size_combo = QComboBox(controls_widget)
         self.sdr_refresh_rate_combo = QComboBox(controls_widget)
-        self.sdr_refresh_rate_combo.addItem("Auto", None)
-        for fps in (2.0, 5.0, 10.0, 15.0, 20.0, 30.0):
-            self.sdr_refresh_rate_combo.addItem(f"{int(fps)} fps", float(fps))
         self.sdr_fft_window_combo = QComboBox(controls_widget)
         self.sdr_fft_window_combo.addItem("Rectangular", "rectangular")
         self.sdr_fft_window_combo.addItem("Hann", "hann")
@@ -888,21 +885,20 @@ class SdrUiMixin:
 
     def _populate_refresh_rate_combo(self, snapshot: dict) -> None:
         target = snapshot.get("plot_refresh_fps", getattr(self.sdr_client, "plot_refresh_fps", None))
-        try:
-            self.sdr_refresh_rate_combo.blockSignals(True)
-            selected_index = 0
-            if target is not None:
-                target_fps = float(target)
-                for index in range(self.sdr_refresh_rate_combo.count()):
-                    value = self.sdr_refresh_rate_combo.itemData(index)
-                    if value is None:
-                        continue
-                    if abs(float(value) - target_fps) < 0.1:
-                        selected_index = index
-                        break
-            self.sdr_refresh_rate_combo.setCurrentIndex(selected_index)
-        finally:
-            self.sdr_refresh_rate_combo.blockSignals(False)
+        combo = self.sdr_refresh_rate_combo
+        rates = {2.0, 5.0, 10.0, 15.0, 20.0, 30.0}
+        if target is not None:
+            target = float(target)
+            rates.add(target)
+        with QSignalBlocker(combo):
+            combo.clear()
+            combo.addItem("Auto", None)
+            for rate in sorted(rates):
+                combo.addItem(f"{rate:g} fps", rate)
+            combo.setCurrentIndex(combo.findData(target) if target is not None else 0)
+        effective = snapshot.get("effective_plot_fps")
+        if effective is not None:
+            combo.setToolTip(f"Effective plot scheduler rate: {float(effective):g} fps")
 
     def _populate_power_unit_combo(self) -> None:
         label = "dBFS" if self._sdr_full_scale else "dBm"

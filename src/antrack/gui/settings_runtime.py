@@ -1,8 +1,9 @@
 """Coordinate saved settings and their application at runtime boundaries."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from PyQt5.QtCore import QTimer
+from PyQt5.QtWidgets import QStatusBar, QToolButton
 
 from antrack.core.pointing_feed import PointingFeed
 from antrack.core.pointing_server import PointingServer
@@ -14,7 +15,7 @@ from antrack.tracking.observer import Observer
 from antrack.utils.settings_activation import APPLIED, Activation, activation_group, replace_settings_fields, setting_value
 from antrack.utils.settings_json import option_key
 from antrack.utils.settings_loader import open_settings_snapshot, preview_settings_batch, rebase_settings_changes, save_settings_batch
-from antrack.utils.settings_schema import get_setting_spec, pointing_server_settings, validate_settings
+from antrack.utils.settings_schema import get_setting_spec, observer_site_config, pointing_server_settings, validate_settings
 
 
 _MOTION_GROUPS = frozenset({"tracking", "next_motion", "mechanical", "diagnostics", "performance"})
@@ -25,7 +26,7 @@ _MISSING = object()
 class _PendingGroup:
     fields: set[tuple[str, str]] = field(default_factory=set)
     approved: dict = field(default_factory=dict)
-    allow_cycle: bool = False
+    cycle_revisions: dict[tuple[str, str], tuple[int, object]] = field(default_factory=dict)
     status: Activation = APPLIED
 
 
@@ -41,6 +42,7 @@ class SettingsRuntimeMixin:
     def setup_settings_runtime(self, snapshot=None) -> None:
         self._settings_saved = snapshot
         self._settings_pending: dict[str, _PendingGroup] = {}
+        self._settings_revision = 0
         self._profile_preferences = ProfilePreferences(lambda: self.settings, self._save_direct_settings)
         self._settings_geometry_job = None
         self._pointing_transition = None
@@ -57,17 +59,25 @@ class SettingsRuntimeMixin:
         snapshot = getattr(self, "_settings_saved", None)
         return open_settings_snapshot(snapshot.path if snapshot is not None else None)
 
-    def _approve_profile_fields(self, snapshot, fields):
+    def _project_settings_approval(self, snapshot, fields):
         previous = self._settings_saved
-        if previous is None or previous.path != snapshot.path or previous.document is None or snapshot.document is None:
-            self._settings_saved = snapshot
-            return
+        if previous is None or previous.path != snapshot.path:
+            return snapshot
         approved = {}
         for section, key in fields:
             name = section.casefold()
-            options = snapshot.document.get(name, {})
+            options = (snapshot.document.get(name, {}) if snapshot.document is not None
+                       else snapshot.raw_settings.get(section.upper(), {}))
             approved.setdefault(section, {})[key] = options.get(option_key(name, key))
-        self._settings_saved = preview_settings_batch(previous, approved)
+        try:
+            projected = preview_settings_batch(previous, approved)
+        except ValueError as exc:
+            raise ValueError(f"Review related settings together using Reload from disk. {exc}") from exc
+        effective = replace_settings_fields(previous.settings, snapshot.settings, fields)
+        return replace(projected, settings=effective)
+
+    def _approve_profile_fields(self, snapshot, fields):
+        self._settings_saved = self._project_settings_approval(snapshot, fields)
 
     def _save_direct_settings(self, changes, *, already_active=True):
         """Persist commands from the main window through the profile store."""
@@ -79,6 +89,7 @@ class SettingsRuntimeMixin:
         if errors:
             (section, key), message = next(iter(errors.items()))
             raise ValueError(f"{section}/{key} · {message}")
+        self._project_settings_approval(preview, fields)
         saved = save_settings_batch(snapshot, merged)
         if already_active:
             self._approve_profile_fields(saved, fields)
@@ -90,6 +101,8 @@ class SettingsRuntimeMixin:
                 if overlap:
                     if group == "tracking":
                         self.cancel_motion_configuration()
+                    for key in overlap:
+                        item.cycle_revisions.pop(key, None)
                     item.approved = replace_settings_fields(item.approved, saved.settings, overlap)
                     item.status = APPLIED
             self._apply_pending_settings()
@@ -106,7 +119,10 @@ class SettingsRuntimeMixin:
     def _schedule_settings_activation(self, snapshot, fields, *, allow_cycle=False) -> None:
         fields = {(section.upper(), key.upper()) for section, key in fields}
         self._approve_profile_fields(snapshot, fields)
-        if "tracking" in self._settings_pending and any(activation_group(*key) == "tracking" for key in fields):
+        self._settings_revision += 1
+        motion_generation = getattr(getattr(self, "tracker", None), "runtime_settings_generation", None)
+        tracking = self._settings_pending.get("tracking")
+        if tracking is not None and fields.intersection(tracking.cycle_revisions):
             self.cancel_motion_configuration()
         for section, key in fields:
             field_id = section.upper(), key.upper()
@@ -116,7 +132,9 @@ class SettingsRuntimeMixin:
             item = self._settings_pending.setdefault(group, _PendingGroup())
             item.fields.add(field_id)
             item.approved = replace_settings_fields(item.approved, snapshot.settings, {field_id})
-            item.allow_cycle = group == "tracking" and bool(allow_cycle)
+            item.cycle_revisions.pop(field_id, None)
+            if group == "tracking" and allow_cycle and motion_generation is not None:
+                item.cycle_revisions[field_id] = self._settings_revision, motion_generation
             item.status = APPLIED
         if any(section.upper() == "ARTIFICIAL_HORIZON" for section, _ in fields):
             self._show_pending_horizon(True)
@@ -127,7 +145,7 @@ class SettingsRuntimeMixin:
         saved = self._settings_saved
         if saved is None:
             return
-        for group, item in tuple(pending.items()):
+        for group, item in sorted(pending.items(), key=lambda pair: pair[0] != "sdr_input"):
             fields = frozenset(key for key in item.fields
                                if setting_value(self.settings, key, _MISSING) != setting_value(item.approved, key, _MISSING))
             if not fields:
@@ -140,14 +158,40 @@ class SettingsRuntimeMixin:
                     # A listener transition can already have stopped the old
                     # socket. Restore the saved (active) config before retiring it.
                     fields = frozenset(item.fields)
+                elif group == "time_sync" and getattr(self, "_time_configuration_pending", lambda: False)():
+                    fields = frozenset(item.fields)
                 if not fields:
                     pending.pop(group)
                     continue
             if item.status.state in {"error", "action"}:
                 continue
+            if group == "sdr_rf" and "sdr_input" in pending:
+                item.status = Activation("inactive", "Waiting for the requested SDR input to become active.")
+                continue
+            allow_cycle = False
+            revision = None
+            if group == "tracking":
+                tracker = getattr(self, "tracker", None)
+                generation = getattr(tracker, "runtime_settings_generation", None)
+                stale = [key for key, (_, approved_generation) in item.cycle_revisions.items()
+                         if approved_generation is not generation]
+                if stale:
+                    self.cancel_motion_configuration()
+                    for key in stale:
+                        item.cycle_revisions.pop(key)
+                if tracker is not None and tracker.is_running():
+                    fields = fields.intersection(item.cycle_revisions)
+                    if not fields:
+                        item.status = Activation("waiting", "Waiting for tracking and motion to stop.")
+                        continue
+                    allow_cycle = True
+                    revision = tuple(sorted((key, item.cycle_revisions[key][0]) for key in fields))
             candidate = replace_settings_fields(self.settings, item.approved, fields)
             try:
-                item.status = self._activate_settings_group(group, candidate, fields, item.allow_cycle)
+                if revision is None:
+                    item.status = self._activate_settings_group(group, candidate, fields, allow_cycle)
+                else:
+                    item.status = self._activate_settings_group(group, candidate, fields, allow_cycle, revision=revision)
             except Exception as exc:
                 self.logger.exception("Settings activation failed for %s", group)
                 item.status = Activation("error", str(exc))
@@ -155,7 +199,13 @@ class SettingsRuntimeMixin:
                 self.settings = candidate
                 if group in _MOTION_GROUPS:
                     self.refresh_motion_configuration(fields)
-                pending.pop(group)
+                item.fields.difference_update(fields)
+                for key in fields:
+                    item.cycle_revisions.pop(key, None)
+                if item.fields:
+                    item.status = Activation("waiting", "Waiting for tracking and motion to stop.")
+                else:
+                    pending.pop(group)
         if any(item.status.state == "waiting" and group != "launch" for group, item in pending.items()):
             if not self._settings_timer.isActive():
                 self._settings_timer.start()
@@ -164,29 +214,56 @@ class SettingsRuntimeMixin:
         self._show_settings_activation()
 
     def _show_settings_activation(self) -> None:
+        pending = self._settings_pending
+        status_bar = getattr(self, "status_bar", None)
+        if isinstance(status_bar, QStatusBar):
+            indicator = getattr(self, "_settings_status_button", None)
+            if pending and indicator is None:
+                indicator = self._settings_status_button = QToolButton(status_bar)
+                indicator.clicked.connect(self._open_settings_activation)
+                status_bar.addPermanentWidget(indicator)
+            if indicator is not None:
+                indicator.setText(f"Settings status ({len(pending)})…")
+                indicator.setVisible(bool(pending))
         dialog = getattr(self, "_settings_dialog", None)
         if dialog is None or self._settings_saved is None:
             return
         rows = []
-        for group, item in self._settings_pending.items():
+        for group, item in pending.items():
             for key in sorted(item.fields):
+                if group == "tracking" and setting_value(self.settings, key, _MISSING) == setting_value(item.approved, key, _MISSING):
+                    continue
                 spec = get_setting_spec(*key)
                 label = spec.label if spec is not None else key[1].replace("_", " ").title()
+                reason = item.status.reason
+                if group == "tracking" and key not in item.cycle_revisions:
+                    reason = "Waiting for tracking and motion to stop."
                 rows.append((group, label, _show_value(self.settings, key),
-                             _show_value(item.approved, key), item.status.reason, key))
+                             _show_value(item.approved, key), reason, key))
         dialog.set_activation_status(rows)
 
-    def _retry_settings_activation(self) -> None:
-        for item in self._settings_pending.values():
+    def _open_settings_activation(self) -> None:
+        self.show_settings()
+        dialog = getattr(self, "_settings_dialog", None)
+        if dialog is not None:
+            dialog._show_activation_details()
+
+    def _retry_settings_activation(self, group=None) -> None:
+        items = self._settings_pending.items()
+        for name, item in items:
+            if group is not None and name != group:
+                continue
             if item.status.state == "error":
                 item.status = APPLIED
         self._apply_pending_settings()
 
-    def _revert_pending_settings(self) -> None:
+    def _revert_pending_settings(self, group) -> None:
+        item = self._settings_pending.get(group)
+        if item is None:
+            return
         changes = {}
-        for item in self._settings_pending.values():
-            for section, key in item.fields:
-                changes.setdefault(section, {})[key] = setting_value(self.settings, (section, key))
+        for section, key in item.fields:
+            changes.setdefault(section, {})[key] = setting_value(self.settings, (section, key))
         if not changes:
             return
         try:
@@ -194,7 +271,7 @@ class SettingsRuntimeMixin:
         except (OSError, RuntimeError, ValueError) as exc:
             self.status_bar.showMessage(f"Unable to restore settings · {exc}", 8000)
 
-    def _activate_settings_group(self, group, candidate, fields, allow_cycle):
+    def _activate_settings_group(self, group, candidate, fields, allow_cycle, *, revision=None):
         if group == "launch":
             return Activation("waiting", "Takes effect at the next launch.")
         if group in _MOTION_GROUPS:
@@ -204,13 +281,16 @@ class SettingsRuntimeMixin:
                 outcome = self._apply_sdr_profile(candidate, fields)
                 if outcome != APPLIED:
                     return outcome
-            if self.apply_motion_configuration(candidate, fields, allow_tracking_cycle=allow_cycle):
+            options = {"allow_tracking_cycle": allow_cycle}
+            if revision is not None:
+                options["revision"] = revision
+            if self.apply_motion_configuration(candidate, fields, **options):
                 return APPLIED
             reason = "Waiting for a safe tracking cycle." if allow_cycle else "Waiting for motion and scanning to stop."
             return Activation("waiting", reason)
         if group == "connection":
             return self._activate_connection_settings(candidate, fields)
-        if group in {"sdr", "sdr_display"}:
+        if group in {"sdr", "sdr_display", "sdr_input", "sdr_rf"}:
             return self._apply_sdr_profile(candidate, fields, display_only=group == "sdr_display")
         if group == "geometry":
             return self._apply_ephemeris_geometry(candidate)
@@ -222,7 +302,7 @@ class SettingsRuntimeMixin:
             self.ephem.configure_catalogues(candidate)
             self._refresh_ephemeris_data_info()
         if group == "time_sync":
-            self._apply_time_sync_configuration(candidate)
+            return self._apply_time_sync_configuration(candidate)
         if group == "application":
             self._apply_application_configuration(candidate, changed=fields, path=self._settings_saved.path, strict=True)
         if group == "pointing":
@@ -304,31 +384,37 @@ class SettingsRuntimeMixin:
             return Activation("error", config.error)
         transition = self._pointing_transition
         server = self._pointing_server
+        endpoint = (config.host, config.port)
         if transition != config:
-            if server is not None:
-                server.close(timeout=0)
-                if server.status.state not in {"stopped", "error"}:
-                    return Activation("waiting", "Waiting for the previous TCP listener to close.")
-            self._pointing_server = None
             self._pointing_transition = config
             self._pointing_server_error = None
-            if config.enabled:
-                self._pointing_server = self._start_configured_pointing_server(config)
-                return Activation("waiting", "Opening the TCP listener.")
-        if self._pointing_server is None:
+        if server is not None:
+            status = server.status
+            if config.enabled and server.endpoint == endpoint:
+                if status.state == "listening":
+                    server.set_interval_s(config.interval_s)
+                    self._pointing_transition = None
+                    return APPLIED
+                if status.state == "starting":
+                    return Activation("waiting", "Opening the TCP listener.")
+                if status.state == "error" and transition == config:
+                    self._pointing_transition = None
+                    self._pointing_server_error = status.error
+                    previous = pointing_server_settings(self.settings)
+                    if previous.enabled and (previous.host, previous.port) != endpoint:
+                        self._pointing_server = self._start_configured_pointing_server(previous)
+                    elif not previous.enabled:
+                        self._pointing_server = None
+                    return Activation("error", f"Unable to listen on {config.host}:{config.port} · {status.error}")
+            if status.state not in {"stopped", "error"}:
+                server.close(timeout=0)
+                return Activation("waiting", "Waiting for the previous TCP listener to close.")
+            self._pointing_server = None
+        if not config.enabled:
             self._pointing_transition = None
             return APPLIED
-        status = self._pointing_server.status
-        if status.state == "listening":
-            self._pointing_transition = None
-            return APPLIED
-        if status.state != "error":
-            return Activation("waiting", "Opening the TCP listener.")
-        self._pointing_transition = None
-        self._pointing_server_error = status.error
-        previous = pointing_server_settings(self.settings)
-        self._pointing_server = self._start_configured_pointing_server(previous) if previous.enabled else None
-        return Activation("error", f"Unable to listen on {config.host}:{config.port} · {status.error}")
+        self._pointing_server = self._start_configured_pointing_server(config)
+        return Activation("waiting", "Opening the TCP listener.")
 
     def _start_configured_pointing_server(self, config):
         feed = PointingFeed(self.telemetry)
@@ -348,6 +434,8 @@ class SettingsRuntimeMixin:
             text = f"Listening on {endpoint} · {status.client_count} client(s)"
             return f"{text} · Last change failed: {error}" if error else text
         if status.error:
+            if error and error != status.error:
+                return f"Error · {error} · Previous listener could not be restored: {status.error}"
             return f"Error · {status.error}"
         return status.state.capitalize()
 
@@ -356,8 +444,11 @@ def _prepare_geometry(service, observer, planets, settings, replace_observer, re
     if replace_observer:
         site = settings["OBSERVER"]
         observer = Observer()
-        earth = planets["earth"] if planets is not None else None
-        observer.create_observer(site.get("name"), site.get("longitude"), site.get("latitude"), site.get("altitude"), earth)
+        coords = observer_site_config(settings)
+        if coords is not None:
+            latitude, longitude, altitude = coords
+            earth = planets["earth"] if planets is not None else None
+            observer.create_observer(site.get("name"), longitude, latitude, altitude, earth)
     horizon = load_artificial_horizon(settings)
     caches = None
     if replace_observer or replace_precision:

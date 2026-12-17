@@ -1,4 +1,4 @@
-# Antrack 2.2.8 User Manual
+# Antrack 2.2.9 User Manual
 
 Antrack predicts where an astronomical target is, points an antenna through a compatible controller, and records the pointing and RF measurements. You can browse targets, preview passes, inspect saved sessions, and try the SDR displays with the antenna disconnected.
 
@@ -48,7 +48,7 @@ $result.ExitCode
 
 ## 2. Configure the observing site and connect the antenna
 
-**Tools → Settings** groups settings by function. Use **Ctrl+F** to find a label or an older configuration key. **Apply** validates and saves all edited pages together. **OK** saves and closes the window. **Cancel** discards edits made since the last save. **Reset to default** removes a profile override from the draft. Pending changes show both **Active** and **Saved** values. Use **Retry** after resolving an activation error or explicitly restore the active values. **General → Startup & behavior** controls sign-in startup, minimized launch and notification-area behavior. **General → Favorite targets** and **SDR → Noise Monitor** use the same profile.
+**Tools → Settings** groups settings by function. Use **Ctrl+F** to find a label or an older configuration key. **Apply** validates and saves all edited pages together. **OK** saves and closes the window. **Cancel** discards edits made since the last save. **Reset to default** removes a profile override from the draft. Pending changes show both **Active** and **Saved** values and remain accessible from the main window’s **Settings status** button. Select a row to use **Retry group** or review **Restore group’s active values**. **General → Startup & behavior** controls sign-in startup, minimized launch and notification-area behavior. **General → Favorite targets** and **SDR → Noise Monitor** use the same profile.
 
 In **Antenna Link**, choose the mode that matches your controller before pressing **CONNECT**. Verify the endpoint, firmware or version when supplied, and fresh azimuth and elevation feedback before moving the antenna. Disconnect before changing mode.
 

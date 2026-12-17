@@ -79,7 +79,7 @@ The [bundled first-launch template](../packaging/settings.default.json) is a com
 - Omit a key to use its inherited or built-in value. A value of `false`, `0`, `""` or `[]` is explicit. An empty favorites list leaves that group empty. The reserved `default` section can come from a migrated INI `[DEFAULT]` section.
 - Preserve unfamiliar keys and custom TLE group names when editing. The editor shows extension fields separately. The `_migration` section records migration provenance and any values Antrack isolated for review.
 
-JSON keys must be unique. Section and setting names can collide after normalization even if their displayed spelling differs. Antrack rejects duplicate names, non-finite numbers, unreadable JSON and unsupported schema versions. An error identifies the file and, when available, the position of the problem. The file remains available for correction or recovery.
+JSON keys must be unique. Section and setting names can collide after normalization even if their displayed spelling differs. Antrack rejects duplicate names, non-finite numbers, unreadable JSON and unsupported schema versions. Known values are also validated against their types, ranges and related settings after inheritance. A value such as `"oops"` for `antenna.az_tracking_error_threshold` produces an error with the filename, field and expected correction. The file remains available for correction or recovery.
 
 ### Apply external edits to a running session
 
@@ -90,6 +90,20 @@ JSON keys must be unique. Section and setting names can collide after normalizat
 
 Reload prepares a draft for review. **Apply** requests runtime changes. The file on disk is used on the next launch, so review external changes before restarting.
 
+Independent edits can be saved together on disk. For example, if you edit the AZ tracking speed in Settings while another editor changes the EL tolerance on disk, saving your AZ edit preserves both values on disk. Antrack submits your AZ edit for activation and reports **External changes to review** for EL. Choose **Reload from disk** to review EL against its last reviewed value, then apply the change when you are ready. Closing and reopening Settings during the current session keeps that external change available for review.
+
+### Observing site
+
+Provide latitude in degrees from −90 to 90, longitude from −180 to 180 and a finite altitude in metres. Zero and negative longitudes are valid. **Reset** or **Reset page** removes the selected overrides from the draft. The effective values, including inherited values, must still provide all three coordinates before a change to a configured site can be saved. If the reset would leave the site incomplete, enter the missing coordinates or cancel the draft. Antrack keeps the current site in use while you correct the draft.
+
+A historical profile with missing coordinates shows **Site not configured** and keeps any stored coordinates. Fill in the missing values under **Settings → Observer** to enable astronomical pointing. Antrack applies the site change once motion and scanning are idle.
+
+### Satellite catalogues
+
+Open **Settings → Ephemeris → Satellites & TLE** to check the groups used in the Target catalog. A fresh profile selects `stations`, `active`, `amateur` and `weather`. **Add catalog group…** keeps the checked groups, so adding `cubesat` gives five groups. Unchecking a group shows the pending removal. Keep at least one group checked or use **Restore default groups** to return to the four implicit groups. Existing custom group identifiers and their values are preserved when the selection changes.
+
+TLE groups have individual refresh deadlines based on the age of their cache. Changing the TLE interval recalculates those deadlines. Updating the ATNF or Horizons options keeps the existing TLE groups and their deadlines, including any remaining cache validity. The regular catalogue check downloads groups when they are due. An explicit forced refresh checks every selected group. A failed download keeps the usable local cache available.
+
 ## Migration and recovery
 
 On first launch with no JSON profile, Antrack looks for the historical `settings.txt` or the development fallback `src/antrack/settings.cfg`. It also imports the established profile's legacy favorites and Noise Monitor preferences. The original INI and preference store are kept. The migrated file preserves the effective results of resolvable INI interpolation and inheritance. The original comments and interpolation expressions are available in the saved INI copy. Antrack checks critical effective settings during migration and reports any change that would make the conversion unsafe.
@@ -97,7 +111,9 @@ On first launch with no JSON profile, Antrack looks for the historical `settings
 - `settings.json.migration-<UTC timestamp>` is the migration backup directory. It contains the original INI, when present, and an export of the relevant historical preferences.
 - `settings.json.last-good` is the recovery copy. On first migration it contains the initial valid JSON. On subsequent Antrack saves it contains the valid JSON from before the save.
 
-The JSON file takes precedence once it exists. To recover a damaged JSON profile, close Antrack, save the damaged file under a different name, then copy the `.last-good` file to the active JSON filename. Reopen Antrack and check the station, antenna and source settings before connecting. If the migration stopped before publishing JSON, correct the reported issue in a copy of the INI and relaunch with that copy as `--settings` to try again.
+The JSON file takes precedence once it exists. If validation fails at launch, **Settings recovery** opens before the antenna and other services are initialized. Choose **Open settings folder** to correct the reported field in the JSON and restart. To use a valid backup instead, choose **Restore last valid profile…** and confirm. Antrack validates the backup, archives the current file as `settings.json.damaged-<UTC timestamp>` and restores the selected profile. Restart and review the station, antenna and SDR settings before connecting.
+
+If a running instance encounters an invalid external edit, it reports the error when you try to reload or save. The invalid document stays on disk for correction and the valid recovery copy stays intact. If an INI migration stopped before publishing JSON, correct the reported issue in a copy of the INI and relaunch with that copy as `--settings` to try again.
 
 To go back to an Antrack version that reads INI, close the current version and launch the earlier version with `--settings` pointing to the preserved INI or the copy in the migration backup. Keep the JSON profile and its backups in case you return to the current version. Keep a copy of the old preference store if the earlier version still uses those preferences. Changes saved after migration can be reapplied in the earlier version as needed.
 

@@ -207,6 +207,8 @@ def _legacy_scalar(value: str) -> str | int | float:
 
 
 def settings_views(document: dict) -> tuple[dict, dict]:
+    from antrack.utils.settings_schema import get_setting_spec
+
     runtime = {}
     raw = {}
     defaults = document.get("default", {})
@@ -230,6 +232,15 @@ def settings_views(document: dict) -> tuple[dict, dict]:
                     used[key] = _display_value(section, key, value)
                 elif key in old and key not in document.get(section, {}):
                     used[key] = _legacy_scalar(value)
+                elif (section, key) == ("favorites", "targets") and isinstance(value, dict):
+                    used[key] = _favorites(value)
+                elif (isinstance(value, str)
+                      and (spec := get_setting_spec(section.upper(), key.upper())) is not None
+                      and spec.kind in {"int", "float"}):
+                    try:
+                        used[key] = native_value(section, key, value)
+                    except ValueError:
+                        used[key] = value
                 else:
                     used[key] = deepcopy(value)
             runtime[section.upper()] = used

@@ -18,7 +18,8 @@ from antrack.app_info import APP_NAME, display_version
 import logging
 from logging.handlers import TimedRotatingFileHandler
 from PyQt5.QtWidgets import QApplication, QMessageBox
-from PyQt5.QtCore import QLocale
+from PyQt5.QtCore import QLocale, QUrl
+from PyQt5.QtGui import QDesktopServices
 
 from antrack.core.antenna.config import load_antenna_connection_config
 from antrack.threading_utils.thread_manager import ThreadManager
@@ -30,7 +31,9 @@ from antrack.utils.paths import (
     migrate_legacy_installation,
 )
 from antrack.utils.qt_settings import read_legacy_qt_preferences
-from antrack.utils.settings_loader import initialize_settings_profile
+from antrack.utils.settings_loader import (
+    SettingsJsonError, initialize_settings_profile, last_good_settings_path, restore_last_good_profile,
+)
 from antrack.utils.paths import get_settings_profile
 from antrack.core.application_config import ApplicationSettingsError, load_application_settings
 from antrack.gui.application_icon import load_application_icon
@@ -85,6 +88,40 @@ def _open_settings_profile(explicit_path):
     return initialize_settings_profile(explicit_path, legacy_preferences=legacy)
 
 
+def _offer_profile_recovery(path: Path, detail: str, qt_args: list[str]) -> None:
+    app = QApplication.instance() or QApplication([sys.argv[0], *qt_args])
+    apply_theme(app)
+    dialog = QMessageBox(QMessageBox.Critical, "Settings recovery", detail)
+    dialog.setInformativeText("Correct the file or restore a valid copy. Restart Antrack to use the corrected settings.")
+    folder = dialog.addButton("Open settings folder", QMessageBox.ActionRole)
+    restore = dialog.addButton("Restore last valid profile…", QMessageBox.ActionRole)
+    restore.setEnabled(last_good_settings_path(path).is_file())
+    close = dialog.addButton(QMessageBox.Close)
+    dialog.setDefaultButton(close)
+    dialog.setEscapeButton(close)
+    while True:
+        dialog.exec()
+        choice = dialog.clickedButton()
+        if choice is folder:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))
+        elif choice is restore:
+            confirmed = QMessageBox.question(
+                dialog, "Restore profile", "Replace the active settings with the last valid copy? "
+                "Antrack will save a copy of the current file beside it.", QMessageBox.Yes | QMessageBox.Cancel,
+                QMessageBox.Cancel,
+            )
+            if confirmed == QMessageBox.Yes:
+                try:
+                    restore_last_good_profile(path)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    QMessageBox.warning(dialog, "Restore failed", str(exc))
+                else:
+                    QMessageBox.information(dialog, "Settings restored", "Restart Antrack to use the restored profile.")
+                    return
+        else:
+            return
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=APP_NAME)
     parser.add_argument("--settings", type=Path, help="Path to the Antrack configuration file")
@@ -119,7 +156,12 @@ def main() -> int:
         initialize_user_profile()
         _configure_logging()
         logger.info("Starting %s %s", APP_NAME, app_version)
-        snapshot = _open_settings_profile(args.settings)
+        try:
+            snapshot = _open_settings_profile(args.settings)
+        except SettingsJsonError as exc:
+            logger.warning("Settings recovery · %s", exc)
+            _offer_profile_recovery(get_settings_profile(args.settings).active, str(exc), qt_args)
+            return 1
         os.environ["ANTRACK_CONFIG_PATH"] = str(snapshot.path)
         logger.info("Loading settings from %s", snapshot.path)
         settings = snapshot.settings

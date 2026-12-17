@@ -35,6 +35,9 @@ class SettingsUiMixin:
                 time_sync=create_time_page() if create_time_page is not None else None,
                 tracking_active=lambda: bool(getattr(self, "tracker", None) and self.tracker.is_running()
                                              and not self.motion_settings_busy(allow_tracking_cycle=True)),
+                tracking_generation=lambda: getattr(getattr(self, "tracker", None), "runtime_settings_generation", None),
+                active_settings=lambda: self.settings,
+                check_approval=getattr(self, "_project_settings_approval", None),
                 pointing_status=self._pointing_settings_status,
             )
             dialog.file_saved.connect(self._on_configuration_saved)
@@ -43,6 +46,7 @@ class SettingsUiMixin:
             dialog.finished.connect(self._release_settings_dialog)
             self._settings_dialog = dialog
             self._show_settings_activation()
+            dialog.check_external_changes()
         dialog.show()
         dialog.raise_()
         dialog.activateWindow()
@@ -79,4 +83,8 @@ class SettingsUiMixin:
         self, snapshot: SettingsSnapshot, fields: frozenset[tuple[str, str]]
     ) -> None:
         dialog = getattr(self, "_settings_dialog", None)
-        self._schedule_settings_activation(snapshot, fields, allow_cycle=bool(getattr(dialog, "apply_on_next_cycle", False)))
+        expected = getattr(dialog, "confirmed_tracking_generation", None)
+        tracker = getattr(self, "tracker", None)
+        generation_matches = expected is None or getattr(tracker, "runtime_settings_generation", None) is expected
+        self._schedule_settings_activation(snapshot, fields,
+                                           allow_cycle=generation_matches and bool(getattr(dialog, "apply_on_next_cycle", False)))

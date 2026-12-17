@@ -26,11 +26,13 @@ class TimeSyncPage(QWidget):
     changed = pyqtSignal()
     enabled_preview = pyqtSignal(bool)
 
-    def __init__(self, controller, history, *, listener_status, parent=None):
+    def __init__(self, controller, history, *, listener_status, retry_listener=None, can_retry_listener=None, parent=None):
         super().__init__(parent)
         self._controller = controller
         self._history = history
         self._listener_status = listener_status
+        self._retry_listener = retry_listener
+        self._can_retry_listener = can_retry_listener or (lambda: False)
         self._history_dialog = None
         self._original = {}
         self._loading = False
@@ -184,6 +186,11 @@ class TimeSyncPage(QWidget):
         self.lan_status = QLabel()
         self.lan_status.setWordWrap(True)
         layout.addRow("LAN listener", self.lan_status)
+        self.retry_listener_button = QPushButton("Retry LAN listener")
+        if self._retry_listener is not None:
+            self.retry_listener_button.clicked.connect(self._retry_listener)
+        self.retry_listener_button.hide()
+        layout.addRow(self.retry_listener_button)
         return page
 
     def _append_server(self, server):
@@ -363,6 +370,7 @@ class TimeSyncPage(QWidget):
             text.append(f"Last applied correction {format_ms(correction.applied_offset_s, signed=True)} ms · {corrected_at} UTC")
         self.result.setText("\n".join(text))
         self.lan_status.setText(self._listener_status())
+        self.retry_listener_button.setVisible(self._can_retry_listener())
 
     def showEvent(self, event):
         super().showEvent(event)

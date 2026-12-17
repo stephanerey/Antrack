@@ -25,6 +25,12 @@ LF, and holds at most one pending line per client. A client whose send stalls
 for over a second is disconnected. Clients may reconnect and receive the most
 recent state.
 
+Changing only the publication interval keeps existing connections open. A
+listener recreated after a port change, disable or bind recovery continues the
+publication sequence for the same journal session. Each publication has one
+sequence shared across clients. A client may see gaps when it connects late or
+misses frames. A new journal session starts a new sequence.
+
 ## Message fields
 
 | Field | Meaning |

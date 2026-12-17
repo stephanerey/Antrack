@@ -1,11 +1,12 @@
 # tracking/satellites.py
+import io
 import os
 import re
 import threading
 import ssl
 import tempfile
 from pathlib import Path
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Optional, Iterable, List, Tuple
 from urllib.request import urlopen
 
@@ -17,7 +18,19 @@ except Exception:  # pragma: no cover - certifi is normally provided with skyfie
     certifi = None
 
 DEFAULT_GROUPS = ["stations", "active", "amateur", "weather"]
+DEFAULT_TLE_REFRESH_HOURS = 6.0
+DEFAULT_TLE_DOWNLOAD_TIMEOUT_S = 8.0
 CELESTRAK_URL_TMPL = "https://celestrak.org/NORAD/elements/gp.php?GROUP={grp}&FORMAT=TLE"
+_RETRY_DELAY = timedelta(hours=1)
+
+
+def effective_tle_groups(groups: Iterable[str] | None) -> list[str]:
+    """Resolve an ordered group selection, including the historical implicit defaults."""
+    return list(groups or DEFAULT_GROUPS) or list(DEFAULT_GROUPS)
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 def _ensure_dir(path: str):
     os.makedirs(path, exist_ok=True)
@@ -37,89 +50,118 @@ class TLERepository:
         self,
         tle_dir: str,
         groups: Optional[Iterable[str]] = None,
-        refresh_hours: float = 6.0,
-        download_timeout_s: float = 8.0,
+        refresh_hours: float = DEFAULT_TLE_REFRESH_HOURS,
+        download_timeout_s: float = DEFAULT_TLE_DOWNLOAD_TIMEOUT_S,
         logger=None
     ):
         self.tle_dir = os.path.abspath(os.path.expanduser(tle_dir))
         _ensure_dir(self.tle_dir)
         self.loader = Loader(self.tle_dir)
-        self.groups = list(groups or DEFAULT_GROUPS)
+        self.groups = effective_tle_groups(groups)
         self.refresh_delta = timedelta(hours=float(refresh_hours))
         self.download_timeout_s = max(1.0, float(download_timeout_s))
         self.logger = logger
 
         self.by_name: Dict[str, EarthSatellite] = {}
         self.by_norad: Dict[int, EarthSatellite] = {}
-        self.by_group: Dict[str, List[EarthSatellite]] = {}  # ← NEW
+        self.by_group: Dict[str, List[EarthSatellite]] = {}
         self._next_refresh = datetime.min
+        self._last_success: dict[str, datetime] = {}
+        self._retry_after: dict[str, datetime] = {}
+        self._loaded_files: dict[str, int] = {}
         self._lock = threading.Lock()
         self._disk_cache_lock = threading.Lock()
         self._disk_indexes = {}
 
     # ----- config -----
     def set_groups(self, groups: Iterable[str]):
+        self.configure(groups)
+
+    def configure(self, groups: Iterable[str] | None, *, refresh_hours=None, download_timeout_s=None) -> None:
+        selected = effective_tle_groups(groups)
         with self._lock:
-            self.groups = list(groups)
-            # force refresh on next call
-            self._next_refresh = datetime.min
+            delta = self.refresh_delta if refresh_hours is None else timedelta(hours=float(refresh_hours))
+            if download_timeout_s is not None:
+                self.download_timeout_s = max(1.0, float(download_timeout_s))
+            if selected == self.groups and delta == self.refresh_delta:
+                return
+            added = set(selected) - set(self.groups)
+            if selected != self.groups:
+                self.groups = selected
+                self._last_success = {group: at for group, at in self._last_success.items() if group in selected}
+                self._retry_after = {group: at for group, at in self._retry_after.items() if group in selected}
+                self._loaded_files = {group: at for group, at in self._loaded_files.items() if group in selected}
+                self._publish_groups({group: self.by_group[group] for group in selected if group in self.by_group})
+            self.refresh_delta = delta
+            self._next_refresh = (datetime.min if added or not self.by_group
+                                  else min(self._group_deadline(group) for group in selected))
+
+    def _cache_path(self, group: str) -> Path:
+        return Path(self.tle_dir) / f"celestrak_{group}.tle"
+
+    def _cached_mtime(self, group: str) -> int | None:
+        try:
+            return self._cache_path(group).stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def _group_deadline(self, group: str, mtime: int | None = None) -> datetime:
+        if mtime is None:
+            mtime = self._cached_mtime(group)
+        source = (datetime.fromtimestamp(mtime / 1e9, tz=timezone.utc).replace(tzinfo=None)
+                  if mtime is not None else self._last_success.get(group))
+        due = source + self.refresh_delta if source is not None else datetime.min
+        return max(due, self._retry_after.get(group, datetime.min))
+
+    def _publish_groups(self, groups: dict[str, list[EarthSatellite]]) -> None:
+        by_name = {}
+        by_norad = {}
+        for satellites in groups.values():
+            for satellite in satellites:
+                by_name[_norm_name(satellite.name)] = satellite
+                by_norad[int(satellite.model.satnum)] = satellite
+        self.by_name, self.by_norad, self.by_group = by_name, by_norad, groups
 
     # ----- refresh & build indexes -----
     def refresh_if_due(self, force: bool = False):
         with self._lock:
-            if not force and datetime.utcnow() < self._next_refresh:
+            if not force and _utc_now() < self._next_refresh:
                 return
-
-            by_name: Dict[str, EarthSatellite] = {}
-            by_norad: Dict[int, EarthSatellite] = {}
-            by_group: Dict[str, List[EarthSatellite]] = {}
-            total = 0
-            any_loaded = False
-
-            for grp in self.groups:
-                url = CELESTRAK_URL_TMPL.format(grp=str(grp).upper())
-                filename = f"celestrak_{grp}.tle"
-                sats = None
-                try:
-                    self._download_group(url, filename)
-                    sats = self.loader.tle_file(filename, reload=False)
-                except Exception as e:
-                    if self.logger:
-                        self.logger.warning(f"[TLE] refresh failed for group={grp}: {e}")
+            loaded = dict(self.by_group)
+            for group in self.groups:
+                before = self._cached_mtime(group)
+                downloaded = False
+                if force or _utc_now() >= self._group_deadline(group, before):
                     try:
-                        sats = self.loader.tle_file(filename, reload=False)
+                        url = CELESTRAK_URL_TMPL.format(grp=group.upper())
+                        self._download_group(url, self._cache_path(group).name)
+                        downloaded = True
+                    except Exception as exc:
+                        self._retry_after[group] = _utc_now() + _RETRY_DELAY
                         if self.logger:
-                            self.logger.info(f"[TLE] fallback cache used for group={grp}")
-                    except Exception as e2:
+                            self.logger.warning(f"[TLE] refresh failed for group={group}: {exc}")
+                modified = self._cached_mtime(group)
+                if modified is not None and (downloaded or modified != self._loaded_files.get(group)):
+                    try:
+                        satellites = self.loader.tle_file(self._cache_path(group).name, reload=False)
+                        if not satellites:
+                            raise ValueError("The TLE cache has no usable satellite elements.")
+                    except Exception as exc:
+                        self._retry_after[group] = _utc_now() + _RETRY_DELAY
                         if self.logger:
-                            self.logger.error(f"[TLE] fallback cache failed for group={grp}: {e2}")
-                        sats = []
-
-                total += len(sats)
-                any_loaded = any_loaded or bool(sats)
-                by_group[grp] = sats
-                for s in sats:
-                    try:
-                        by_name[_norm_name(s.name)] = s
-                    except Exception:
-                        pass
-                    try:
-                        satnum = int(s.model.satnum)
-                        by_norad[satnum] = s
-                    except Exception:
-                        pass
-
-            if any_loaded:
-                self.by_name = by_name
-                self.by_norad = by_norad
-                self.by_group = by_group
-                self._next_refresh = datetime.utcnow() + self.refresh_delta
+                            self.logger.warning(f"[TLE] cache could not be loaded for group={group}: {exc}")
+                    else:
+                        loaded[group] = satellites
+                        self._loaded_files[group] = modified
+                        if downloaded:
+                            self._last_success[group] = _utc_now()
+                            self._retry_after.pop(group, None)
+            if loaded != self.by_group:
+                self._publish_groups({group: loaded[group] for group in self.groups if group in loaded})
                 if self.logger:
-                    self.logger.info(f"[TLE] loaded groups={self.groups} total={total} cached={len(self.by_name)}")
-            else:
-                if self.logger:
-                    self.logger.error("[TLE] refresh failed for all groups")
-                self._next_refresh = datetime.utcnow() + timedelta(hours=1)
+                    total = sum(len(group) for group in self.by_group.values())
+                    self.logger.info(f"[TLE] loaded groups={list(self.by_group)} total={total} cached={len(self.by_name)}")
+            self._next_refresh = min(self._group_deadline(group) for group in self.groups)
 
     def _download_group(self, url: str, filename: str) -> Path:
         destination = Path(self.loader.path_to(filename))
@@ -128,8 +170,8 @@ class TLERepository:
             context = ssl.create_default_context(cafile=certifi.where())
         with urlopen(url, timeout=self.download_timeout_s, context=context) as response:
             payload = response.read()
-        if not payload:
-            raise IOError(f"empty TLE response from {url}")
+        if next(parse_tle_file(io.BytesIO(payload)), None) is None:
+            raise IOError(f"no usable satellite elements in TLE response from {url}")
         fd, temp_path = tempfile.mkstemp(
             prefix=f"{filename}.",
             suffix=".download",

@@ -129,6 +129,7 @@ class TelemetryJournal:
         self._history: deque[TelemetryEvent] = deque(maxlen=history_capacity)
         self._latest: dict[str, TelemetryEvent] = {}
         self._sequence = 0
+        self._pointing_sequence = 0
         self._dropped_events = 0
         self._disk_error: str | None = None
         self._closed = False
@@ -142,6 +143,12 @@ class TelemetryJournal:
     @property
     def session_id(self) -> str:
         return self._session_id
+
+    def next_pointing_sequence(self) -> int:
+        """Reserve a publication number independently of measurement sequences."""
+        with self._condition:
+            self._pointing_sequence += 1
+            return self._pointing_sequence
 
     def publish(
         self,

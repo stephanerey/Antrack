@@ -32,7 +32,8 @@ def test_invalid_old_values_are_preserved_when_other_fields_change():
         "EXTENSION": {"flag": "ambiguous"},
     }
 
-    assert validate_settings(settings, [("observer", "latitude"), ("extension", "flag")]) == {}
+    assert validate_settings(settings, [("extension", "flag")]) == {}
+    assert validate_settings(settings, [("observer", "latitude")]) == {("OBSERVER", "LONGITUDE"): "Enter a finite number."}
 
 
 def test_changed_fields_report_type_and_bound_errors():

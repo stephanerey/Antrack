@@ -35,6 +35,26 @@ def motion_setting_value(antenna, key: str):
     return motion_setting_value(antenna, fallback) if fallback else _MOTION_DEFAULTS.get(key)
 
 
+def tracking_speed_ranges(antenna, axis: str) -> tuple[str, str | None]:
+    """Describe the controller's effective speed bands, in order of priority."""
+    tolerance, approach, fine = (
+        float(motion_setting_value(antenna, f"{axis}_{band}_error_threshold"))
+        for band in ("tracking", "approach", "close")
+    )
+    speeds = [float(motion_setting_value(antenna, f"{axis}_speed_{band}_tracking"))
+              for band in ("far", "approach", "close")]
+    middle_min = max(tolerance, fine)
+    fine_max = min(fine, approach)
+    middle = f"{middle_min:g}° < error ≤ {approach:g}°" if middle_min < approach else "unreachable"
+    fine_band = f"{tolerance:g}° < error ≤ {fine_max:g}°" if tolerance < fine_max else "unreachable"
+    bands = (f"{axis.upper()} · Fine {fine_band} · Approach {middle} · "
+             f"Far error > {max(tolerance, approach):g}°")
+    warning = None
+    if middle_min >= approach and len(set(speeds)) == 3:
+        warning = f"{axis.upper()} approach speed is unreachable. Its lower bound ({middle_min:g}°) meets or exceeds the upper bound ({approach:g}°)."
+    return bands, warning
+
+
 def _section(settings: dict | None, *names: str) -> dict:
     if not isinstance(settings, dict):
         return {}

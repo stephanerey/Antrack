@@ -152,14 +152,19 @@ def _find_sections(lines: list[str]) -> dict[str, _SectionLocation]:
     return sections
 
 
-def _make_snapshot(path: Path, text: str | None) -> SettingsSnapshot:
+def _make_snapshot(
+    path: Path, text: str | None, *, validate_json: bool = True, require_site: bool = False,
+) -> SettingsSnapshot:
     if path.suffix.casefold() == ".json":
         document = new_document() if text is None else read_document(path, text)
         try:
             runtime, raw = settings_views(document)
         except (ValueError, TypeError, OverflowError) as exc:
             raise SettingsJsonError(f"{path}: {exc}") from exc
-        return SettingsSnapshot(path, text or "", runtime, raw, text is not None, document)
+        snapshot = SettingsSnapshot(path, text or "", runtime, raw, text is not None, document)
+        if validate_json:
+            _validate_snapshot(snapshot, require_site=require_site)
+        return snapshot
     config = _parse_config(path, text or "")
     lines = list(io.StringIO((text or "").removeprefix("\ufeff"), newline=""))
     return SettingsSnapshot(
@@ -172,6 +177,22 @@ def _make_snapshot(path: Path, text: str | None) -> SettingsSnapshot:
         },
         _exists=text is not None,
     )
+
+
+def _validate_snapshot(snapshot: SettingsSnapshot, *, require_site: bool = False) -> None:
+    from antrack.utils.settings_schema import validate_settings_document
+
+    metadata = (snapshot.document or {}).get("_migration", {})
+    quarantined = {
+        section: {key: value for key, value in options.items()
+                  if key not in (snapshot.document or {}).get(section, {})}
+        for section, options in metadata.get("unconverted", {}).items()
+    }
+    errors = validate_settings_document(snapshot.settings, quarantined=quarantined, require_site=require_site)
+    if errors:
+        (section, key), message = next(iter(errors.items()))
+        count = f" ({len(errors) - 1} more invalid settings)" if len(errors) > 1 else ""
+        raise SettingsJsonError(f"{snapshot.path}: {section.lower()}.{key.lower()}: {message}{count}")
 
 
 def open_settings_snapshot(filepath: str | Path | None = None) -> SettingsSnapshot:
@@ -383,8 +404,13 @@ def preview_settings_batch(snapshot: SettingsSnapshot, changes: SettingsChanges)
     if snapshot.document is not None:
         document = apply_changes(snapshot.document, changes)
         if snapshot._exists and encode_document(document) == encode_document(snapshot.document):
+            _validate_snapshot(snapshot)
             return snapshot
-        return _make_snapshot(snapshot.path, encode_document(document))
+        result = _make_snapshot(snapshot.path, encode_document(document), validate_json=False)
+        before, after = (profile.settings.get("OBSERVER", {}) for profile in (snapshot, result))
+        require_site = any(before.get(key) != after.get(key) for key in ("latitude", "longitude", "altitude"))
+        _validate_snapshot(result, require_site=require_site)
+        return result
     original = _parse_config(snapshot.path, snapshot.text)
     bom = "\ufeff" if snapshot.text.startswith("\ufeff") else ""
     lines = list(io.StringIO(snapshot.text.removeprefix(bom), newline=""))
@@ -490,7 +516,10 @@ def _profile_lock(path: Path):
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
-def _atomic_replace(path: Path, data: bytes, *, previous: SettingsSnapshot | None = None, mode: int | None = None) -> None:
+def _atomic_replace(
+    path: Path, data: bytes, *, previous: SettingsSnapshot | None = None,
+    expected: object = _MISSING, mode: int | None = None,
+) -> None:
     staged = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -507,6 +536,8 @@ def _atomic_replace(path: Path, data: bytes, *, previous: SettingsSnapshot | Non
             staged.chmod(mode)
         if previous is not None:
             _assert_current(previous)
+        if expected is not _MISSING and _read_bytes(path) != expected:
+            raise SettingsConflictError(f"Settings changed on disk: {path}")
         os.replace(staged, path)
     finally:
         if staged is not None:
@@ -531,7 +562,16 @@ def _save_snapshot(snapshot: SettingsSnapshot, result: SettingsSnapshot) -> Sett
     except FileNotFoundError as exc:
         raise SettingsConflictError(f"Settings changed on disk: {path}") from exc
     if snapshot.document is not None and snapshot._exists:
-        _atomic_replace(last_good_settings_path(path), snapshot.text.encode("utf-8"))
+        previous = snapshot.text.encode("utf-8")
+        backup = last_good_settings_path(path)
+        try:
+            _make_snapshot(path, snapshot.text)
+        except SettingsJsonError:
+            _archive_damaged_profile(path, previous)
+            if not backup.exists():
+                _atomic_replace(backup, result.text.encode("utf-8"), expected=None)
+        else:
+            _atomic_replace(backup, previous)
     _atomic_replace(path, result.text.encode("utf-8"), previous=snapshot, mode=mode)
     return result
 
@@ -547,6 +587,47 @@ def save_settings_batch(snapshot: SettingsSnapshot, changes: SettingsChanges) ->
             with _profile_lock(snapshot.path):
                 return _save_snapshot(snapshot, result)
         return _save_snapshot(snapshot, result)
+
+
+def _archive_damaged_profile(path: Path, previous: bytes) -> Path:
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    archive = path.with_name(f"{path.name}.damaged-{timestamp}")
+    _atomic_replace(archive, previous, expected=None)
+    return archive
+
+
+def repair_settings_profile(path: Path, changes: SettingsChanges) -> SettingsSnapshot:
+    """Explicitly correct a parseable JSON document while retaining the previous valid backup."""
+    path = path.resolve()
+    if path.suffix.casefold() != ".json":
+        raise SettingsJsonError(f"{path}: choose the active JSON profile to repair.")
+    with _SAVE_LOCK, _profile_lock(path):
+        text = _read_text(path)
+        if text is None:
+            raise FileNotFoundError(f"Settings file not found: {path}")
+        snapshot = _make_snapshot(path, text, validate_json=False)
+        result = preview_settings_batch(snapshot, changes)
+        return _save_snapshot(snapshot, result)
+
+
+def restore_last_good_profile(path: Path) -> Path | None:
+    """Validate and restore a previous profile, retaining the replaced file for recovery."""
+    path = path.resolve()
+    if path.suffix.casefold() != ".json":
+        raise SettingsJsonError(f"{path}: choose the active JSON profile to restore.")
+    with _SAVE_LOCK, _profile_lock(path):
+        backup = last_good_settings_path(path)
+        text = _read_text(backup)
+        if text is None:
+            raise FileNotFoundError(f"Recovery copy not found: {backup}")
+        try:
+            _make_snapshot(path, text)
+        except SettingsJsonError as exc:
+            raise SettingsJsonError(f"Recovery copy {backup} cannot be restored. {exc}") from exc
+        previous = _read_bytes(path)
+        archive = _archive_damaged_profile(path, previous) if previous is not None else None
+        _atomic_replace(path, text.encode("utf-8"), expected=previous)
+        return archive
 
 
 def rebase_settings_changes(base: SettingsSnapshot, latest: SettingsSnapshot, changes: SettingsChanges) -> dict:

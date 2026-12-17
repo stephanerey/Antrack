@@ -67,7 +67,7 @@ class MotionSettingsMixin:
         if tracker is not None:
             tracker.cancel_runtime_settings()
 
-    def apply_motion_configuration(self, settings: dict, fields, *, allow_tracking_cycle: bool = False) -> bool:
+    def apply_motion_configuration(self, settings: dict, fields, *, allow_tracking_cycle: bool = False, revision=None) -> bool:
         """Acknowledge a settings group only after it reached its safe boundary."""
         keys = {(section.upper(), key.lower()) for section, key in fields}
         scan_keys = {field for field in keys if field[0] == "SCAN"}
@@ -83,7 +83,7 @@ class MotionSettingsMixin:
             if tracker.is_running():
                 # This predicate is also checked by the worker, without Qt I/O.
                 # A scan/manual/recovery operation may have begun since Apply.
-                return tracker.stage_runtime_settings(settings, lambda: not self._motion_settings_blocked())
+                return tracker.stage_runtime_settings(settings, lambda: not self._motion_settings_blocked(), revision=revision)
             diagnostics_changed = any(section == "TRACKING_DIAGNOSTICS" for section, _ in keys)
             if not tracker.configure_while_idle(settings, diagnostics_changed=diagnostics_changed):
                 return False

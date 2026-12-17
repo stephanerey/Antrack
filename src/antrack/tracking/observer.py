@@ -23,6 +23,10 @@ class Observer:
         self.topocentric = None
         self.astrometric = None
 
+    @property
+    def configured(self) -> bool:
+        return self.topocentric is not None
+
     def create_observer(self, name, longitude, latitude, altitude, planet_earth):
         """
         Initialise l'observateur à partir de coordonnées (en degrés et mètres).

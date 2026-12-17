@@ -33,13 +33,14 @@ from antrack.gui.ephemeris_qt import EphemerisQtAdapter
 from antrack.gui.widgets.angle_gauge_widget import AngleGauge
 from antrack.gui.widgets.multi_track_card import MultiTrackTabsManager, load_fixed_references
 from antrack.tracking.ephemeris_service import EphemerisService, load_planets
+from antrack.tracking.satellites import DEFAULT_TLE_DOWNLOAD_TIMEOUT_S, DEFAULT_TLE_REFRESH_HOURS
 from antrack.tracking.horizon import HorizonFormatError, load_artificial_horizon
 from antrack.tracking.horizons_precision import load_precision_window
 from antrack.tracking.motion_constraints import parse_forbidden_ranges
 from antrack.tracking.observer import Observer
 from antrack.tracking.tracking import TrackedObject
 from antrack.utils.paths import get_logs_dir, get_tle_dir
-from antrack.utils.settings_schema import pointing_server_settings
+from antrack.utils.settings_schema import observer_site_config, pointing_server_settings
 
 
 class MainUi(
@@ -218,21 +219,18 @@ class MainUi(
             self.tle_dir = None
             self.logger.error(f"Impossible d'initialiser le dossier TLE: {exc}")
 
+        self.observer = Observer()
         try:
-            obs_cfg = self.settings.get("OBSERVER", {}) if isinstance(self.settings, dict) else {}
-            name = obs_cfg.get("name")
-            latitude = obs_cfg.get("latitude")
-            longitude = obs_cfg.get("longitude")
-            altitude = obs_cfg.get("altitude")
-            self.observer = Observer()
-            self.observer.create_observer(name, longitude, latitude, altitude, earth)
-            self.logger.info(
-                f"Observateur initialise: {getattr(self.observer, 'name', '')} "
-                f"({latitude}, {longitude}, {altitude} m)"
-            )
-        except Exception as exc:
-            self.observer = None
-            self.logger.error(f"Impossible d'initialiser l'observateur: {exc}")
+            site = observer_site_config(self.settings)
+            if site is not None:
+                latitude, longitude, altitude = site
+                name = self.settings.get("OBSERVER", {}).get("name")
+                self.observer.create_observer(name, longitude, latitude, altitude, earth)
+                self.logger.info("Observing site: %s (%s, %s, %s m)", name, latitude, longitude, altitude)
+        except ValueError as exc:
+            self.logger.warning("Site not configured: %s", exc)
+        if not self.observer.configured:
+            self.status_bar.showMessage("Site not configured. Enter coordinates in Settings → Observer.")
 
         horizon_profile = None
         try:
@@ -249,8 +247,8 @@ class MainUi(
             self.status_bar.showMessage("Invalid spacecraft flyby window. Using the regular ephemerides.")
 
         tle_groups = None
-        tle_refresh_hours = 6.0
-        tle_download_timeout_s = 8.0
+        tle_refresh_hours = DEFAULT_TLE_REFRESH_HOURS
+        tle_download_timeout_s = DEFAULT_TLE_DOWNLOAD_TIMEOUT_S
         atnf_refresh_days = 7.0
         catalog_download_timeout_s = 60.0
         horizons_catalog_refresh_hours = 24.0

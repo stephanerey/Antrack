@@ -1,7 +1,6 @@
 """Project the latest live journal events into a versioned pointing snapshot."""
 
 from datetime import UTC, datetime
-from itertools import count
 from math import isfinite
 from time import monotonic
 
@@ -220,7 +219,6 @@ class PointingFeed:
 
     def __init__(self, journal: TelemetryJournal) -> None:
         self._journal = journal
-        self._sequence = count(1)
 
     def snapshot(self, *, now: datetime | None = None, tick: float | None = None) -> dict:
         events = self._journal.latest_many("target", "antenna", "antenna_connection", "tracking", "session")
@@ -236,7 +234,7 @@ class PointingFeed:
         return {
             "version": POINTING_VERSION,
             "type": "pointing",
-            "sequence": next(self._sequence),
+            "sequence": self._journal.next_pointing_sequence(),
             "session_id": self._journal.session_id,
             "stream": "simulation" if simulated else "live",
             "published_at": _utc_text(now),

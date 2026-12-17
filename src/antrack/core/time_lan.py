@@ -6,7 +6,7 @@ from datetime import datetime
 from ipaddress import ip_address, ip_network
 from math import isfinite
 import socket
-from threading import Event, Lock, Thread
+from threading import Event, Lock, Thread, current_thread
 
 from antrack.core.time_protocols import _NTP_FIXED_POINT, _NTP_HEADER, _Stamp, _encode_timestamp
 
@@ -81,9 +81,13 @@ class LanTimeServer:
         with self._lock:
             return self._status
 
+    def has_fresh_reference(self) -> bool:
+        reference = self._reference()
+        return reference is not None and reference.error_bound(_Stamp.now(), self._max_reference_age_s) is not None
+
     def start(self) -> None:
         with self._lock:
-            if self._thread is not None and self._thread.is_alive():
+            if self._thread is not None:
                 return
             self._stop.clear()
             self._status = LanTimeStatus("starting")
@@ -91,10 +95,14 @@ class LanTimeServer:
             self._thread.start()
 
     def close(self, timeout: float = 0.3) -> None:
-        self._stop.set()
         with self._lock:
             thread = self._thread
-        if thread is not None:
+            if thread is None:
+                self._status = LanTimeStatus()
+                return
+            self._stop.set()
+            self._status = LanTimeStatus("stopping", self._status.address)
+        if timeout > 0 and thread is not current_thread():
             thread.join(timeout)
 
     def _run(self) -> None:
@@ -110,6 +118,8 @@ class LanTimeServer:
                 listener.settimeout(.1)
                 endpoint = listener.getsockname()[:2]
                 with self._lock:
+                    if self._stop.is_set():
+                        return
                     self._status = LanTimeStatus("listening", endpoint)
                 while not self._stop.is_set():
                     try:
@@ -130,7 +140,8 @@ class LanTimeServer:
                 status = LanTimeStatus("error", error=str(exc))
         finally:
             with self._lock:
-                self._status = status
+                self._status = LanTimeStatus() if self._stop.is_set() else status
+                self._thread = None
 
     def _respond(self, packet: bytes, received: _Stamp) -> bytes | None:
         if len(packet) != _NTP_HEADER.size:

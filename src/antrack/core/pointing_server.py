@@ -71,6 +71,18 @@ class PointingServer:
         with self._lock:
             return self._status
 
+    @property
+    def endpoint(self) -> tuple[str, int]:
+        """Return the requested bind address, which remains stable after start."""
+        return self._host, self._port
+
+    def set_interval_s(self, interval_s: float) -> None:
+        """Change publication cadence without rebinding or dropping clients."""
+        if not math.isfinite(interval_s) or interval_s <= 0:
+            raise ValueError("The publication interval must be positive and finite.")
+        with self._lock:
+            self._interval_s = interval_s
+
     def start(self) -> None:
         """Request a bind without waiting for the network on the caller's thread."""
         with self._lock:
@@ -128,14 +140,23 @@ class PointingServer:
     def _stream(self, listener: socket.socket, selector: selectors.BaseSelector) -> None:
         clients: dict[socket.socket, _Client] = {}
         next_sample = monotonic()
+        last_sample = None
+        active_interval = None
         try:
             while not self._stop.is_set():
                 now = monotonic()
+                with self._lock:
+                    interval = self._interval_s
+                if interval != active_interval:
+                    active_interval = interval
+                    if last_sample is not None:
+                        next_sample = last_sample + interval
                 for conn, client in tuple(clients.items()):
                     if client.pending is not None and now >= client.deadline:
                         self._disconnect(selector, clients, conn)
                 if now >= next_sample:
-                    next_sample = now + self._interval_s
+                    last_sample = now
+                    next_sample = now + active_interval
                     if clients and (frame := self._encode_snapshot()) is not None:
                         for conn, client in clients.items():
                             if client.pending is None:
@@ -149,6 +170,7 @@ class PointingServer:
                     conn = key.fileobj
                     if conn is listener:
                         if self._accept(listener, selector, clients) and len(clients) == 1:
+                            last_sample = None
                             next_sample = monotonic()
                     elif not self._advance_client(selector, conn, clients[conn], events):
                         self._disconnect(selector, clients, conn)

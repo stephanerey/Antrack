@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 from PyQt5.QtCore import QPoint, QSettings, Qt
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication, QCheckBox, QComboBox, QLineEdit, QTableWidget, QWidget
+from PyQt5.QtWidgets import QApplication, QCheckBox, QComboBox, QInputDialog, QLabel, QLineEdit, QMessageBox, QTableWidget, QWidget
 
 from antrack.core.application_config import APPLICATION_SECTION, load_application_settings
 from antrack.core.time_config import TIME_SYNC_SECTION, load_time_settings
@@ -32,7 +32,7 @@ def application(monkeypatch):
 def config(tmp_path):
     path = tmp_path / "settings.txt"
     path.write_text(
-        "# station settings\n[OBSERVER]\nLATITUDE = 46.3\nLONGITUDE = 6.1\n"
+        "# station settings\n[OBSERVER]\nLATITUDE = 46.3\nLONGITUDE = 6.1\nALTITUDE = 250\n"
         "[AXIS_DRIVER]\nCOMPORT = COM4\n[Vendor]\nCustom = before\n",
         encoding="utf-8",
     )
@@ -296,7 +296,8 @@ def test_json_settings_apply_all_pages_in_one_save_and_keep_invalid_draft(applic
     import antrack.gui.settings_ui as ui
 
     path = tmp_path / "settings.json"
-    path.write_text('{"schema_version": 1, "observer": {"latitude": 40}}', encoding="utf-8")
+    path.write_text('{"schema_version": 1, "default": {"latitude": 40}, '
+                    '"observer": {"latitude": 40, "longitude": 0, "altitude": 0}}', encoding="utf-8")
     dialog = SettingsDialog(open_settings_snapshot(path))
     original = path.read_bytes()
     saved = []
@@ -329,6 +330,149 @@ def test_json_settings_apply_all_pages_in_one_save_and_keep_invalid_draft(applic
     assert "latitude" not in document.get("observer", {})
     assert document["noise_monitor"]["auto_scale_y"] is False
     dialog.close()
+
+
+def test_external_settings_remain_for_review_after_independent_apply(application, tmp_path, monkeypatch):
+    path = tmp_path / "settings.json"
+    path.write_text('{"schema_version": 1, "antenna": {"az_speed_far_tracking": 500, "el_tracking_error_threshold": 0.05}}', encoding="utf-8")
+    baseline = open_settings_snapshot(path)
+    dialog = SettingsDialog(baseline, tracking_active=lambda: True)
+    dialog.open_page("speeds")
+    dialog.findChild(QLineEdit, "setting:ANTENNA/AZ_SPEED_FAR_TRACKING").setText("450")
+    save_settings_batch(baseline, {"ANTENNA": {"EL_TRACKING_ERROR_THRESHOLD": 0.03}})
+    summaries = []
+    decision = "Wait until idle"
+
+    def execute(box):
+        if box.windowTitle() == "Review disk changes":
+            return QMessageBox.Ok
+        summaries.append(box.text())
+        return QMessageBox.Cancel
+
+    def clicked(box):
+        return box.button(QMessageBox.Cancel) if decision == "Cancel" else next(
+            button for button in box.buttons() if button.text() == decision
+        )
+
+    monkeypatch.setattr(QMessageBox, "exec", execute)
+    monkeypatch.setattr(QMessageBox, "clickedButton", clicked)
+    approved = []
+    dialog.file_saved.connect(lambda _snapshot, keys: approved.append(keys))
+    assert dialog._apply_current()
+    assert approved == [frozenset({("ANTENNA", "AZ_SPEED_FAR_TRACKING")})]
+    assert open_settings_snapshot(path).settings["ANTENNA"]["el_tracking_error_threshold"] == 0.03
+    assert "External changes to review" in dialog.status.text()
+    dialog._reload_from_disk()
+    decision = "Cancel"
+    assert not dialog._apply_current()
+    assert "0.05 ° → 0.03 °" in summaries[-1]
+    assert len(approved) == 1
+    decision = "Apply on next cycle"
+    assert dialog._apply_current()
+    assert dialog.apply_on_next_cycle
+    assert approved[-1] == frozenset({("ANTENNA", "EL_TRACKING_ERROR_THRESHOLD")})
+
+
+def test_tle_checklist_keeps_defaults_and_custom_values(application, tmp_path, monkeypatch):
+    path = tmp_path / "settings.json"
+    path.write_text('{"schema_version": 1}', encoding="utf-8")
+    dialog = SettingsDialog(open_settings_snapshot(path))
+    dialog.open_page("tle")
+    assert set(dialog._tle_group_values()) == {"STATIONS", "ACTIVE", "AMATEUR", "WEATHER"}
+    monkeypatch.setattr(QInputDialog, "getText", lambda *args: ("cubesat", True))
+    dialog._add_tle_group()
+    dialog.findChild(QLineEdit, "setting:TLE_GROUPS/CUBESAT").setText("historical value")
+    assert dialog._apply_current()
+    assert list(open_settings_snapshot(path).document["tle_groups"]) == ["stations", "active", "amateur", "weather", "cubesat"]
+    for key in ("STATIONS", "ACTIVE", "AMATEUR", "WEATHER", "CUBESAT"):
+        dialog._toggle_tle_group(key, False)
+    assert "Keep at least one" in dialog.status.text()
+    assert dialog._apply_current()
+    assert open_settings_snapshot(path).document["tle_groups"] == {"cubesat": "historical value"}
+    dialog._replace_tle_group_draft({})
+    assert dialog._apply_current()
+    assert set(dialog._tle_group_values()) == {"STATIONS", "ACTIVE", "AMATEUR", "WEATHER"}
+
+
+@pytest.mark.parametrize("interruption", ["active value", "tracking generation"])
+def test_tracking_confirmation_expires_when_its_context_changes(application, tmp_path, monkeypatch, interruption):
+    path = tmp_path / "settings.json"
+    path.write_text('{"schema_version": 1, "antenna": {"el_tracking_error_threshold": 0.05}}', encoding="utf-8")
+    snapshot = open_settings_snapshot(path)
+    active = {"ANTENNA": {"el_tracking_error_threshold": 0.05}}
+    generation = object()
+    dialog = SettingsDialog(snapshot, tracking_active=lambda: True, active_settings=lambda: active,
+                            tracking_generation=lambda: generation)
+    dialog.open_page("speeds")
+    dialog.findChild(QLineEdit, "setting:ANTENNA/EL_TRACKING_ERROR_THRESHOLD").setText("0.02")
+
+    def execute(box):
+        nonlocal generation
+        assert "0.05 ° → 0.02 °" in box.text()
+        if interruption == "active value":
+            active["ANTENNA"]["el_tracking_error_threshold"] = 0.03
+        else:
+            generation = object()
+
+    monkeypatch.setattr(QMessageBox, "exec", execute)
+    monkeypatch.setattr(QMessageBox, "clickedButton", lambda box: next(
+        button for button in box.buttons() if button.text() == "Apply on next cycle"
+    ))
+    assert not dialog._apply_current()
+    assert "Active tracking changed" in dialog.status.text()
+    assert open_settings_snapshot(path).settings == snapshot.settings
+
+
+def test_approval_requires_consistent_coupled_bounds(application, tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text('{"schema_version": 1, "axis_repositioning": {"az_travel_min_deg": 0, "az_travel_max_deg": 350}}',
+                    encoding="utf-8")
+    approved = open_settings_snapshot(path)
+    runtime = SettingsRuntimeMixin()
+    runtime._settings_saved = approved
+    merged = save_settings_batch(approved, {"AXIS_REPOSITIONING": {"AZ_TRAVEL_MIN_DEG": 20}})
+    dialog = SettingsDialog(merged, check_approval=runtime._project_settings_approval)
+    dialog.open_page("travel", ("AXIS_REPOSITIONING", "AZ_TRAVEL_MAX_DEG"))
+    dialog.findChild(QLineEdit, "setting:AXIS_REPOSITIONING/AZ_TRAVEL_MAX_DEG").setText("370")
+    assert not dialog._apply_current()
+    assert "Review related settings together" in dialog.status.text()
+    assert open_settings_snapshot(path).settings == merged.settings
+
+
+def test_approved_inherited_value_persists_across_a_favorite_save(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text('{"schema_version": 1, "default": {"approach_tracking_degrees": 10}, "antenna": {}}', encoding="utf-8")
+    initial = open_settings_snapshot(path)
+    runtime = SettingsRuntimeMixin()
+    runtime._settings_saved = initial
+    external = save_settings_batch(initial, {"DEFAULT": {"APPROACH_TRACKING_DEGREES": 12}})
+    runtime._approve_profile_fields(external, {("DEFAULT", "APPROACH_TRACKING_DEGREES"),
+                                               ("ANTENNA", "APPROACH_TRACKING_DEGREES")})
+    saved = save_settings_batch(external, {"FAVORITES": {"TARGETS": {}}})
+    runtime._approve_profile_fields(saved, {("FAVORITES", "TARGETS")})
+    assert runtime._settings_saved.settings["ANTENNA"]["approach_tracking_degrees"] == 12
+    assert runtime._settings_saved.document["default"]["approach_tracking_degrees"] == 12
+
+
+def test_speed_ranges_warn_without_changing_the_selected_thresholds(application, tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text('{"schema_version": 1}', encoding="utf-8")
+    dialog = SettingsDialog(open_settings_snapshot(path))
+    dialog.open_page("speeds")
+    dialog.findChild(QLineEdit, "setting:ANTENNA/AZ_APPROACH_ERROR_THRESHOLD").setText("1")
+    dialog.findChild(QLineEdit, "setting:ANTENNA/AZ_CLOSE_ERROR_THRESHOLD").setText("3")
+    review = next(label for label in dialog.findChildren(QLabel)
+                  if label.accessibleName() == "Effective tracking speed ranges")
+    assert "Warning · AZ approach speed is unreachable" in review.text()
+    assert "Fine 0.05° < error ≤ 1°" in review.text()
+    assert dialog._apply_current()
+    saved = open_settings_snapshot(path).settings["ANTENNA"]
+    assert (saved["az_approach_error_threshold"], saved["az_close_error_threshold"]) == (1.0, 3.0)
+    dialog.findChild(QLineEdit, "setting:ANTENNA/AZ_SPEED_APPROACH_TRACKING").setText(
+        dialog.findChild(QLineEdit, "setting:ANTENNA/AZ_SPEED_CLOSE_TRACKING").text()
+    )
+    assert "Approach unreachable" in dialog._speed_ranges.text()
+    assert "Warning" not in dialog._speed_ranges.text()
 
 
 def test_navigation_has_all_schema_keys_and_visiting_pages_has_no_effect(application, tmp_path):
@@ -379,7 +523,8 @@ def test_clicking_a_category_expands_it_and_keeps_the_current_settings_page(appl
 
 def test_profile_update_refreshes_favorites_and_keeps_an_independent_draft(application, tmp_path):
     path = tmp_path / "settings.json"
-    path.write_text('{"schema_version": 1, "observer": {"latitude": 40}}', encoding="utf-8")
+    path.write_text('{"schema_version": 1, "observer": {"latitude": 40, "longitude": 0, "altitude": 0}}',
+                    encoding="utf-8")
     base = open_settings_snapshot(path)
     dialog = SettingsDialog(base)
     dialog.open_page("observer")

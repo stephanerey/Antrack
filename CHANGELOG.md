@@ -1,5 +1,14 @@
 # Antrack changelog
 
+## [2.2.9] — 2026-12-17
+
+- Apply only the tracking changes approved for the current cycle. Other requests keep their idle boundary. Stop invalidates outstanding cycle approvals and Reload shows differences from the active values.
+- Keep independently merged external edits available for review. Validate profile values and offer explicit recovery from the last valid backup. Preserve incomplete legacy site coordinates and keep astronomical pointing unavailable until the site is complete.
+- Normalize FFT and plot refresh settings, including Auto. Allow switching to UDP while retaining local Soapy RF preferences for the next local connection.
+- Preserve Pointing Server connections when the publication interval changes and keep publication sequences increasing within each journal session. Report LAN time bind failures and retry the saved endpoint.
+- Keep existing TLE groups when adding a group and preserve their refresh deadlines through unrelated catalogue changes. Show the effective tracking speed ranges and warn when the intermediate speed is unreachable.
+- Show pending changes in the main window and allow retry or restoration by settings group.
+
 ## [2.2.8] — 2026-12-17
 
 - Organize **Tools → Settings** by function, with global search, azimuth and elevation matrices, and one draft across all pages. Click a category name to expand its pages while keeping the current page open.
@@ -98,6 +107,7 @@ Hardware validation remains open for AxisDriver retreat, automatic repositioning
 
 - First phase of the Python application refactor, covering paths, logging and threads.
 
+[2.2.9]: https://github.com/stephanerey/Antrack/compare/2.2.8...2.2.9
 [2.2.8]: https://github.com/stephanerey/Antrack/compare/2.2.7...2.2.8
 [2.2.7]: https://github.com/stephanerey/Antrack/compare/2.2.6...2.2.7
 [2.2.6]: https://github.com/stephanerey/Antrack/compare/2.2.5...2.2.6

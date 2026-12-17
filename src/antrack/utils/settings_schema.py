@@ -24,6 +24,13 @@ FieldKey = tuple[str, str]
 POINTING_SERVER_SECTION = "POINTING_SERVER"
 SCAN_SECTION = "SCAN"
 DEFAULT_SCAN_SETTLE_TIMEOUT_MARGIN_S = 20.0
+_OBSERVER_COORDINATES = ("LATITUDE", "LONGITUDE", "ALTITUDE")
+
+
+class ObserverSettingsError(ValueError):
+    def __init__(self, field: str, message: str) -> None:
+        super().__init__(message)
+        self.field = field
 
 
 @dataclass(frozen=True, slots=True)
@@ -500,6 +507,27 @@ def _field_error(section: str, key: str, value: object, spec: SettingSpec) -> st
     return None
 
 
+def observer_site_config(settings: Mapping[str, Mapping[str, object]], *, required: bool = False) -> tuple[float, float, float] | None:
+    """Read the effective latitude, longitude and altitude, or an unconfigured site."""
+    options = {key.upper(): value for section, values in settings.items() if section.upper() == "OBSERVER"
+               for key, value in values.items()}
+    coordinates = []
+    for key in _OBSERVER_COORDINATES:
+        if key not in options and not required:
+            continue
+        text = _as_text(options.get(key))
+        if not text:
+            raise ObserverSettingsError(key, "Enter latitude, longitude and altitude for the observing site.")
+        error = _numeric_error(text, SETTINGS_SCHEMA["OBSERVER"][key])
+        if error:
+            raise ObserverSettingsError(key, error)
+        coordinates.append(float(text))
+    if len(coordinates) != len(_OBSERVER_COORDINATES):
+        return None
+    latitude, longitude, altitude = coordinates
+    return latitude, longitude, altitude
+
+
 def scan_settle_timeout_margin_s(settings: Mapping[str, Mapping[str, object]]) -> float:
     options = settings.get(SCAN_SECTION)
     if options is None:
@@ -645,6 +673,11 @@ def validate_settings(
     _validate_axis_pairs(normalized.get("AXIS_DRIVER", {}), fields, errors)
     _validate_references(normalized.get("REFERENCES", {}), fields, errors)
     _validate_artificial_horizon(normalized.get(HORIZON_SECTION, {}), fields, errors)
+    if any(("OBSERVER", key) in fields for key in _OBSERVER_COORDINATES):
+        try:
+            observer_site_config(normalized, required=True)
+        except ObserverSettingsError as exc:
+            errors.setdefault(("OBSERVER", exc.field), str(exc))
     precision_fields = sorted(field for field in fields if field[0] == PRECISION_SECTION)
     if precision_fields:
         try:
@@ -679,4 +712,50 @@ def validate_settings(
             field = (REPOSITIONING_SECTION, key)
             if field in fields and field not in errors and key.lower() in options and float(options[key.lower()]) == 0.0:
                 errors[field] = "Enter a positive speed."
+    return errors
+
+
+def validate_settings_document(
+    settings: Mapping[str, Mapping[str, object]],
+    *,
+    quarantined: Mapping[str, Mapping[str, str]] | None = None,
+    require_site: bool = False,
+) -> dict[FieldKey, str]:
+    """Validate the effective JSON profile before it can become active or be saved."""
+    fields = {(section.upper(), key.upper()) for section, options in settings.items() for key in options}
+    errors = validate_settings(settings, fields - {("OBSERVER", key) for key in _OBSERVER_COORDINATES})
+    try:
+        observer_site_config(settings, required=require_site)
+    except ObserverSettingsError as exc:
+        errors.setdefault(("OBSERVER", exc.field), str(exc))
+
+    # These services already fail safe on an isolated legacy field. Startup-critical
+    # motion, SDR and site settings must pass regardless of their source.
+    safe_legacy = {TIME_SYNC_SECTION, APPLICATION_SECTION, HORIZON_SECTION, POINTING_SERVER_SECTION}
+    for section, values in (quarantined or {}).items():
+        if section.upper() in safe_legacy:
+            for key in values:
+                errors.pop((section.upper(), key.upper()), None)
+
+    for section, options in settings.items():
+        for key, value in options.items():
+            field = section.upper(), key.upper()
+            spec = get_setting_spec(*field)
+            if spec is not None and spec.kind == "text" and isinstance(value, (dict, list)):
+                errors.setdefault(field, "Enter text.")
+    favorites = settings.get("FAVORITES", {})
+    if "targets" in favorites and not isinstance(favorites["targets"], Mapping):
+        errors[("FAVORITES", "TARGETS")] = "Enter a JSON object containing favorite target groups."
+    monitor = settings.get("NOISE_MONITOR", {})
+    for key in ("audio_device_id", "audio_device_label"):
+        if key in monitor and not isinstance(monitor[key], str):
+            errors[("NOISE_MONITOR", key.upper())] = "Enter text."
+    if "auto_scale_y" in monitor and not isinstance(monitor["auto_scale_y"], bool):
+        errors[("NOISE_MONITOR", "AUTO_SCALE_Y")] = "Choose true or false."
+    for key in ("y_min", "y_max"):
+        if key in monitor and (error := _numeric_error(_as_text(monitor[key]), _num("", ""))):
+            errors[("NOISE_MONITOR", key.upper())] = error
+    if not any(field[0] == "NOISE_MONITOR" and field[1] in {"Y_MIN", "Y_MAX"} for field in errors):
+        if float(monitor.get("y_min", -120.0)) >= float(monitor.get("y_max", -20.0)):
+            errors[("NOISE_MONITOR", "Y_MAX")] = "Enter an upper limit greater than the lower limit."
     return errors

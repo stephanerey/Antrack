@@ -152,5 +152,6 @@ def activation_label(section: str, key: str) -> str:
         "tracking": "Next tracking cycle or when idle", "connection": "Next connection", "launch": "Next launch",
         "mechanical": "When idle", "geometry": "When idle", "references": "When idle",
         "catalogues": "Next catalog check", "next_motion": "Next operation", "sdr": "When acquisition allows",
+        "sdr_input": "When the SDR is stopped", "sdr_rf": "When local RF controls are available",
         "performance": "When acquisition and motion allow", None: "Stored extension",
     }.get(activation_group(section, key), "On Apply")
