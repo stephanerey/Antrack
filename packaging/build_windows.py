@@ -84,7 +84,9 @@ def validate_tools() -> dict[str, str]:
 
 def stage_resources(destination: Path) -> None:
     destination.mkdir()
-    shutil.copyfile(PACKAGING / "settings.default.txt", destination / "settings.txt")
+    config = destination / "config"
+    config.mkdir()
+    shutil.copyfile(PACKAGING / "settings.default.json", config / "settings.json")
     for name in CATALOGUES:
         path = destination / "data" / name
         path.parent.mkdir(parents=True, exist_ok=True)

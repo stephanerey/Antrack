@@ -35,6 +35,14 @@ class ProfileCopyResult:
     preserved: int
 
 
+@dataclass(frozen=True, slots=True)
+class SettingsProfilePath:
+    active: Path
+    legacy: Path | None
+    seed: Path | None
+    default_profile: bool
+
+
 def get_user_data_dir() -> Path:
     """Locate the installed application profile independently of the working directory."""
     override = os.getenv("ANTRACK_USER_DATA_DIR")
@@ -106,24 +114,51 @@ def get_spacecrafts_dir() -> Path:
     return get_data_dir() / "spacecrafts"
 
 
-def get_config_path() -> Path:
-    """Resolve the settings.txt path with ANTRACK_CONFIG_PATH override."""
-    override = os.getenv("ANTRACK_CONFIG_PATH")
-    if override:
-        return Path(override).expanduser().resolve()
+def _bundled_resources() -> Path:
+    install_dir = Path(sys.executable).resolve().parent
+    return Path(getattr(sys, "_MEIPASS", install_dir)) / "antrack_resources"
 
+
+def _settings_path(path: Path) -> Path:
+    resolved = path.expanduser().resolve()
+    if getattr(sys, "frozen", False) and resolved.is_relative_to(Path(sys.executable).resolve().parent):
+        raise ValueError("The active settings must be outside the Antrack installation directory.")
+    return resolved
+
+
+def get_settings_profile(explicit: str | Path | None = None) -> SettingsProfilePath:
+    """Resolve the active JSON and its possible migration source without writing files."""
     if getattr(sys, "frozen", False):
-        return get_user_data_dir() / "settings.txt"
+        root = get_user_data_dir()
+        historical = (root / "settings.txt",)
+        bundle = _bundled_resources()
+        seeds = (bundle / "config/settings.json", bundle / "settings.txt")
+    else:
+        root = get_repo_root()
+        historical = (root / "settings.txt", get_src_root() / "antrack/settings.cfg")
+        seeds = (root / "packaging/settings.default.json", root / "packaging/settings.default.txt")
+    default = _settings_path(root / "config/settings.json")
+    seed = next((path for path in seeds if path.is_file()), None)
+    requested = explicit or os.getenv("ANTRACK_CONFIG_PATH")
+    legacy = next((path.resolve() for path in historical if path.is_file()), None)
+    if not requested:
+        return SettingsProfilePath(default, legacy, seed, True)
+    path = _settings_path(Path(requested))
+    if path == default:
+        return SettingsProfilePath(default, legacy, seed, True)
+    if path.suffix.casefold() == ".json":
+        return SettingsProfilePath(path, None, None, False)
+    if path in (candidate.resolve() for candidate in historical):
+        return SettingsProfilePath(default, path, seed, True)
+    target = _settings_path(path.parent / "config" / f"{path.stem}.json")
+    if target == default:
+        target = _settings_path(path.parent / "config" / f"{path.name}.json")
+    return SettingsProfilePath(target, path, None, False)
 
-    repo_default = get_repo_root() / "settings.txt"
-    if repo_default.exists():
-        return repo_default.resolve()
 
-    legacy = get_src_root() / "antrack" / "settings.cfg"
-    if legacy.exists():
-        return legacy.resolve()
-
-    return repo_default.resolve()
+def get_config_path() -> Path:
+    """Return the resolved active settings path."""
+    return get_settings_profile().active
 
 
 def _plain_path(root: Path, relative: Path) -> Path | None:
@@ -177,10 +212,9 @@ def initialize_user_profile() -> ProfileCopyResult | None:
     """Seed missing resources in a frozen profile without replacing any user files."""
     if not getattr(sys, "frozen", False):
         return None
-    install_dir = Path(sys.executable).resolve().parent
-    bundle = Path(getattr(sys, "_MEIPASS", install_dir)) / "antrack_resources"
-    seed_files = (Path("settings.txt"), *(Path("data") / name for name in _BUNDLED_DATA_FILES))
-    mandatory = {Path("settings.txt"), Path("data/ephemeris/de440s.bsp")}
+    bundle = _bundled_resources()
+    seed_files = tuple(Path("data") / name for name in _BUNDLED_DATA_FILES)
+    mandatory = {Path("data/ephemeris/de440s.bsp")}
     files = []
     for relative in seed_files:
         source = _plain_path(bundle, relative)

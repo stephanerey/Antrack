@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Optional, Tuple
 import math
@@ -28,6 +29,7 @@ from antrack.tracking.motion_constraints import (
 from antrack.tracking.motion_refresh import (
     configured_move_refresh_interval,
     effective_motion_refresh_interval,
+    motion_setting_value,
     should_emit_move,
     should_emit_stop,
 )
@@ -128,7 +130,7 @@ class Tracker:
         telemetry=None,
     ):
         self.axis_client_qt = axis_client_qt
-        self.settings = settings or {}
+        self.settings = deepcopy(settings or {})
         self.thread_manager = thread_manager
         self.tracking_manager = getattr(thread_manager, "tracking_manager", None) if thread_manager is not None else None
         self.tracked_object = tracked_object or TrackedObject()
@@ -136,6 +138,11 @@ class Tracker:
         self._thread_name = "TrackingLoop"
         self._lifecycle_lock = threading.Lock()
         self._command_lock = threading.Lock()
+        self._runtime_settings_lock = threading.Lock()
+        self._pending_runtime_settings = None
+        self._unconfirmed_runtime_previous = None
+        self._restore_runtime_after_cycle = None
+        self._runtime_cycle_active = False
         self._motion_generation: object | None = object()
         self._last_step_generation = self._motion_generation
         # Force speed re-application on next cycle (useful after reconnection)
@@ -184,6 +191,44 @@ class Tracker:
         self._last_el_speed_requested = None
         self._last_rate_target = None
 
+    def stage_runtime_settings(self, settings: dict, allowed) -> bool:
+        """Queue one private snapshot and acknowledge it after a tracking cycle."""
+        with self._runtime_settings_lock:
+            if not self._runtime_cycle_active and self.settings == settings:
+                self._pending_runtime_settings = None
+                self._unconfirmed_runtime_previous = None
+                return True
+            if self._pending_runtime_settings is None or self._pending_runtime_settings[0] != settings:
+                self._pending_runtime_settings = deepcopy(settings), allowed
+            return False
+
+    def cancel_runtime_settings(self) -> None:
+        with self._runtime_settings_lock:
+            self._pending_runtime_settings = None
+            previous = self._unconfirmed_runtime_previous
+            self._unconfirmed_runtime_previous = None
+            if previous is not None:
+                if self._runtime_cycle_active:
+                    self._restore_runtime_after_cycle = previous
+                else:
+                    self.settings = previous
+
+    def configure_while_idle(self, settings: dict, *, diagnostics_changed: bool = False) -> bool:
+        """Install settings at rest, without calling any antenna command."""
+        with self._runtime_settings_lock:
+            if self._runtime_cycle_active:
+                return False
+            self.settings = deepcopy(settings)
+            self._pending_runtime_settings = None
+            self._unconfirmed_runtime_previous = None
+        if diagnostics_changed:
+            self._tracking_diag.close()
+            self._tracking_diag = TrackingDiagnosticsSession(
+                load_tracking_diagnostics_config(settings), logger=logging.getLogger("TrackingDiagnostics"),
+            )
+            self._tracking_diag_enabled = self._tracking_diag.enabled
+        return True
+
     @property
     def diagnostics_enabled(self) -> bool:
         return self._tracking_diag_enabled
@@ -228,7 +273,7 @@ class Tracker:
     def _effective_tracking_interval(self) -> float:
         antenna = self._antenna_settings()
         perf = self._performance_settings()
-        interval = float(antenna.get("min_move_duration", 0.1))
+        interval = float(motion_setting_value(antenna, "min_move_duration"))
         if self._to_bool(perf.get("cpu_optimized", False)):
             interval = max(interval, float(perf.get("min_move_duration", interval)))
         return float(max(0.01, interval))
@@ -435,7 +480,6 @@ class Tracker:
     def _refresh_runtime_tuning(self) -> None:
         self._move_refresh_interval = configured_move_refresh_interval(
             self.settings,
-            default_s=self._move_refresh_interval,
         )
 
     def _effective_motion_refresh_interval(self) -> float:
@@ -551,11 +595,41 @@ class Tracker:
             self._last_target_command = None
             self._kickstart_pending = True
             self._must_apply_speeds = True
+        with self._runtime_settings_lock:
+            self._runtime_cycle_active = True
+            update = self._pending_runtime_settings
+        applied = False
+        old_settings = self.settings
         try:
+            if update is not None and update[1]():
+                with self._runtime_settings_lock:
+                    # Cancel or replace may have happened while checking the guard.
+                    if self._pending_runtime_settings is update:
+                        self.settings = update[0]
+                        applied = True
             self._step(interval, generation)
         except _TrackingStepCancelled:
-            pass
+            if applied:
+                self.settings = old_settings
+        except BaseException:
+            if applied:
+                self.settings = old_settings
+            raise
+        else:
+            if applied:
+                with self._runtime_settings_lock:
+                    if self._pending_runtime_settings is update:
+                        self._pending_runtime_settings = None
+                        if self._unconfirmed_runtime_previous is None:
+                            self._unconfirmed_runtime_previous = old_settings
+                    else:
+                        self.settings = old_settings
         finally:
+            with self._runtime_settings_lock:
+                if self._restore_runtime_after_cycle is not None:
+                    self.settings = self._restore_runtime_after_cycle
+                    self._restore_runtime_after_cycle = None
+                self._runtime_cycle_active = False
             if recovering := antenna_forced_return_axes(self.axis_client_qt):
                 self._stop_tracking(recovering, from_step=True)
 
@@ -584,18 +658,18 @@ class Tracker:
             return self._run_step_command(generation, lambda: self._stop_motors(force=force))
 
         ant = self._antenna_settings()
-        az_err_th = float(ant.get('az_tracking_error_threshold', ant.get('az_error_threshold', 0.05)))
-        el_err_th = float(ant.get('el_tracking_error_threshold', ant.get('el_error_threshold', 0.05)))
-        az_approach_deg = float(ant.get('az_approach_error_threshold', ant.get('approach_tracking_degrees', 10)))
-        el_approach_deg = float(ant.get('el_approach_error_threshold', ant.get('approach_tracking_degrees', 10)))
-        az_close_deg = float(ant.get('az_close_error_threshold', ant.get('close_tracking_degrees', 2)))
-        el_close_deg = float(ant.get('el_close_error_threshold', ant.get('close_tracking_degrees', 2)))
-        az_speed_far = float(ant.get('az_speed_far_tracking', 500))
-        az_speed_approach = float(ant.get('az_speed_approach_tracking', 100))
-        az_speed_close = float(ant.get('az_speed_close_tracking', 20))
-        el_speed_far = float(ant.get('el_speed_far_tracking', 500))
-        el_speed_approach = float(ant.get('el_speed_approach_tracking', 100))
-        el_speed_close = float(ant.get('el_speed_close_tracking', 20))
+        az_err_th = float(motion_setting_value(ant, "az_tracking_error_threshold"))
+        el_err_th = float(motion_setting_value(ant, "el_tracking_error_threshold"))
+        az_approach_deg = float(motion_setting_value(ant, "az_approach_error_threshold"))
+        el_approach_deg = float(motion_setting_value(ant, "el_approach_error_threshold"))
+        az_close_deg = float(motion_setting_value(ant, "az_close_error_threshold"))
+        el_close_deg = float(motion_setting_value(ant, "el_close_error_threshold"))
+        az_speed_far = float(motion_setting_value(ant, "az_speed_far_tracking"))
+        az_speed_approach = float(motion_setting_value(ant, "az_speed_approach_tracking"))
+        az_speed_close = float(motion_setting_value(ant, "az_speed_close_tracking"))
+        el_speed_far = float(motion_setting_value(ant, "el_speed_far_tracking"))
+        el_speed_approach = float(motion_setting_value(ant, "el_speed_approach_tracking"))
+        el_speed_close = float(motion_setting_value(ant, "el_speed_close_tracking"))
         read_limits = getattr(self.axis_client_qt, "get_effective_axis_limits", None)
         if callable(read_limits):
             limits, physical_envelope, _source = read_limits(self.settings)

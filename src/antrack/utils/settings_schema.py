@@ -16,10 +16,10 @@ from antrack.tracking.horizon import HORIZON_SECTION, HorizonFormatError, horizo
 from antrack.tracking.axis_limits import REPOSITIONING_SECTION, repositioning_options
 from antrack.tracking.horizons_precision import PRECISION_SECTION, load_precision_window
 from antrack.tracking.motion_constraints import parse_forbidden_ranges
+from antrack.utils.settings_activation import activation_policy
 
 
 SettingKind = Literal["text", "bool", "int", "float", "enum", "ranges"]
-Activation = Literal["restart", "reconnect", "immediate"]
 FieldKey = tuple[str, str]
 POINTING_SERVER_SECTION = "POINTING_SERVER"
 SCAN_SECTION = "SCAN"
@@ -47,12 +47,12 @@ class SettingSpec:
     minimum: int | float | None = None
     maximum: int | float | None = None
     options: tuple[str, ...] = ()
-    activation: Activation = "restart"
+    activation: str = "stored_only"
     allow_empty: bool = False
 
     @property
     def restart_required(self) -> bool:
-        return self.activation == "restart"
+        return self.activation == "next_launch"
 
 
 def _num(
@@ -217,7 +217,7 @@ _TLE_GROUP = SettingSpec("TLE group", "The setting name is the catalog group ID.
 _PLOT_REFRESH = SettingSpec("Plot refresh rate", "Frame rate of at least 1 fps or auto for automatic refresh.",
                              unit="fps", allow_empty=True)
 
-SETTINGS_SCHEMA: Mapping[str, Mapping[str, SettingSpec]] = {
+_DECLARED_SETTINGS: Mapping[str, Mapping[str, SettingSpec]] = {
     **{
         section: {key: replace(spec, activation="reconnect") for key, spec in fields.items()}
         for section, fields in _CONNECTION_FIELDS.items()
@@ -229,7 +229,7 @@ SETTINGS_SCHEMA: Mapping[str, Mapping[str, SettingSpec]] = {
         "ALTITUDE": _num("Altitude", "Height of the observing station above sea level.", "m"),
     },
     HORIZON_SECTION: {
-        "ENABLED": _bool("Enable artificial horizon", "Use this site profile after restarting Antrack."),
+        "ENABLED": _bool("Enable artificial horizon", "Use this site profile once motion and scanning are idle."),
         "POINTS": SettingSpec("Horizon points", "Azimuth and elevation pairs, one per line.", unit="°", allow_empty=True),
         "SOURCE": _pick("Horizon data source", "Explicit profile or estimate from Lady Heather observations.",
                         "profile", "lady_heather"),
@@ -421,12 +421,17 @@ SETTINGS_SCHEMA: Mapping[str, Mapping[str, SettingSpec]] = {
     },
 }
 
+SETTINGS_SCHEMA: Mapping[str, Mapping[str, SettingSpec]] = {
+    section: {key: replace(spec, activation=activation_policy(section, key)) for key, spec in options.items()}
+    for section, options in _DECLARED_SETTINGS.items()
+}
+
 
 def get_setting_spec(section: str, key: str) -> SettingSpec | None:
-    """Return metadata for a recognized key, regardless of INI key casing."""
+    """Return metadata for a recognized key in the current profile or a legacy file."""
     section, key = section.upper(), key.upper()
     if section == "TLE_GROUPS":
-        return SETTINGS_SCHEMA[section].get(key, replace(_TLE_GROUP, label=key.lower()))
+        return SETTINGS_SCHEMA[section].get(key, replace(_TLE_GROUP, label=key.lower(), activation="next_refresh"))
     return SETTINGS_SCHEMA.get(section, {}).get(key)
 
 

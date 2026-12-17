@@ -4,22 +4,29 @@ from __future__ import annotations
 
 import configparser
 import io
+import json
 import logging
 import os
 import stat
 import tempfile
 import threading
 from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional, Union
 
-from antrack.utils.paths import get_config_path
+from antrack.utils.paths import SettingsProfilePath, get_config_path, get_settings_profile
+from antrack.utils.settings_json import (
+    LEGACY_FAVORITES_KEY, LEGACY_NOISE_KEYS, SettingsJsonError, _section_key, apply_changes,
+    encode_document, native_value, new_document, option_key, read_document, settings_views,
+)
 
 logger = logging.getLogger("settings_loader")
 _SAVE_LOCK = threading.RLock()
-SettingsValue = str | int | float | bool
-SettingsChanges = Mapping[str, Mapping[str, SettingsValue]]
+SettingsChanges = Mapping[str, Mapping[str, object]]
+_MISSING = object()
 
 
 class SettingsConflictError(RuntimeError):
@@ -33,6 +40,12 @@ class SettingsSnapshot:
     settings: dict[str, dict[str, Any]]
     raw_settings: dict[str, dict[str, str]]
     _exists: bool = True
+    document: dict | None = None
+
+    @property
+    def migration_notices(self) -> tuple[str, ...]:
+        notices = (self.document or {}).get("_migration", {}).get("notices", [])
+        return tuple(notice for notice in notices if isinstance(notice, str)) if isinstance(notices, list) else ()
 
 
 @dataclass(slots=True)
@@ -51,17 +64,9 @@ class _SectionLocation:
 
 
 def resolve_settings_path(explicit_path: Optional[Union[str, Path]] = None) -> Path:
-    """Resolve settings.txt path, honoring ANTRACK_CONFIG_PATH if set.
-
-    Args:
-        explicit_path: Optional explicit path to use instead of defaults.
-
-    Returns:
-        A resolved Path to the settings file.
-    """
-    if explicit_path:
-        return Path(explicit_path).expanduser().resolve()
-    return get_config_path()
+    """Resolve an active path or an explicitly opened legacy document."""
+    requested = explicit_path or os.getenv("ANTRACK_CONFIG_PATH")
+    return Path(requested).expanduser().resolve() if requested else get_config_path()
 
 
 def load_settings(filepath: Optional[Union[str, Path]] = None) -> Dict[str, Dict[str, Any]]:
@@ -82,12 +87,17 @@ def load_settings(filepath: Optional[Union[str, Path]] = None) -> Dict[str, Dict
     text = _read_text(path)
     if text is None:
         raise FileNotFoundError(f"Settings file not found: {path}")
+    if path.suffix.casefold() == ".json":
+        return _make_snapshot(path, text).settings
     return _runtime_values(_parse_config(path, text))
 
 
 def _read_text(path: Path) -> str | None:
     data = _read_bytes(path)
-    return data.decode("utf-8") if data is not None else None
+    try:
+        return data.decode("utf-8") if data is not None else None
+    except UnicodeDecodeError as exc:
+        raise SettingsJsonError(f"{path}: invalid UTF-8 at byte {exc.start}.") from exc
 
 
 def _read_bytes(path: Path) -> bytes | None:
@@ -143,6 +153,13 @@ def _find_sections(lines: list[str]) -> dict[str, _SectionLocation]:
 
 
 def _make_snapshot(path: Path, text: str | None) -> SettingsSnapshot:
+    if path.suffix.casefold() == ".json":
+        document = new_document() if text is None else read_document(path, text)
+        try:
+            runtime, raw = settings_views(document)
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise SettingsJsonError(f"{path}: {exc}") from exc
+        return SettingsSnapshot(path, text or "", runtime, raw, text is not None, document)
     config = _parse_config(path, text or "")
     lines = list(io.StringIO((text or "").removeprefix("\ufeff"), newline=""))
     return SettingsSnapshot(
@@ -166,6 +183,179 @@ def open_settings_snapshot(filepath: str | Path | None = None) -> SettingsSnapsh
     return _make_snapshot(path, text)
 
 
+def _legacy_document(source: Path, text: str, notices: list[str]) -> dict:
+    config = _parse_config(source, text)
+    locations = _find_sections(list(io.StringIO(text.removeprefix("\ufeff"), newline="")))
+    document = new_document()
+    quarantined: dict[str, dict[str, str]] = {}
+
+    def convert(section: str, key: str, value: str) -> object:
+        try:
+            return native_value(section, key, value)
+        except (ValueError, TypeError) as exc:
+            notices.append(f"{section}.{key}: {exc}")
+            quarantined.setdefault(section, {})[key] = value
+            return _MISSING
+
+    defaults = {}
+    for original, raw in config.defaults().items():
+        key = option_key("default", original)
+        if key in defaults:
+            raise SettingsJsonError(f"{source}: duplicate DEFAULT option {original!r} after normalization.")
+        try:
+            defaults[key] = config.get(config.default_section, original)
+        except configparser.InterpolationError:
+            # A DEFAULT interpolation may need a value supplied by an individual section.
+            # Its effective value is copied into each section below.
+            defaults[key] = raw
+    if defaults:
+        document["default"] = defaults
+    for name in config.sections():
+        section = _section_key(name)
+        if section in document or section == "_migration":
+            raise SettingsJsonError(f"{source}: duplicate section {name!r} after normalization.")
+        values = {}
+        seen = set()
+        for name_key, value in config.items(name):
+            key = option_key(section, name_key)
+            if key in seen:
+                raise SettingsJsonError(f"{source}: duplicate option {name}.{name_key} after normalization.")
+            seen.add(key)
+            effective = convert(section, key, value)
+            explicit = name in locations and name_key in locations[name].options
+            if effective is not _MISSING and (explicit or effective != defaults.get(key, _MISSING)):
+                values[key] = effective
+        document[section] = values
+    if quarantined:
+        document["_migration"] = {"unconverted": quarantined}
+    return document
+
+
+def _merge_legacy_preferences(document: dict, preferences: Mapping[str, object], notices: list[str]) -> None:
+    fields = {LEGACY_FAVORITES_KEY: ("favorites", "targets")}
+    fields.update({f"noise_monitor/{key}": ("noise_monitor", key) for key in LEGACY_NOISE_KEYS})
+    for legacy_key, value in preferences.items():
+        if legacy_key in fields:
+            section, key = fields[legacy_key]
+            try:
+                document.setdefault(section, {}).setdefault(key, native_value(section, key, value))
+            except (ValueError, TypeError) as exc:
+                notices.append(f"{legacy_key}: {exc}")
+
+
+def _write_migration_backup(target: Path, source: Path | None, original: bytes | None, preferences: Mapping) -> Path:
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    backup = target.parent / f"{target.name}.migration-{timestamp}"
+    backup.mkdir()
+    if source is not None and original is not None:
+        _atomic_replace(backup / source.name, original)
+    _atomic_replace(backup / "preferences.json", (json.dumps(dict(preferences), ensure_ascii=False, indent=2, default=str) + "\n").encode("utf-8"))
+    return backup
+
+
+def _open_existing_profile(profile: SettingsProfilePath) -> SettingsSnapshot | None:
+    target = profile.active
+    try:
+        existing = _read_text(target)
+        if existing is None:
+            return None
+        snapshot = _make_snapshot(target, existing)
+    except SettingsJsonError as exc:
+        backup = last_good_settings_path(target)
+        if backup.is_file():
+            raise SettingsJsonError(f"{exc} A recovery copy is available at {backup}.") from exc
+        raise
+    if not profile.default_profile and profile.legacy is not None:
+        source = (snapshot.document or {}).get("_migration", {}).get("source")
+        if not isinstance(source, str) or Path(source) != profile.legacy:
+            raise SettingsConflictError(f"{target} belongs to a different profile. Open it explicitly to use it.")
+    return snapshot
+
+
+def _check_migration_effects(source: Path, text: str, candidate: SettingsSnapshot) -> None:
+    """Protect effective connection, horizon and system-service settings on first launch."""
+    from antrack.core.antenna.config import load_antenna_connection_config
+    from antrack.core.application_config import load_application_settings
+    from antrack.core.time_config import load_time_settings
+    from antrack.tracking.horizon import load_artificial_horizon
+    from antrack.utils.settings_schema import pointing_server_settings
+
+    before = _runtime_values(_parse_config(source, text))
+
+    def outcome(loader, settings):
+        try:
+            return loader(settings)
+        except (ValueError, TypeError, OverflowError) as exc:
+            # An invalid legacy setting can be repaired after migration. It must
+            # still be invalid on the same field, so a service cannot start by surprise.
+            return type(exc), getattr(exc, "field", None), str(exc)
+
+    for name, loader in (
+        ("Antenna connection", load_antenna_connection_config),
+        ("Application", load_application_settings),
+        ("Artificial horizon", load_artificial_horizon),
+        ("Time Sync", load_time_settings),
+        ("Pointing Server", pointing_server_settings),
+    ):
+        if outcome(loader, before) != outcome(loader, candidate.settings):
+            raise SettingsJsonError(f"{source}: migration would change the effective configuration for {name}.")
+
+
+def initialize_settings_profile(
+    explicit_path: str | Path | None = None, *, legacy_preferences: Mapping[str, object] | None = None,
+) -> SettingsSnapshot:
+    """Open the active JSON or migrate its own legacy profile once, under one lock."""
+    profile = get_settings_profile(explicit_path)
+    target = profile.active
+    if (snapshot := _open_existing_profile(profile)) is not None:
+        return snapshot
+    with _SAVE_LOCK, _profile_lock(target):
+        if (snapshot := _open_existing_profile(profile)) is not None:
+            return snapshot
+
+        source = profile.legacy or profile.seed
+        if source is None and profile.legacy is None and not profile.default_profile:
+            raise FileNotFoundError(f"Settings file not found: {target}")
+        original = _read_bytes(source) if source is not None else None
+        if source is not None and original is None:
+            raise FileNotFoundError(f"Settings file not found: {source}")
+        notices: list[str] = []
+        preferences = dict(legacy_preferences or {}) if profile.default_profile else {}
+        if original is None or source is None:
+            document = new_document()
+        else:
+            text = _read_text(source)
+            if text is None or text.encode("utf-8") != original:
+                raise SettingsConflictError(f"Legacy settings changed on disk: {source}")
+            if source.suffix.casefold() == ".json":
+                document = read_document(source, text)
+            else:
+                document = _legacy_document(source, text, notices)
+        _merge_legacy_preferences(document, preferences, notices)
+        if profile.legacy is not None or preferences:
+            patch = document.setdefault("_migration", {})
+            patch["notices"] = notices
+            if profile.legacy is not None:
+                patch["source"] = str(profile.legacy)
+            backup = _write_migration_backup(target, profile.legacy, original if profile.legacy else None, preferences)
+            patch["backup"] = backup.name
+        snapshot = _make_snapshot(target, encode_document(document))
+        if profile.legacy is not None:
+            from antrack.utils.settings_schema import validate_settings
+
+            _check_migration_effects(profile.legacy, original.decode("utf-8"), snapshot)
+            fields = [(section, key) for section, options in snapshot.raw_settings.items() for key in options]
+            for (section, key), issue in validate_settings(snapshot.settings, fields).items():
+                notices.append(f"{section}.{key}: {issue}")
+            snapshot = _make_snapshot(target, encode_document(document))
+        payload = snapshot.text.encode("utf-8")
+        if profile.legacy is not None and _read_bytes(profile.legacy) != original:
+            raise SettingsConflictError(f"Legacy settings changed on disk: {profile.legacy}")
+        _atomic_replace(last_good_settings_path(target), payload)
+        _atomic_replace(target, payload, previous=_make_snapshot(target, None))
+        return snapshot
+
+
 def _section_name(name: str, sections: Mapping) -> str:
     if name in sections:
         return name
@@ -175,7 +365,7 @@ def _section_name(name: str, sections: Mapping) -> str:
     return matches[0] if matches else name
 
 
-def _render_value(value: SettingsValue) -> str:
+def _render_value(value: object) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, (str, int, float)):
@@ -190,6 +380,11 @@ def _replace_value(line: str, start: int, value: str) -> str:
 
 def preview_settings_batch(snapshot: SettingsSnapshot, changes: SettingsChanges) -> SettingsSnapshot:
     """Validate a candidate configuration and preserve untouched source text."""
+    if snapshot.document is not None:
+        document = apply_changes(snapshot.document, changes)
+        if snapshot._exists and encode_document(document) == encode_document(snapshot.document):
+            return snapshot
+        return _make_snapshot(snapshot.path, encode_document(document))
     original = _parse_config(snapshot.path, snapshot.text)
     bom = "\ufeff" if snapshot.text.startswith("\ufeff") else ""
     lines = list(io.StringIO(snapshot.text.removeprefix(bom), newline=""))
@@ -269,40 +464,130 @@ def _assert_current(snapshot: SettingsSnapshot) -> None:
         raise SettingsConflictError(f"Settings changed on disk: {snapshot.path}")
 
 
+@contextmanager
+def _profile_lock(path: Path):
+    """Serialize JSON transactions between processes, including during migration."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(f"{path.name}.lock")
+    with lock_path.open("a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _atomic_replace(path: Path, data: bytes, *, previous: SettingsSnapshot | None = None, mode: int | None = None) -> None:
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w+b", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False,
+        ) as handle:
+            staged = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+            handle.seek(0)
+            if handle.read() != data:
+                raise OSError(f"The staged settings could not be read back: {path}")
+        if mode is not None:
+            staged.chmod(mode)
+        if previous is not None:
+            _assert_current(previous)
+        os.replace(staged, path)
+    finally:
+        if staged is not None:
+            try:
+                staged.unlink(missing_ok=True)
+            except PermissionError:
+                staged.chmod(stat.S_IREAD | stat.S_IWRITE)
+                staged.unlink(missing_ok=True)
+
+
+def last_good_settings_path(path: Path) -> Path:
+    return path.with_name(f"{path.name}.last-good")
+
+
+def _save_snapshot(snapshot: SettingsSnapshot, result: SettingsSnapshot) -> SettingsSnapshot:
+    _assert_current(snapshot)
+    if result.text == snapshot.text:
+        return snapshot
+    path = snapshot.path
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode) if snapshot._exists else None
+    except FileNotFoundError as exc:
+        raise SettingsConflictError(f"Settings changed on disk: {path}") from exc
+    if snapshot.document is not None and snapshot._exists:
+        _atomic_replace(last_good_settings_path(path), snapshot.text.encode("utf-8"))
+    _atomic_replace(path, result.text.encode("utf-8"), previous=snapshot, mode=mode)
+    return result
+
+
 def save_settings_batch(snapshot: SettingsSnapshot, changes: SettingsChanges) -> SettingsSnapshot:
     """Save all changes together if the file still matches the editor snapshot."""
+    result = preview_settings_batch(snapshot, changes)
     with _SAVE_LOCK:
-        _assert_current(snapshot)
-        result = preview_settings_batch(snapshot, changes)
-        if result.text == snapshot.text:
-            return snapshot
-
-        path = snapshot.path
-        try:
-            mode = stat.S_IMODE(path.stat().st_mode) if snapshot._exists else None
-        except FileNotFoundError as exc:
-            raise SettingsConflictError(f"Settings changed on disk: {path}") from exc
-        staged = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="wb", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False,
-            ) as handle:
-                staged = Path(handle.name)
-                handle.write(result.text.encode("utf-8"))
-                handle.flush()
-                os.fsync(handle.fileno())
-            if mode is not None:
-                staged.chmod(mode)
+        if result is snapshot or result.text == snapshot.text:
             _assert_current(snapshot)
-            os.replace(staged, path)
-        finally:
-            if staged is not None:
-                try:
-                    staged.unlink(missing_ok=True)
-                except PermissionError:
-                    staged.chmod(stat.S_IREAD | stat.S_IWRITE)
-                    staged.unlink(missing_ok=True)
-        return result
+            return snapshot
+        if snapshot.document is not None:
+            with _profile_lock(snapshot.path):
+                return _save_snapshot(snapshot, result)
+        return _save_snapshot(snapshot, result)
+
+
+def rebase_settings_changes(base: SettingsSnapshot, latest: SettingsSnapshot, changes: SettingsChanges) -> dict:
+    """Merge independent edits against a newer file and report conflicting fields."""
+    if base.path != latest.path:
+        raise SettingsConflictError("Cannot merge settings from different profiles.")
+    desired = preview_settings_batch(base, changes)
+
+    def fields(snapshot: SettingsSnapshot) -> dict:
+        document = snapshot.document
+        if document is not None:
+            values = {
+                (section.casefold(), key): ("inherited", json.dumps(value, ensure_ascii=False))
+                for section, options in snapshot.settings.items() for key, value in options.items()
+            }
+            unconverted = document.get("_migration", {}).get("unconverted", {})
+            for section, options in snapshot.raw_settings.items():
+                name = section.casefold()
+                explicit = {**unconverted.get(name, {}), **document.get(name, {})}
+                values.update({(name, key): ("explicit", json.dumps(explicit[key], ensure_ascii=False)) for key in options})
+            return values
+        return {(section.casefold(), key.casefold()): value
+                for section, options in snapshot.raw_settings.items() for key, value in options.items()}
+
+    before, current, wanted = map(fields, (base, latest, desired))
+    result = {}
+    conflicts = []
+    for section, options in changes.items():
+        normalized = _section_key(section) if base.document is not None else section.strip().casefold()
+        for key, value in options.items():
+            identity = (normalized, option_key(normalized, key) if base.document is not None else key.strip().casefold())
+            newest, proposal = current.get(identity, _MISSING), wanted.get(identity, _MISSING)
+            if newest == proposal:
+                continue
+            if newest != before.get(identity, _MISSING):
+                conflicts.append(f"{section}.{key}")
+            else:
+                result.setdefault(section, {})[key] = value
+    if conflicts:
+        raise SettingsConflictError(f"Settings changed in both the editor and on disk: {', '.join(conflicts)}")
+    return result
 
 
 def update_setting_value(
@@ -333,8 +618,13 @@ def persist_setting_value(
 
 def _persist_single(section: str, key: str, value: Any, filepath: str | Path | None) -> SettingsSnapshot:
     path = resolve_settings_path(filepath)
-    rendered = value if isinstance(value, (str, int, float, bool)) else str(value)
     with _SAVE_LOCK:
+        if path.suffix.casefold() == ".json":
+            with _profile_lock(path):
+                snapshot = _make_snapshot(path, _read_text(path))
+                result = preview_settings_batch(snapshot, {section: {key: value}})
+                return _save_snapshot(snapshot, result)
+        rendered = value if isinstance(value, (str, int, float, bool)) else str(value)
         snapshot = _make_snapshot(path, _read_text(path))
         return save_settings_batch(snapshot, {section: {key: rendered}})
 
@@ -351,5 +641,17 @@ def update_and_persist_setting(
     key_name = str(key or "").strip() or "VALUE"
     with _SAVE_LOCK:
         snapshot = _persist_single(section_name, key_name, value, filepath)
-        update_setting_value(settings, _section_name(section_name, snapshot.raw_settings), key_name, value)
+        if snapshot.document is None:
+            update_setting_value(settings, _section_name(section_name, snapshot.raw_settings), key_name, value)
+        elif isinstance(settings, dict):
+            section_key = _section_key(section_name)
+            key = option_key(section_key, key_name)
+            name = section_key.upper()
+            options = dict(settings.get(name, {}))
+            saved = snapshot.settings.get(name, {})
+            if key in saved:
+                options[key] = saved[key]
+            else:
+                options.pop(key, None)
+            settings[name] = options
         return snapshot.path

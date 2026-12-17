@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import configparser
 import math
+from functools import wraps
 
 import numpy as np
 
@@ -36,6 +37,7 @@ from antrack.gui.widgets.frequency_control import FrequencyControlWidget
 from antrack.gui.widgets.level_meter import LevelMeterWidget
 from antrack.gui.widgets.spectrum_plot import SpectrumPlotWidget
 from antrack.gui.widgets.waterfall_plot import WaterfallPlotWidget
+from antrack.gui.instruments.sdr_settings import apply_sdr_profile
 from antrack.tools.gain_table import clamp_lna_state, lna_attenuation_db, max_lna_state_for_frequency
 from antrack.utils.settings_loader import SettingsConflictError, update_and_persist_setting
 
@@ -43,6 +45,20 @@ from antrack.utils.settings_loader import SettingsConflictError, update_and_pers
 SMOOTHING_OPTIONS = ["Off", "Light", "Medium", "Strong"]
 SDR_HARDWARE_MAX_FREQ_HZ = 2_000_000_000.0
 _SDR_INPUTS = (("Soapy direct", "soapy"), ("SDRBridge UDP", "sdrbridge_udp"), ("Simulation", "simulation"))
+
+
+def _protect_scan_settings(handler):
+    @wraps(handler)
+    def guarded(view, *args, **kwargs):
+        if view._sdr_source_change_allowed():
+            return handler(view, *args, **kwargs)
+        view.status_bar.showMessage("The SDR acquisition settings are fixed for this scan sequence.", 4500)
+        with QSignalBlocker(view.sdr_snr_average_spin):
+            view.sdr_snr_average_spin.setValue(view._sdr_snr_integration_s)
+        view._refresh_sdr_controls(view.sdr_client.snapshot_state())
+        return None
+
+    return guarded
 
 
 def _load_sdr_runtime():
@@ -486,11 +502,19 @@ class SdrUiMixin:
         self._schedule_sdr_snr_display_update()
 
     def _persist_sdr_value(self, key: str, value) -> None:
+        self._persist_sdr_fields({key: value})
+
+    def _persist_sdr_fields(self, values: dict) -> None:
         try:
-            update_and_persist_setting(self.settings, "SDR", key, value)
+            save = getattr(self, "_save_direct_settings", None)
+            if save is not None:
+                save({"SDR": values})
+            else:
+                for key, value in values.items():
+                    update_and_persist_setting(self.settings, "SDR", key, value)
         except (SettingsConflictError, configparser.Error, OSError, ValueError) as exc:
-            self.logger.warning("Could not save SDR setting %s (%s)", key, type(exc).__name__)
-            self.status_bar.showMessage(f"Could not save SDR setting {key}.", 5000)
+            self.logger.warning("Could not save SDR settings %s (%s)", ", ".join(values), type(exc).__name__)
+            self.status_bar.showMessage(f"Could not save SDR settings · {exc}", 5000)
 
     def _sdr_settings(self) -> dict:
         if not isinstance(self.settings, dict):
@@ -753,7 +777,8 @@ class SdrUiMixin:
 
     def _sdr_source_change_allowed(self) -> bool:
         scan = getattr(self, "scan_session", None)
-        return not ((scan is not None and scan.is_running()) or getattr(self, "_scan_repeat_pending", False))
+        return not ((scan is not None and scan.is_running()) or getattr(self, "_scan_repeat_pending", False)
+                    or getattr(self, "_scan_current_stage", None) in {"queued", "running", "paused", "move", "settle", "measure"})
 
     def _on_sdr_input_changed(self, index: int) -> None:
         if index < 0:
@@ -772,12 +797,7 @@ class SdrUiMixin:
         self.show_settings()
         dialog = getattr(self, "_settings_dialog", None)
         if dialog is not None:
-            dialog.tabs.setCurrentWidget(dialog.file_page)
-            dialog.file_page.show_unset.setChecked(True)
-            dialog.file_page.search.setText("UDP")
-            matches = dialog.file_page.sections.findItems("SDR", Qt.MatchFixedString)
-            if matches:
-                dialog.file_page.sections.setCurrentItem(matches[0])
+            dialog.open_page("sdr_input", ("SDR", "UDP_BIND_PORT"))
 
     def _show_sdr_iq_timing(self) -> None:
         dialog = getattr(self, "_sdr_iq_timing_dialog", None)
@@ -788,19 +808,8 @@ class SdrUiMixin:
         dialog.raise_()
         dialog.activateWindow()
 
-    def _apply_sdr_input_settings(self, settings: dict) -> None:
-        if not hasattr(self, "sdr_client"):
-            return
-        if not self._sdr_source_change_allowed():
-            self.status_bar.showMessage("SDR input settings saved for the next launch. Stop the scan before switching inputs.", 6000)
-            return
-        options = settings.get("SDR", settings.get("sdr", {})) or {}
-        host = str(options.get("udp_bind_host", "127.0.0.1"))
-        port = int(options.get("udp_bind_port", 7355))
-        peer = str(options.get("udp_peer_host", "") or "").strip() or None
-        if self.sdr_client.configure_udp_source(host, port, peer_host=peer):
-            self.sdr_client.set_source_mode(str(options.get("source_mode", "soapy")))
-        self._refresh_sdr_controls(self.sdr_client.snapshot_state())
+    def _apply_sdr_profile(self, settings, fields, *, display_only=False):
+        return apply_sdr_profile(self, settings, fields, display_only=display_only)
 
     def _populate_antenna_combo(self, snapshot: dict) -> None:
         antennas = [str(item) for item in snapshot.get("antennas", [])]
@@ -994,6 +1003,7 @@ class SdrUiMixin:
         self.sdr_if_gain_slider.setEnabled(local_device and not auto_table and not agc)
         self.sdr_rf_gain_slider.setEnabled(local_device and not auto_table)
 
+    @_protect_scan_settings
     def _apply_pending_sdr_frequency(self) -> None:
         if self._pending_sdr_freq_mhz is None or self._sdr_remote_rf:
             return
@@ -1001,8 +1011,8 @@ class SdrUiMixin:
         frequency_hz = self._clamp_sdr_hardware_frequency_hz(display_frequency_hz - float(self._sdr_display_offset_hz))
         if self._sdr_view_mode == "center":
             self.sdr_client.set_frequency(frequency_hz)
-            self._persist_sdr_value("CENTER_FREQ_HZ", int(round(frequency_hz)))
-            self._persist_sdr_value("RECEIVER_FREQ_HZ", int(round(frequency_hz)))
+            frequency = int(round(frequency_hz))
+            self._persist_sdr_fields({"CENTER_FREQ_HZ": frequency, "RECEIVER_FREQ_HZ": frequency})
         else:
             self.sdr_client.set_center_frequency(frequency_hz)
             self._persist_sdr_value("CENTER_FREQ_HZ", int(round(frequency_hz)))
@@ -1018,12 +1028,18 @@ class SdrUiMixin:
         self._pending_sdr_freq_mhz = None
 
     def start_sdr_stream(self) -> None:
+        apply_settings = getattr(self, "_apply_pending_settings", None)
+        if apply_settings is not None:
+            apply_settings()
         self.sdr_client.start()
         self._refresh_sdr_run_buttons()
 
     def stop_sdr_stream(self) -> None:
         self._cancel_scan_for_motion_stop()
         self.sdr_client.stop()
+        apply_settings = getattr(self, "_apply_pending_settings", None)
+        if apply_settings is not None:
+            apply_settings()
         self._refresh_sdr_run_buttons()
 
     def _on_sdr_run_toggle_clicked(self, checked: bool) -> None:
@@ -1032,14 +1048,16 @@ class SdrUiMixin:
         else:
             self.stop_sdr_stream()
 
+    @_protect_scan_settings
     def _on_sdr_source_changed(self, index: int) -> None:
         if index < 0:
             return
         self.sdr_client.set_source_index(index)
         snapshot = self.sdr_client.snapshot_state()
-        self._persist_sdr_value("SOURCE_INDEX", int(snapshot.get("source_index", 0)))
-        self._persist_sdr_value("SOURCE_KEY", str(snapshot.get("source_key", "")))
+        self._persist_sdr_fields({"SOURCE_INDEX": int(snapshot.get("source_index", 0)),
+                                  "SOURCE_KEY": str(snapshot.get("source_key", ""))})
 
+    @_protect_scan_settings
     def _on_sdr_sample_rate_changed(self, index: int) -> None:
         value = self.sdr_sample_rate_combo.itemData(index)
         if value is None:
@@ -1059,6 +1077,7 @@ class SdrUiMixin:
         )
         self._persist_sdr_value("SAMPLE_RATE_HZ", int(round(float(self.sdr_client.sample_rate))))
 
+    @_protect_scan_settings
     def _on_sdr_fft_size_changed(self, index: int) -> None:
         value = self.sdr_fft_size_combo.itemData(index)
         if value is None:
@@ -1066,8 +1085,7 @@ class SdrUiMixin:
             self._persist_sdr_value("FFT_SIZE_MODE", "auto")
             return
         self.sdr_client.set_fft_size(int(value))
-        self._persist_sdr_value("FFT_SIZE_MODE", "manual")
-        self._persist_sdr_value("FFT_SIZE", int(value))
+        self._persist_sdr_fields({"FFT_SIZE_MODE": "manual", "FFT_SIZE": int(value)})
 
     def _on_sdr_refresh_rate_changed(self, index: int) -> None:
         value = self.sdr_refresh_rate_combo.itemData(index)
@@ -1078,6 +1096,7 @@ class SdrUiMixin:
         self.sdr_client.set_plot_refresh_fps(float(value))
         self._persist_sdr_value("PLOT_REFRESH_FPS", float(value))
 
+    @_protect_scan_settings
     def _on_sdr_fft_window_changed(self, index: int) -> None:
         value = self.sdr_fft_window_combo.itemData(index)
         if value is None:
@@ -1117,6 +1136,7 @@ class SdrUiMixin:
             self._sdr_last_view_center_hz = center_freq_hz
             self._sdr_last_view_sample_rate_hz = sample_rate_hz
 
+    @_protect_scan_settings
     def _on_sdr_if_mode_changed(self, index: int) -> None:
         value = self.sdr_if_mode_combo.itemData(index)
         if value is None:
@@ -1124,6 +1144,7 @@ class SdrUiMixin:
         self.sdr_client.set_if_mode(str(value))
         self._persist_sdr_value("IF_MODE", str(value))
 
+    @_protect_scan_settings
     def _on_sdr_antenna_changed(self, value: str) -> None:
         if not value:
             return
@@ -1131,6 +1152,7 @@ class SdrUiMixin:
         self.sdr_bias_tee_check.setEnabled(value == "Antenna B")
         self._persist_sdr_value("ANTENNA", value)
 
+    @_protect_scan_settings
     def _on_sdr_if_gain_changed(self, value: int) -> None:
         if self.sdr_auto_table_check.isChecked():
             return
@@ -1138,6 +1160,7 @@ class SdrUiMixin:
         self._persist_sdr_value("IF_GAIN", int(value))
         self._update_gain_labels()
 
+    @_protect_scan_settings
     def _on_sdr_rf_gain_changed(self, value: int) -> None:
         if self.sdr_auto_table_check.isChecked():
             return
@@ -1148,11 +1171,13 @@ class SdrUiMixin:
         self._persist_sdr_value("RF_GAIN", int(clamped))
         self._update_gain_labels()
 
+    @_protect_scan_settings
     def _on_sdr_smoothing_changed(self, value: str) -> None:
         level = str(value).strip().lower()
         self.sdr_client.set_smoothing(level)
         self._persist_sdr_value("SMOOTHING", level)
 
+    @_protect_scan_settings
     def _on_sdr_agc_changed(self, checked: bool) -> None:
         if self.sdr_auto_table_check.isChecked() and checked:
             try:
@@ -1165,6 +1190,7 @@ class SdrUiMixin:
         self._persist_sdr_value("AGC", bool(checked))
         self._update_gain_controls_enabled()
 
+    @_protect_scan_settings
     def _on_sdr_auto_table_toggled(self, checked: bool) -> None:
         self.sdr_client.set_auto_table_enabled(bool(checked))
         self._persist_sdr_value("AUTO_TABLE", bool(checked))
@@ -1184,18 +1210,22 @@ class SdrUiMixin:
         self.sdr_auto_gain_dialog.raise_()
         self.sdr_auto_gain_dialog.activateWindow()
 
+    @_protect_scan_settings
     def _on_sdr_bias_tee_changed(self, checked: bool) -> None:
         self.sdr_client.set_bias_tee(bool(checked))
         self._persist_sdr_value("BIAS_TEE", bool(checked))
 
+    @_protect_scan_settings
     def _on_sdr_fm_notch_changed(self, checked: bool) -> None:
         self.sdr_client.set_fm_notch(bool(checked))
         self._persist_sdr_value("FM_NOTCH", bool(checked))
 
+    @_protect_scan_settings
     def _on_sdr_dab_notch_changed(self, checked: bool) -> None:
         self.sdr_client.set_dab_notch(bool(checked))
         self._persist_sdr_value("DAB_NOTCH", bool(checked))
 
+    @_protect_scan_settings
     def _on_sdr_ppm_changed(self, value: float) -> None:
         self.sdr_client.set_ppm(float(value))
         self._persist_sdr_value("PPM", float(value))
@@ -1210,6 +1240,7 @@ class SdrUiMixin:
             self.sdr_frequency_control.blockSignals(False)
         self._update_sdr_real_frequency_label(float(self.sdr_client.center_freq))
 
+    @_protect_scan_settings
     def _on_sdr_snr_average_changed(self, value: float) -> None:
         self._sdr_snr_integration_s = self._coerce_float(value, 2.0, minimum=0.0)
         self._persist_sdr_value("SNR_INTEGRATION_S", self._sdr_snr_integration_s)
@@ -1255,10 +1286,12 @@ class SdrUiMixin:
         self.sdr_client.data_storage.set_waterfall_time_stride(self._sdr_waterfall_time_stride)
         self._persist_sdr_value("WATERFALL_TIME_STRIDE", self._sdr_waterfall_time_stride)
 
+    @_protect_scan_settings
     def _on_sdr_frequency_control_changed(self, value_hz: float) -> None:
         self._pending_sdr_freq_mhz = float(value_hz) / 1e6
         self._sdr_freq_timer.start()
 
+    @_protect_scan_settings
     def _on_sdr_bandwidth_spin_changed(self, value_khz: float) -> None:
         bandwidth_hz = float(value_khz) * 1e3
         self.sdr_client.set_bandwidth(bandwidth_hz)
@@ -1267,6 +1300,7 @@ class SdrUiMixin:
         self.sdr_spectrum_plot.set_receiver_selection(receiver_freq_hz, bandwidth_hz)
         self._persist_sdr_value("BANDWIDTH_HZ", int(round(bandwidth_hz)))
 
+    @_protect_scan_settings
     def _on_sdr_overlay_frequency_changed(self, frequency_hz: float) -> None:
         if self._sdr_view_mode == "center" and not self._sdr_remote_rf:
             try:
@@ -1281,6 +1315,7 @@ class SdrUiMixin:
         self._persist_sdr_value("RECEIVER_FREQ_HZ", int(round(float(frequency_hz))))
         self._schedule_sdr_snr_display_update()
 
+    @_protect_scan_settings
     def _on_sdr_overlay_bandwidth_changed(self, bandwidth_hz: float) -> None:
         self.sdr_client.set_bandwidth(float(bandwidth_hz))
         bandwidth_hz = float(self.sdr_client.bandwidth_hz)
@@ -1296,6 +1331,7 @@ class SdrUiMixin:
         self._persist_sdr_value("BANDWIDTH_HZ", int(round(float(bandwidth_hz))))
         self._schedule_sdr_snr_display_update()
 
+    @_protect_scan_settings
     def _on_sdr_plot_frequency_clicked(self, frequency_hz: float) -> None:
         frequency_hz = float(frequency_hz)
         if not np.isfinite(frequency_hz):
@@ -1312,6 +1348,7 @@ class SdrUiMixin:
         self._persist_sdr_value("RECEIVER_FREQ_HZ", int(round(frequency_hz)))
         self._schedule_sdr_snr_display_update()
 
+    @_protect_scan_settings
     def _apply_auto_gain_profile(self, *, persist: bool = True) -> None:
         if self._sdr_source_mode != "soapy":
             return
@@ -1326,8 +1363,7 @@ class SdrUiMixin:
         self._set_slider_value(self.sdr_rf_gain_slider, rf_value)
         self._set_slider_value(self.sdr_if_gain_slider, if_value)
         if persist:
-            self._persist_sdr_value("RF_GAIN", int(rf_value))
-            self._persist_sdr_value("IF_GAIN", int(if_value))
+            self._persist_sdr_fields({"RF_GAIN": int(rf_value), "IF_GAIN": int(if_value)})
         self._update_gain_labels()
 
     def _on_auto_gain_profile_changed(self, _level_dbm: int) -> None:

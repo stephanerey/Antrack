@@ -645,21 +645,31 @@ class FavoriteTrackStrip(MultiTrackStrip):
         self._empty = QLabel("No favorites. Use the Favorite column in Target.", self)
         self.row.addWidget(self._empty)
         self.row.setContentsMargins(2, 2, 2, 2)
-        if references:
+        if references is not None:
             button = QToolButton(self._controls)
             button.setText("Choose favorites")
             button.setPopupMode(QToolButton.InstantPopup)
             menu = QMenu(button)
-            for reference in references.values():
-                name = reference["name"]
-                action = menu.addAction(name)
-                action.setCheckable(True)
-                action.setChecked(favorites.contains("Reference", name))
-                action.toggled.connect(lambda enabled, name=name: favorites.set_favorite("Reference", name, enabled))
-                self._reference_actions[name.casefold()] = action
             button.setMenu(menu)
             self._favorite_picker = button
             self._controls.layout().insertWidget(0, button)
+            self.update_references(references, favorites)
+
+    def update_references(self, references, favorites) -> None:
+        self._references = references
+        menu = self._favorite_picker.menu()
+        menu.clear()
+        self._reference_actions.clear()
+        for reference in references.values():
+            name = reference["name"]
+            action = menu.addAction(name)
+            action.setCheckable(True)
+            action.setChecked(favorites.contains("Reference", name))
+            action.toggled.connect(lambda enabled, name=name: favorites.set_favorite("Reference", name, enabled))
+            self._reference_actions[name.casefold()] = action
+        self._favorite_picker.setVisible(bool(references))
+        self._entries = ()
+        self.set_entries(favorites.entries("Reference"))
 
     def set_entries(self, entries: tuple[FavoriteTarget, ...]) -> None:
         if self._references is not None:
@@ -806,6 +816,23 @@ class MultiTrackTabsManager:
 
     def _refresh_favorite_strip(self, kinds: tuple[str, ...], strip: FavoriteTrackStrip) -> None:
         strip.set_entries(tuple(entry for kind in kinds for entry in self._favorites.entries(kind)))
+
+    def update_references(self, references):
+        strip = self._favorite_strips.get(("Reference",))
+        if strip is not None:
+            strip.update_references(references, self._favorites)
+
+    def invalidate_geometry(self):
+        if self._browse_job is not None:
+            self._browse_job[0].cancel()
+            self._browse_job = None
+        self._primary_pose = None
+        for strip in self._strips_by_page.values():
+            for card in strip.cards.values():
+                if isinstance(card, MultiTrackCard):
+                    card.browse_payload = {}
+                    card.browse_received_at = 0.0
+        self._on_page_changed()
 
     def _on_strip_page_changed(self, strip: MultiTrackStrip) -> None:
         if strip is self._favorite_strips.get(("Reference",)):

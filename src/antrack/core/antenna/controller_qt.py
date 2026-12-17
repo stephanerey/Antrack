@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import TimeoutError as FutureTimeoutError
 import logging
+from threading import RLock
 from time import monotonic
 from types import SimpleNamespace
 
@@ -13,6 +14,7 @@ from PyQt5.QtCore import QObject, pyqtSignal
 from antrack.core.antenna.backend import AntennaBackend
 from antrack.core.antenna.config import AntennaConnectionConfig, load_antenna_connection_config
 from antrack.core.antenna.position_offsets import corrected_position, hardware_position, load_position_offsets
+from antrack.core.antenna.rate_estimator import PositionRateEstimator
 from antrack.core.antenna.types import (
     AntennaConnectionMode,
     AntennaConnectionState,
@@ -56,8 +58,8 @@ class AntennaControllerQt(QObject):
         self.loop_name = loop_name
         self.logger = logging.getLogger("AntennaController")
         self.polling_intervals = polling_intervals
-        self.az_position_offset = float(position_offsets[0])
-        self.el_position_offset = float(position_offsets[1])
+        self._position_frame_lock = RLock()
+        self._position_offsets = tuple(map(float, position_offsets))
         self.connection_state = AntennaConnectionState.DISCONNECTED
         self.server_status = self.connection_state
         self.tracking_permission_allowed = False
@@ -116,6 +118,34 @@ class AntennaControllerQt(QObject):
     @property
     def backend_name(self) -> str:
         return self.backend.name
+
+    @property
+    def az_position_offset(self) -> float:
+        return self._position_offsets[0]
+
+    @property
+    def el_position_offset(self) -> float:
+        return self._position_offsets[1]
+
+    @property
+    def position_offsets(self) -> tuple[float, float]:
+        return self._position_offsets
+
+    def set_position_offsets(self, offsets: tuple[float, float]) -> None:
+        """Replace both calibration offsets and reproject cached feedback at rest."""
+        with self._position_frame_lock:
+            self._position_offsets = tuple(map(float, offsets))
+            self.antenna.az, self.antenna.el = corrected_position(
+                self.antenna.az_uncorrected, self.antenna.el_uncorrected, *self._position_offsets,
+            )
+
+    def configure_rate_estimation(self, window_s: float, smoothing_alpha: float) -> None:
+        """Activate an estimator configuration at a sample boundary on supported backends."""
+        estimator = getattr(self.backend, "_rate_estimator", None)
+        if estimator is not None:
+            self.backend._rate_estimator = PositionRateEstimator(
+                window_s=window_s, min_dt_s=estimator.min_dt_s, smoothing_alpha=smoothing_alpha,
+            )
 
     def current_mode(self) -> AntennaConnectionMode:
         if isinstance(self.backend, AxisServerBackend):
@@ -199,16 +229,17 @@ class AntennaControllerQt(QObject):
     def get_antenna_telemetry(self) -> dict:
         self._refresh_from_backend()
         payload = self.backend.get_telemetry().to_dict()
-        payload.update(
-            {
-                "az": self.antenna.az,
-                "el": self.antenna.el,
-                "az_uncorrected": self.antenna.az_uncorrected,
-                "el_uncorrected": self.antenna.el_uncorrected,
-                "az_position_offset": self.az_position_offset,
-                "el_position_offset": self.el_position_offset,
-            }
-        )
+        with self._position_frame_lock:
+            payload.update(
+                {
+                    "az": self.antenna.az,
+                    "el": self.antenna.el,
+                    "az_uncorrected": self.antenna.az_uncorrected,
+                    "el_uncorrected": self.antenna.el_uncorrected,
+                    "az_position_offset": self.az_position_offset,
+                    "el_position_offset": self.el_position_offset,
+                }
+            )
         return payload
 
     def emit_versions(self) -> None:
@@ -283,12 +314,7 @@ class AntennaControllerQt(QObject):
 
     def to_hardware_position(self, azimuth: float, elevation: float) -> tuple[float, float]:
         """Convert corrected coordinates to mechanical antenna coordinates."""
-        return hardware_position(
-            azimuth,
-            elevation,
-            self.az_position_offset,
-            self.el_position_offset,
-        )
+        return hardware_position(azimuth, elevation, *self._position_offsets)
 
     def set_az_speed(self, speed: float, timeout: float | None = None):
         result = self._run_backend_call(
@@ -480,16 +506,14 @@ class AntennaControllerQt(QObject):
             self.axis_status.update(backend_axis_status)
 
     def _refresh_telemetry(self, telemetry: AntennaTelemetry) -> None:
-        for key, value in telemetry.to_dict().items():
-            setattr(self.antenna, key, value)
-        self.antenna.az_uncorrected = telemetry.az
-        self.antenna.el_uncorrected = telemetry.el
-        self.antenna.az, self.antenna.el = corrected_position(
-            telemetry.az,
-            telemetry.el,
-            self.az_position_offset,
-            self.el_position_offset,
-        )
+        with self._position_frame_lock:
+            for key, value in telemetry.to_dict().items():
+                setattr(self.antenna, key, value)
+            self.antenna.az_uncorrected = telemetry.az
+            self.antenna.el_uncorrected = telemetry.el
+            self.antenna.az, self.antenna.el = corrected_position(
+                telemetry.az, telemetry.el, *self._position_offsets,
+            )
 
     def _refresh_versions(self, versions: AntennaVersions) -> None:
         self._versions = versions

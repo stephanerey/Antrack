@@ -177,7 +177,7 @@ class CalibrationUiMixin:
             self.pass_forecast_status = QLabel("Select a target to forecast passes.")
             self.pass_forecast_status.setWordWrap(True)
             forecast_layout.addWidget(self.pass_forecast_status)
-            self.pass_horizon_restart_notice = QLabel("Site horizon saved. Restart Antrack to use it in active-site forecasts.")
+            self.pass_horizon_restart_notice = QLabel("Site horizon saved. Waiting for the new active-site forecasts.")
             self.pass_horizon_restart_notice.setProperty("role", "warning")
             self.pass_horizon_restart_notice.setWordWrap(True)
             self.pass_horizon_restart_notice.setVisible(getattr(self, "_site_horizon_restart_pending", False))

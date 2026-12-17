@@ -4,22 +4,24 @@ Run `Setup.exe` for a per-user installation. Setup creates Start menu and deskto
 shortcuts by default. To skip the desktop shortcut, clear the option in Setup.
 The default program directory is `%LOCALAPPDATA%\Programs\Antrack`.
 
-Antrack uses `%LOCALAPPDATA%\Antrack` for `settings.txt`, `data` and
+Antrack uses `%LOCALAPPDATA%\Antrack` for `config\settings.json`, `data` and
 `logs\sessions`. Setup updates the binaries. Uninstall removes the installed
 files and the matching startup entry, and preserves the data directory.
-An update preserves the active `settings.txt` byte for byte, including the
-observer, horizon, antenna limits and custom entries. The first run seeds the
-settings file only when it is absent. Antrack supplies defaults for optional
-settings added in newer versions. To see those options in an existing profile,
-open **Tools → Settings → Configuration file** and check **Show unset settings**.
-The same menu shows the path of the settings file Antrack is using.
+An update preserves existing profile files byte for byte. On the first run
+after upgrading, Antrack migrates a legacy `settings.txt` to
+`config\settings.json` when the JSON file is absent. This retains the observer,
+horizon, antenna limits and custom entries and keeps the original INI file.
+For a new profile, Antrack uses the bundled JSON defaults. Find the active path
+and **Open settings folder** in **Tools → Settings → General → Startup & behavior**.
 
 ## Import an earlier installation
 
 Close Antrack and run the importer against a copy of the previous Antrack
 directory, ideally before starting the installed app for the first time.
 The importer copies settings, relevant cache files, logs and sessions. It
-preserves existing destination files and the original directory.
+preserves existing destination files and the original directory. If it imports
+legacy settings to a new profile, the next Antrack launch migrates the copied
+`settings.txt` into that profile's `config\settings.json`.
 
 ```powershell
 $antrackExe = Join-Path $env:LOCALAPPDATA 'Programs\Antrack\Antrack.exe'
@@ -62,4 +64,6 @@ and wait for the exit code. This loads the Qt form, astronomical seed files,
 scientific runtime and private Soapy core. It runs separately from antenna
 control and SDR acquisition. To build and test an isolated installer, use
 `build_installer.ps1 -Validation` and `validate_installer.ps1 -CheckAntrack`.
-Those tests use a dedicated registration and temporary profile.
+Those tests use a dedicated registration and temporary profiles. They verify
+the legacy import and conversion, an untouched JSON profile during an upgrade,
+and first-launch defaults.

@@ -1,7 +1,7 @@
 from pathlib import Path
 
 from antrack.utils import paths
-from antrack.utils.settings_loader import load_settings
+from antrack.utils.settings_loader import initialize_settings_profile, load_settings
 
 
 def test_repo_root_contains_pyproject():
@@ -22,8 +22,10 @@ def test_config_override(monkeypatch, tmp_path: Path):
     monkeypatch.setenv("ANTRACK_CONFIG_PATH", str(cfg))
 
     resolved = paths.get_config_path()
-    assert resolved == cfg.resolve()
-
-    settings = load_settings(cfg)
+    assert resolved == tmp_path / "config/settings.json"
+    snapshot = initialize_settings_profile()
+    assert snapshot.path == resolved
+    settings = load_settings(resolved)
     assert settings["AXIS_SERVER"]["ip_address"] == "1.2.3.4"
     assert settings["AXIS_SERVER"]["port"] == 1234
+    assert load_settings(cfg) == settings

@@ -18,10 +18,12 @@ class ApplicationSettingsMixin:
         self._application_tray = None
         self._apply_application_configuration(self.settings)
 
-    def _apply_application_configuration(self, settings, *, changed=(), path=None) -> None:
+    def _apply_application_configuration(self, settings, *, changed=(), path=None, strict=False) -> None:
         try:
             configuration = load_application_settings(settings)
         except ApplicationSettingsError as exc:
+            if strict:
+                raise
             self.logger.warning("Application settings not applied: %s/%s · %s", APPLICATION_SECTION, exc.field, exc)
             return
 
@@ -29,6 +31,8 @@ class ApplicationSettingsMixin:
             try:
                 configure_startup(configuration.start_with_windows, config_path=path)
             except WindowsStartupError as exc:
+                if strict:
+                    raise
                 self.status_bar.showMessage(f"Windows startup setting could not be applied · {exc}", 8000)
                 self.logger.warning("Unable to configure Windows startup: %s", exc)
         self._application_settings = configuration

@@ -4,15 +4,11 @@ from configparser import Error as ConfigError
 
 from PyQt5.QtWidgets import QMessageBox
 
-from antrack.core.application_config import APPLICATION_SECTION
-from antrack.core.time_config import TIME_SYNC_SECTION
 from antrack.gui.axis_parameters_ui import AxisParametersPage
 from antrack.gui.favorites import FavoriteTargets
 from antrack.gui.flyby_precision_ui import FlybyPrecisionPage
 from antrack.gui.settings_ui import SettingsDialog
-from antrack.tracking.horizon import HORIZON_SECTION, HorizonFormatError, load_artificial_horizon
-from antrack.utils.settings_loader import SettingsSnapshot, open_settings_snapshot
-from antrack.utils.settings_schema import SCAN_SECTION, get_setting_spec
+from antrack.utils.settings_loader import SettingsSnapshot
 
 
 class SettingsUiMixin:
@@ -20,7 +16,7 @@ class SettingsUiMixin:
         dialog = getattr(self, "_settings_dialog", None)
         if dialog is None:
             try:
-                snapshot = open_settings_snapshot()
+                snapshot = getattr(self, "_settings_saved", None) or self._profile_snapshot()
             except (ConfigError, OSError, ValueError) as exc:
                 QMessageBox.warning(self, "Settings", f"Unable to open the configuration file.\n\n{exc}")
                 return
@@ -34,14 +30,19 @@ class SettingsUiMixin:
                 self,
                 qt_defaults={FavoriteTargets.settings_key: favorites.settings_records()} if favorites is not None else None,
                 audio_outputs=noise_monitor.audio_output_choices() if noise_monitor is not None else (),
-                axis_parameters=AxisParametersPage(self._axis_parameters_context, self.settings),
-                flyby_precision=FlybyPrecisionPage(flyby_diagnostics) if flyby_diagnostics is not None else None,
+                axis_parameters_factory=lambda: AxisParametersPage(self._axis_parameters_context, self.settings),
+                flyby_precision_factory=(lambda: FlybyPrecisionPage(flyby_diagnostics)) if flyby_diagnostics is not None else None,
                 time_sync=create_time_page() if create_time_page is not None else None,
+                tracking_active=lambda: bool(getattr(self, "tracker", None) and self.tracker.is_running()
+                                             and not self.motion_settings_busy(allow_tracking_cycle=True)),
+                pointing_status=self._pointing_settings_status,
             )
             dialog.file_saved.connect(self._on_configuration_saved)
-            dialog.preferences_saved.connect(self._on_preferences_saved)
+            dialog.retry_requested.connect(self._retry_settings_activation)
+            dialog.revert_requested.connect(self._revert_pending_settings)
             dialog.finished.connect(self._release_settings_dialog)
             self._settings_dialog = dialog
+            self._show_settings_activation()
         dialog.show()
         dialog.raise_()
         dialog.activateWindow()
@@ -77,53 +78,5 @@ class SettingsUiMixin:
     def _on_configuration_saved(
         self, snapshot: SettingsSnapshot, fields: frozenset[tuple[str, str]]
     ) -> None:
-        changed = {(section.casefold(), key.casefold()) for section, key in fields}
-        if any(section == TIME_SYNC_SECTION.casefold() for section, _ in changed):
-            apply_time = getattr(self, "_apply_time_sync_configuration", None)
-            if apply_time is not None:
-                apply_time(snapshot.settings)
-        if any(section == APPLICATION_SECTION.casefold() for section, _ in changed):
-            apply_application = getattr(self, "_apply_application_configuration", None)
-            if apply_application is not None:
-                apply_application(snapshot.settings, changed=fields, path=snapshot.path)
-        if {key for section, key in changed if section == "sdr"} & {
-            "source_mode", "udp_bind_host", "udp_bind_port", "udp_peer_host",
-        }:
-            apply_source = getattr(self, "_apply_sdr_input_settings", None)
-            if apply_source is not None:
-                apply_source(snapshot.settings)
-        if any(section == HORIZON_SECTION.casefold() for section, _key in changed):
-            self._update_horizon_restart_notice(snapshot)
-        connection_updates = {}
-        for section, values in snapshot.settings.items():
-            for key, value in values.items():
-                field = (section.casefold(), key.casefold())
-                if field not in changed:
-                    continue
-                if field == (SCAN_SECTION.casefold(), "settle_timeout_margin_s"):
-                    self.settings.setdefault(SCAN_SECTION, {})[field[1]] = value
-                    continue
-                spec = get_setting_spec(section, key)
-                if spec is not None and spec.activation == "reconnect":
-                    connection_updates.setdefault(section, {})[key] = value
-        if connection_updates:
-            self.queue_connection_settings(connection_updates)
-
-    def _update_horizon_restart_notice(self, snapshot: SettingsSnapshot) -> None:
-        try:
-            saved = load_artificial_horizon(snapshot.settings)
-        except HorizonFormatError:
-            return
-        active = getattr(getattr(self, "ephem", None), "horizon_profile", None)
-        pending = saved != active
-        self._show_pending_horizon(pending)
-        if pending:
-            self.status_bar.showMessage("Site horizon saved. Restart Antrack to apply it.", 8000)
-
-    def _on_preferences_saved(self, values: dict[str, object]) -> None:
-        favorites = getattr(self, "favorites", None)
-        if favorites is not None and FavoriteTargets.settings_key in values:
-            favorites.reload_preferences()
-        noise_monitor = getattr(self, "noise_measurement_widget", None)
-        if noise_monitor is not None and any(key.startswith("noise_monitor/") for key in values):
-            noise_monitor.apply_saved_preferences(values)
+        dialog = getattr(self, "_settings_dialog", None)
+        self._schedule_settings_activation(snapshot, fields, allow_cycle=bool(getattr(dialog, "apply_on_next_cycle", False)))

@@ -1119,6 +1119,49 @@ class SdrClient(QObject):
                 return exact
         return None
 
+    def verify_profile_receiver_setting(self, key: str, expected) -> None:
+        """Read the driver state before confirming a saved receiver change."""
+        device = self._sdr
+        if self.mode != "hardware" or device is None:
+            raise RuntimeError("The Soapy receiver is unavailable.")
+        channel = SOAPY_SDR_RX, 0
+        readers = {
+            "center_freq_hz": "getFrequency", "sample_rate_hz": "getSampleRate", "antenna": "getAntenna",
+            "agc": "getGainMode", "ppm": "getFrequencyCorrection",
+        }
+        driver_settings = {
+            "bias_tee": ["biasT_ctrl", "biasTEnable", "biasT"],
+            "fm_notch": ["rfnotch_ctrl", "rfNotch_ctrl", "rf_notch", "fmnotch_ctrl"],
+            "dab_notch": ["dabnotch_ctrl", "dabNotch_ctrl", "dab_notch"],
+            "if_mode": ["if_mode", "ifMode", "if_khz", "ifKhz"],
+        }
+        try:
+            if key == "center_freq_hz":
+                device.setFrequency(*channel, expected)
+            if key in readers:
+                actual = getattr(device, readers[key])(*channel)
+            elif key in {"if_gain", "rf_gain"}:
+                component = "IFGR" if key == "if_gain" else "RFGR"
+                actual = device.getGain(*channel, component) if component in self._gain_names else device.getGain(*channel)
+            elif key == "if_mode" and expected == "auto":
+                return  # Auto delegates the IF choice to the driver on the next stream start.
+            else:
+                driver_key = self._resolve_setting_key(driver_settings[key])
+                if driver_key is None:
+                    raise ValueError("the driver exposes no readback")
+                actual = device.readSetting(driver_key)
+        except Exception as exc:
+            raise RuntimeError(f"Unable to confirm SDR setting {key} · {exc}") from exc
+        if isinstance(expected, bool):
+            matches = self._to_bool(actual) == expected
+        elif isinstance(expected, (float, int)):
+            tolerance = 1.0 if key in {"center_freq_hz", "sample_rate_hz"} else 0.01
+            matches = abs(float(actual) - expected) <= tolerance
+        else:
+            matches = str(actual).strip().casefold() == str(expected).strip().casefold()
+        if not matches:
+            raise ValueError(f"The SDR reports {actual!r} for {key}, requested {expected!r}.")
+
     def _write_setting(self, candidates: list[str], value: Any) -> bool:
         if self.mode != "hardware" or self._sdr is None:
             return False

@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "observer": {
+    "name": "Greenwich",
+    "latitude": 51.4779,
+    "longitude": -0.0015,
+    "altitude": 46.0
+  },
+  "antenna_connection": {
+    "mode": "axis_driver"
+  },
+  "sdr": {
+    "source_mode": "simulation"
+  },
+  "scan": {
+    "settle_timeout_margin_s": 20.0
+  },
+  "application": {
+    "start_with_windows": false,
+    "start_minimized": false
+  },
+  "time_sync": {
+    "enabled": false,
+    "lan_enabled": false
+  },
+  "pointing_server": {
+    "enabled": false
+  }
+}

@@ -10,7 +10,7 @@ def test_scan_settling_margin_is_validated_and_has_a_legacy_default(value, effec
     settings = {"Scan": {"settle_timeout_margin_s": value}}
     field = ("SCAN", "SETTLE_TIMEOUT_MARGIN_S")
 
-    assert get_setting_spec(*field).activation == "immediate"
+    assert get_setting_spec(*field).activation == "next_operation"
     assert scan_settle_timeout_margin_s({}) == 20
     assert scan_settle_timeout_margin_s(settings) == effective
     assert (validate_settings(settings, [field]) == {}) == valid
@@ -123,7 +123,7 @@ def test_pointing_server_defaults_to_disabled_loopback_and_accepts_partial_setti
     defaults = pointing_server_settings({})
     assert not defaults.enabled
     assert (defaults.host, defaults.port, defaults.interval_s, defaults.error) == ("127.0.0.1", 8877, 0.5, None)
-    assert get_setting_spec("pointing_server", "ENABLED").activation == "restart"
+    assert get_setting_spec("pointing_server", "ENABLED").activation == "listener_confirmation"
 
     configured = pointing_server_settings({"Pointing_Server": {"enabled": "yes", "host": "0:0:0:0:0:0:0:1"}})
     assert configured.enabled

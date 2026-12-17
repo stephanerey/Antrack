@@ -1,4 +1,4 @@
-# Antrack 2.2.7 User Manual
+# Antrack 2.2.8 User Manual
 
 Antrack predicts where an astronomical target is, points an antenna through a compatible controller, and records the pointing and RF measurements. You can browse targets, preview passes, inspect saved sessions, and try the SDR displays with the antenna disconnected.
 
@@ -23,7 +23,7 @@ Open **Help → User Manual** in Antrack to read this guide offline. [Antrack us
 
 1. Close any running copy of Antrack. Run the Windows x64 `Setup.exe` and accept the per-user installation. The installer includes Python, Qt, initial astronomy data and a private Soapy runtime. [Download Setup.exe](https://github.com/stephanerey/Antrack/releases/latest/download/Setup.exe)
 2. Open **Antrack** from the Start menu or the desktop shortcut. Setup selects the desktop shortcut by default. The default program directory is `%LOCALAPPDATA%\Programs\Antrack`.
-3. Open **Tools → Settings**. In **Configuration file**, select **OBSERVER** and enter your site's latitude, longitude and altitude. Latitude is positive north, longitude positive east and altitude is in metres. Apply the settings and follow the restart indication in the dialog.
+3. Open **Tools → Settings → Observer → Observing site** and enter your site's latitude, longitude and altitude. Latitude is positive north, longitude positive east and altitude is in metres. Apply while the antenna and scan are idle.
 4. To try the app without an antenna, select **Moon** or **Sun** in **Target** and open **Pass Preview**. Then select **Simulation** in **SDR → IQ input** and press the top-bar SDR **Start** button to try the spectrum and Noise Monitor.
 
 The Windows package supports **Simulation** and **SDRBridge UDP** after installation. A direct connection to SDRplay hardware also requires the separate official SDRplay hardware API. [SDRplay Hardware API](https://www.sdrplay.com/hardware-api/)
@@ -48,7 +48,7 @@ $result.ExitCode
 
 ## 2. Configure the observing site and connect the antenna
 
-**Tools → Settings → Configuration file** shows the active settings path and editable sections. Use **Show unset settings** to reveal recognized options that are absent from your file. **Apply** saves the active tab. Follow the hint when a change needs reconnection or a restart. **Qt preferences** holds interface preferences such as favorites and Noise Monitor settings. **Application** controls sign-in startup, minimized launch and notification-area behavior.
+**Tools → Settings** groups settings by function. Use **Ctrl+F** to find a label or an older configuration key. **Apply** validates and saves all edited pages together. **OK** saves and closes the window. **Cancel** discards edits made since the last save. **Reset to default** removes a profile override from the draft. Pending changes show both **Active** and **Saved** values. Use **Retry** after resolving an activation error or explicitly restore the active values. **General → Startup & behavior** controls sign-in startup, minimized launch and notification-area behavior. **General → Favorite targets** and **SDR → Noise Monitor** use the same profile.
 
 In **Antenna Link**, choose the mode that matches your controller before pressing **CONNECT**. Verify the endpoint, firmware or version when supplied, and fresh azimuth and elevation feedback before moving the antenna. Disconnect before changing mode.
 
@@ -107,7 +107,7 @@ The spacecraft forecast uses a separate ephemeris window. Check the displayed co
 ```
 
 3. For a Lady Heather signal map, import the `.sig` file and check the import summary. This format estimates the horizon from the lowest observations by azimuth. Antrack also accepts supported two-column profile files. Review the resulting profile if the signal map is sparse or has gaps.
-4. Apply and restart Antrack. **Pass Preview** indicates if a saved profile is still awaiting restart. The active profile is outlined in orange with a translucent fill, limited to the geometric 0° circle in the polar view. The site profile changes visibility, AOS and LOS wherever it is above the geometric horizon.
+4. Apply the profile. Antrack updates **Pass Preview** once motion and any scan sequence have ended. The active profile is outlined in orange with a translucent fill, limited to the geometric 0° circle in the polar view. The site profile changes visibility, AOS and LOS wherever it is above the geometric horizon.
 
 The site horizon models line-of-sight obstructions. Antenna travel limits govern where the mechanism can move. Review both before committing to a pass.
 
@@ -122,7 +122,7 @@ Within **Simulate**, **Run Rehearsal** runs the positioning, waiting and handoff
 
 ### Axis parameters and fallback limits
 
-With AxisDriver connected and the drives stopped, open **Tools → Settings → Axis Parameters** and choose **Read from Axis**. Check AZ and EL separately. The readback shows motion, direction, position, limit state, firmware release, index, motor alarm, and CW and CCW travel limits. It also shows the effective limit source and the readback age.
+With AxisDriver connected and the drives stopped, open **Tools → Settings → Antenna Controller → Axis readback** and choose **Read from Axis**. Check AZ and EL separately. The readback shows motion, direction, position, limit state, firmware release, index, motor alarm, and CW and CCW travel limits. It also shows the effective limit source and the readback age.
 
 Antrack prefers a complete, valid Axis readback. Registers `108` and `109` report CW and CCW limits in hundredths of a degree. Antrack reads CCW as signed and also handles a wrapped AZ value such as 351° when the signed interpretation exceeds a full turn and the wrapped interpretation defines a valid sector. **Axis Parameters** then shows the wrapped value and the mechanical travel separately. If the readback is unavailable or invalid, Antrack uses the local forbidden ranges. Set **AXIS_REPOSITIONING → Travel limit source** to **Local** to select the local configuration explicitly. For a local repositioning estimate, provide measured AZ travel bounds, conservative rates and a settling allowance. A mathematically short path can still cross a forbidden sector or exceed mechanical travel.
 
@@ -138,10 +138,10 @@ Antrack uses JPL Horizons for supported observer ephemerides and can use local S
 
 ### Configure a high-cadence flyby
 
-1. Open **Tools → Settings → Configuration file**, enable **Show unset settings**, and select **SPACECRAFT_PRECISION**.
-2. Enable **Flyby precision** and enter the spacecraft's Horizons catalogue name or numeric ID in **Spacecraft target**. Set **Start UTC** and **End UTC** using ISO 8601 timestamps such as `2030-01-01T12:00:00Z`. Use a window of up to 24 hours. Apply and restart.
+1. Open **Tools → Settings → Ephemeris → Flyby Precision**.
+2. Enable **Flyby precision** and enter the spacecraft's Horizons catalogue name or numeric ID in **Spacecraft target**. Set **Start UTC** and **End UTC** using ISO 8601 timestamps such as `2030-01-01T12:00:00Z`. Use a window of up to 24 hours. Apply once motion and scanning are idle.
 3. Select the spacecraft within two hours of the configured window. Antrack can fetch the topocentric Horizons table in advance. During coverage it interpolates samples spaced 10 seconds apart on the PC. The **Horizons · 10 s** source identifies this path. A steady network request every 10 seconds is unnecessary once the table is loaded.
-4. In **Tools → Settings → Flyby Precision**, check the load status, source, UTC coverage, number and interval of samples, gaps and the sample table. Check the table before the flyby. A window with gaps or no overlapping data cannot supply precision samples for those times.
+4. On the same page, check the load status, source, UTC coverage, number and interval of samples, gaps and the sample table. Check the table before the flyby. A window with gaps or no overlapping data cannot supply precision samples for those times.
 
 ### Apply the Doppler factor in your receiver software
 
@@ -199,7 +199,7 @@ Open **Analyze Step…** to review a recording or reopen a timing CSV. Use two s
 
    A temporary SDR read failure allows up to three attempts per point. Each retry checks stability again and starts a fresh measurement window at the same point. After three failed attempts, the scan marks the point with a purple cross and continues. CSV and JSON exports record the missing value and failure reason. Beam measurements and peak fits use the valid points. A change to the SDR source or RF settings stops the scan and reports the cause.
 
-   For slower antennas, open **Tools → Settings → Configuration file → SCAN** and adjust **Settle timeout margin** (`SETTLE_TIMEOUT_MARGIN_S`). In an existing profile, enable **Show unset settings** to reveal the option if needed. Each scan uses the saved value when it starts. The maximum wait per point is the margin plus **Settle (s)**. With the default margin of **20 s** and a stable-position dwell of **0.20 s**, the maximum wait is **20.20 s**.
+   For slower antennas, open **Tools → Settings → Antenna Controller → Positioning & scans** and adjust **Extra time to reach each scan point** (`SETTLE_TIMEOUT_MARGIN_S`). Each scan uses the saved value when it starts. The maximum wait per point is the margin plus **Settle (s)**. With the default margin of **20 s** and a stable-position dwell of **0.20 s**, the maximum wait is **20.20 s**.
 5. Press **Start** in the Scan tab. The status shows **MOVING**, **SETTLING** or **ACQUISITION** as each point runs. Check **Last measurement** and the estimate for completion. Use **Pause**, **Resume** and **Stop** as needed. Uncheck **Repeat While Tracking** for a single pass through a tracking-relative scan. Use **Auto export CSV** only when you want automatic files from a sequence.
 
 If a scan fails, a red banner at the top of the Scan tab shows the cause and the repeat countdown stops. The banner stays visible until the next scan starts.
@@ -251,7 +251,7 @@ Uncheck **Enable time synchronization** to stop measurements and discard the res
 
 ## 11. Share live pointing with another application
 
-1. Open **Tools → Settings → Configuration file**, check **Show unset settings**, select **POINTING_SERVER**, set **Enabled** to true, apply and restart Antrack.
+1. Open **Tools → Settings → Pointing Server**, check **Enable pointing server**, and apply. Confirm the listener status after the update.
 2. Open **Tools → Pointing Server…** to check the listener status and the number of connected clients. The default address is `127.0.0.1` and the TCP port is `8877`. The stream has no authentication or encryption. Keep the loopback address when both applications run on the same PC.
 3. Connect a compatible client and read complete UTF-8 JSON lines. The stream is read-only. Clients receive the selected object's predicted position, antenna feedback, intended pointing, error, visibility, occultation, Doppler and freshness information. Values can be missing if no suitable recent sample exists. The client can apply the total Doppler factor to its own transmit frequency.
 
@@ -262,16 +262,16 @@ The project includes a Python reference client. From a source checkout, run `py 
 ### Installed file locations
 
 - `%LOCALAPPDATA%\Programs\Antrack` holds the installed program at its default location.
-- `%LOCALAPPDATA%\Antrack\settings.txt` is the installed app's active settings file by default. **Tools → Settings** shows the resolved path. An advanced deployment can override the configuration with `ANTRACK_CONFIG_PATH`.
+- `%LOCALAPPDATA%\Antrack\config\settings.json` is the installed profile by default. **Tools → Settings → General → Startup & behavior** shows the resolved path. An explicit `--settings` path takes precedence over `ANTRACK_CONFIG_PATH`.
 - `%LOCALAPPDATA%\Antrack\data` holds the local astronomy seeds and downloaded caches. Preserve this directory when moving to another machine if you need existing coverage, particularly for offline use.
 - `%LOCALAPPDATA%\Antrack\logs\antrack.log` is the application log. Use **Help → Display logs…** to inspect it. `%LOCALAPPDATA%\Antrack\logs\sessions` contains the JSONL journals. The logs directory also holds the local clock history.
-- A source run uses repository `settings.txt`, `src/data` and `src/logs`. Use **Help → About** to verify which application version is running.
+- A source run uses repository `config/settings.json`, `src/data` and `src/logs`. Use **Help → About** to verify which application version is running.
 
 ### Common symptoms
 
 - **No pointing feedback.** Confirm the mode, endpoint, power and physical link. In AxisDriver, check the COM port, baud rate and both addresses. Compare the firmware, position age, index and alarm in **Axis Parameters**. If the link is unreliable, use **RS485 Monitor** and verify that no other program is using the port.
 - **Track or scan is blocked.** Inspect connection, target validity, reference, motor alarm, forbidden ranges and travel. **Pass Preview → Before Tracking** explains preview holds. For scans, check for live SDR samples, fresh position data and an active tracker for **Tracking relative**. If a replay is open, close it and return to the live view before issuing movement commands.
-- **Pass list stops before the requested date.** Read the UTC coverage shown under the plots. Check current ephemerides and network access, the chosen date range and the site profile. If you recently applied an artificial horizon, restart Antrack and confirm **Active site**.
+- **Pass list stops before the requested date.** Read the UTC coverage shown under the plots. Check current ephemerides, network access, the chosen date range and the site profile. If you recently applied an artificial horizon, check whether Settings is waiting for motion or scanning to stop.
 - **A spacecraft has no rows or distance.** Select the object, wait for its current trajectory to load and check its source and coverage. For a configured flyby, inspect the precise window and the loaded table. Horizons data sufficient to compute position can still lack occultation or a planet/spacecraft Doppler breakdown.
 - **UDP input is silent.** Start both the SDRBridge sender and Antrack's SDR, match destination and listening address and port, use SDBU v2, and check that the port can be bound and the packets can reach it. On separate machines, choose the interface and check the Windows firewall on the receiving PC.
 - **Direct SDR is unavailable.** Check that the supported hardware is visible to Windows, the official SDRplay API is installed, and the device is free. Inspect the application log for device and runtime discovery details.

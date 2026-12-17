@@ -3,6 +3,36 @@ from __future__ import annotations
 from antrack.core.antenna.types import AntennaConnectionMode
 
 DEFAULT_MOVE_REFRESH_INTERVAL_S = 1.0
+_MOTION_DEFAULTS = {
+    "approach_tracking_degrees": 10.0,
+    "close_tracking_degrees": 2.0,
+    "min_move_duration": 0.1,
+    "positioning_stable_cycles": 3,
+    **{f"{axis}_error_threshold": 0.05 for axis in ("az", "el")},
+    **{
+        f"{axis}_speed_{phase}": value
+        for axis in ("az", "el")
+        for phase, value in (("manual", 150.0), ("far_tracking", 500.0), ("approach_tracking", 100.0), ("close_tracking", 20.0))
+    },
+}
+_MOTION_FALLBACKS = {
+    key: fallback
+    for axis in ("az", "el")
+    for key, fallback in (
+        (f"{axis}_approach_error_threshold", "approach_tracking_degrees"),
+        (f"{axis}_close_error_threshold", "close_tracking_degrees"),
+        (f"{axis}_tracking_error_threshold", f"{axis}_error_threshold"),
+        (f"positioning_{axis}_error_threshold", f"{axis}_tracking_error_threshold"),
+    )
+}
+
+
+def motion_setting_value(antenna, key: str):
+    """Resolve an antenna setting using the same defaults as the motion controllers."""
+    if key in antenna:
+        return antenna[key]
+    fallback = _MOTION_FALLBACKS.get(key)
+    return motion_setting_value(antenna, fallback) if fallback else _MOTION_DEFAULTS.get(key)
 
 
 def _section(settings: dict | None, *names: str) -> dict:

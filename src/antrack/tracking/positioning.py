@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+
 import logging
 import time
 from typing import Optional
@@ -18,6 +20,7 @@ from antrack.tracking.motion_constraints import (
 from antrack.tracking.motion_refresh import (
     configured_move_refresh_interval,
     effective_motion_refresh_interval,
+    motion_setting_value,
     should_emit_move,
     should_emit_stop,
 )
@@ -41,7 +44,7 @@ class PositioningController:
 
     def __init__(self, axis_client_qt, settings, thread_manager, tracked_object, *, telemetry=None) -> None:
         self.axis_client_qt = axis_client_qt
-        self.settings = settings or {}
+        self.settings = deepcopy(settings or {})
         self.thread_manager = thread_manager
         self.tracked_object = tracked_object
         self._telemetry = telemetry
@@ -78,8 +81,10 @@ class PositioningController:
     def _refresh_runtime_tuning(self) -> None:
         self._move_refresh_interval = configured_move_refresh_interval(
             self.settings,
-            default_s=self._move_refresh_interval,
         )
+
+    def configure_next_operation(self, settings: dict) -> None:
+        self.settings = deepcopy(settings)
 
     def _effective_motion_refresh_interval(self) -> float:
         return effective_motion_refresh_interval(
@@ -169,31 +174,21 @@ class PositioningController:
         if isinstance(self.settings, dict):
             ant = self.settings.get("ANTENNA", self.settings.get("antenna", {}))
 
-        az_err_th = float(
-            ant.get(
-                "positioning_az_error_threshold",
-                ant.get("az_tracking_error_threshold", ant.get("az_error_threshold", 0.05)),
-            )
-        )
-        el_err_th = float(
-            ant.get(
-                "positioning_el_error_threshold",
-                ant.get("el_tracking_error_threshold", ant.get("el_error_threshold", 0.05)),
-            )
-        )
-        az_approach_deg = float(ant.get("az_approach_error_threshold", ant.get("approach_tracking_degrees", 10)))
-        el_approach_deg = float(ant.get("el_approach_error_threshold", ant.get("approach_tracking_degrees", 10)))
-        az_close_deg = float(ant.get("az_close_error_threshold", ant.get("close_tracking_degrees", 2)))
-        el_close_deg = float(ant.get("el_close_error_threshold", ant.get("close_tracking_degrees", 2)))
-        min_move_duration = float(ant.get("min_move_duration", 0.1))
-        stable_cycles_required = max(2, int(ant.get("positioning_stable_cycles", 3)))
+        az_err_th = float(motion_setting_value(ant, "positioning_az_error_threshold"))
+        el_err_th = float(motion_setting_value(ant, "positioning_el_error_threshold"))
+        az_approach_deg = float(motion_setting_value(ant, "az_approach_error_threshold"))
+        el_approach_deg = float(motion_setting_value(ant, "el_approach_error_threshold"))
+        az_close_deg = float(motion_setting_value(ant, "az_close_error_threshold"))
+        el_close_deg = float(motion_setting_value(ant, "el_close_error_threshold"))
+        min_move_duration = float(motion_setting_value(ant, "min_move_duration"))
+        stable_cycles_required = max(2, int(motion_setting_value(ant, "positioning_stable_cycles")))
 
-        az_speed_far = float(ant.get("az_speed_far_tracking", 500))
-        az_speed_approach = float(ant.get("az_speed_approach_tracking", 100))
-        az_speed_close = float(ant.get("az_speed_close_tracking", 20))
-        el_speed_far = float(ant.get("el_speed_far_tracking", 500))
-        el_speed_approach = float(ant.get("el_speed_approach_tracking", 100))
-        el_speed_close = float(ant.get("el_speed_close_tracking", 20))
+        az_speed_far = float(motion_setting_value(ant, "az_speed_far_tracking"))
+        az_speed_approach = float(motion_setting_value(ant, "az_speed_approach_tracking"))
+        az_speed_close = float(motion_setting_value(ant, "az_speed_close_tracking"))
+        el_speed_far = float(motion_setting_value(ant, "el_speed_far_tracking"))
+        el_speed_approach = float(motion_setting_value(ant, "el_speed_approach_tracking"))
+        el_speed_close = float(motion_setting_value(ant, "el_speed_close_tracking"))
         read_limits = getattr(self.axis_client_qt, "get_effective_axis_limits", None)
         local_limits = PreviewLimits.from_settings(self.settings)
 

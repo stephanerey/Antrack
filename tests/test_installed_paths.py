@@ -4,7 +4,7 @@ import sys
 import pytest
 
 from antrack.utils import paths
-from antrack.utils.settings_loader import load_settings
+from antrack.utils.settings_loader import initialize_settings_profile, load_settings, save_settings_batch
 
 
 def _write(path: Path, contents: bytes) -> Path:
@@ -37,23 +37,26 @@ def test_frozen_startup_uses_external_profile_and_only_bundled_seed_files(instal
 
     result = paths.initialize_user_profile()
 
-    assert result == paths.ProfileCopyResult(profile, copied=3, preserved=0)
-    assert paths.get_config_path() == profile / "settings.txt"
+    assert result == paths.ProfileCopyResult(profile, copied=2, preserved=0)
+    snapshot = initialize_settings_profile()
+    assert paths.get_config_path() == profile / "config/settings.json"
+    assert not (profile / "settings.txt").exists()
     assert load_settings()["OBSERVER"]["name"] == "Bundled station"
     assert paths.get_ephemeris_dir() / "de440s.bsp" == profile / "data/ephemeris/de440s.bsp"
     assert paths.get_logs_dir() / "sessions" == profile / "logs/sessions"
     assert not (profile / "data/ephemeris/horizons_cache").exists()
 
-    custom_settings = (
-        b"# Station-specific limits and speeds\r\n[OBSERVER]\r\nNAME = My station\r\n"
-        b"[ANTENNA]\r\nAZ_FORBIDDEN_RANGES = 325-352\r\nAZ_SPEED_MANUAL = 135\r\n"
-        b"[STATION_EXTENSION]\r\nLOCAL_LABEL = retained\r\n"
-    )
-    paths.get_config_path().write_bytes(custom_settings)
+    snapshot = save_settings_batch(snapshot, {
+        "OBSERVER": {"NAME": "My station"},
+        "ANTENNA": {"AZ_FORBIDDEN_RANGES": "325-352", "AZ_SPEED_MANUAL": 135},
+        "STATION_EXTENSION": {"LOCAL_LABEL": "retained"},
+    })
+    custom_settings = snapshot.path.read_bytes()
     next_template = template + b"[ANTENNA_CONNECTION]\nMODE = axis_driver\n[SDR]\nSOURCE_MODE = simulation\n"
     _write(bundle / "settings.txt", next_template)
     (paths.get_tle_dir() / "celestrak_active.tle").write_bytes(b"newer cache")
-    assert paths.initialize_user_profile() == paths.ProfileCopyResult(profile, copied=0, preserved=3)
+    assert paths.initialize_user_profile() == paths.ProfileCopyResult(profile, copied=0, preserved=2)
+    assert initialize_settings_profile() == snapshot
     assert paths.get_config_path().read_bytes() == custom_settings
     assert load_settings()["ANTENNA"]["az_speed_manual"] == 135
     assert (paths.get_tle_dir() / "celestrak_active.tle").read_bytes() == b"newer cache"
@@ -68,13 +71,37 @@ def test_frozen_profile_override_preserves_explicit_settings(installed, monkeypa
     monkeypatch.setenv("ANTRACK_CONFIG_PATH", str(explicit))
 
     assert paths.get_logs_dir() == alternate / "logs"
-    assert paths.get_config_path() == explicit
+    assert paths.get_config_path() == explicit.parent / "config/explicit.json"
     assert not profile.exists()
     assert not alternate.exists()
 
     monkeypatch.setenv("ANTRACK_USER_DATA_DIR", str(Path(sys.executable).parent / "profile"))
     with pytest.raises(ValueError, match="outside its installation directory"):
         paths.get_data_dir()
+
+
+def test_new_bundled_json_seed_is_used_only_without_an_existing_profile(installed):
+    bundle, profile = installed
+    seed = b'{"schema_version":1,"observer":{"name":"New bundled station"},"sdr":{"source_mode":"simulation"}}\n'
+    modern_template = _write(bundle / "config/settings.json", seed)
+    _write(bundle / "settings.txt", b"[OBSERVER]\nNAME=Previous bundled station\n")
+    legacy_data = _write(profile / "settings.txt", b"[OBSERVER]\nNAME=Existing station\n")
+    migrated = initialize_settings_profile()
+    assert migrated.settings["OBSERVER"]["name"] == "Existing station"
+    assert migrated.settings.get("SDR") is None
+    assert modern_template.read_bytes() == seed
+    assert b"Existing station" in legacy_data.read_bytes()
+
+
+def test_new_frozen_profile_uses_only_the_json_seed(installed):
+    bundle, profile = installed
+    _write(bundle / "config/settings.json", b'{"schema_version":1,"observer":{"name":"New station"}}\n')
+    _write(bundle / "data/ephemeris/de440s.bsp", b"planet kernel fixture")
+    paths.initialize_user_profile()
+    snapshot = initialize_settings_profile()
+    assert snapshot.settings["OBSERVER"]["name"] == "New station"
+    assert snapshot.path == profile / "config/settings.json"
+    assert not (profile / "settings.txt").exists()
 
 
 def test_legacy_migration_keeps_newer_files_and_does_not_change_source(installed, tmp_path):
@@ -91,7 +118,8 @@ def test_legacy_migration_keeps_newer_files_and_does_not_change_source(installed
     result = paths.migrate_legacy_installation(source)
 
     assert result == paths.ProfileCopyResult(profile, copied=4, preserved=1)
-    assert paths.get_config_path().read_bytes() == old_settings.read_bytes()
+    assert (profile / "settings.txt").read_bytes() == old_settings.read_bytes()
+    assert initialize_settings_profile().settings["OBSERVER"]["name"] == "Legacy station"
     assert newer_tle.read_bytes() == b"newer TLE"
     assert old_tle.read_bytes() == b"old TLE"
     assert (paths.get_ephemeris_dir() / "horizons_cache/track.json").read_bytes() == station_cache.read_bytes()
@@ -127,9 +155,10 @@ def test_seed_copy_failure_leaves_resumable_profile(installed, monkeypatch):
     with pytest.raises(OSError, match="copy interrupted"):
         paths.initialize_user_profile()
 
-    assert not list(profile.iterdir())
+    assert not any(path.is_file() for path in profile.rglob("*"))
     monkeypatch.setattr(paths.shutil, "copyfileobj", original_copy)
-    assert paths.initialize_user_profile() == paths.ProfileCopyResult(profile, copied=2, preserved=0)
+    assert paths.initialize_user_profile() == paths.ProfileCopyResult(profile, copied=1, preserved=0)
+    assert initialize_settings_profile().settings["OBSERVER"]["name"] == "Bundled station"
 def test_qt_preferences_are_shared_inside_an_explicit_profile(tmp_path, monkeypatch):
     from antrack.utils.qt_settings import open_qt_preferences
 

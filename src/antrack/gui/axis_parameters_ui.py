@@ -133,6 +133,11 @@ class AxisParametersPage(QWidget):
             self._result = "Reading AxisDriver registers…" if self._future is not None else "Readback unavailable."
         self._update_table()
 
+    def update_settings(self, settings) -> None:
+        self._settings = settings
+        if self.isVisible():
+            self._update_table()
+
     def _update_table(self) -> None:
         controller, blocked_reason = self._context()
         if self._reading_controller is not None and controller is not self._reading_controller:

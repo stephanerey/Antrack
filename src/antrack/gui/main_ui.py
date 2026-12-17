@@ -10,8 +10,6 @@ from PyQt5.uic import loadUi
 from PyQt5.QtWidgets import QHBoxLayout, QMainWindow, QMessageBox, QStatusBar, QToolButton, QWidget
 
 from antrack.app_info import APP_NAME, display_version
-from antrack.core.pointing_feed import PointingFeed
-from antrack.core.pointing_server import PointingServer
 from antrack.core.telemetry import TelemetryJournal
 from antrack.gui.application_settings_integration import ApplicationSettingsMixin
 from antrack.gui.calibration_ui import CalibrationUiMixin
@@ -26,6 +24,8 @@ from antrack.gui.motion_diagnostics_ui import MotionDiagnosticsPage
 from antrack.gui.solar_system_ui import SolarSystemPage
 from antrack.gui.scan_ui import ScanUiMixin
 from antrack.gui.settings_integration import SettingsUiMixin
+from antrack.gui.settings_runtime import SettingsRuntimeMixin
+from antrack.gui.motion_settings import MotionSettingsMixin
 from antrack.gui.time_sync_integration import TimeSyncUiMixin
 from antrack.gui.time_ui import TimeUiMixin
 from antrack.gui.tracking_ui import TrackingUiMixin
@@ -55,14 +55,17 @@ class MainUi(
     TimeSyncUiMixin,
     ConnectionUiMixin,
     SettingsUiMixin,
+    SettingsRuntimeMixin,
+    MotionSettingsMixin,
 ):
-    def __init__(self, thread_manager, settings, parent=None):
+    def __init__(self, thread_manager, settings, parent=None, *, settings_snapshot=None):
         super().__init__(parent)
         ui_path = Path(__file__).with_name("main_3.ui")
         loadUi(str(ui_path), self)
         self.setWindowTitle(f"{APP_NAME} {display_version()}")
 
         self.settings = settings
+        self.setup_settings_runtime(settings_snapshot)
         self.thread_manager = thread_manager
         self.logger = logging.getLogger("MainUi")
         self.task_manager = self.thread_manager
@@ -318,7 +321,11 @@ class MainUi(
         self._fixed_references_by_name = {
             reference["name"].casefold(): reference for reference in fixed_references
         }
-        self.favorites = FavoriteTargets(defaults={"Reference": [ref["name"] for ref in fixed_references]}, parent=self)
+        self.favorites = FavoriteTargets(
+            settings=self._profile_preferences,
+            defaults={"Reference": [ref["name"] for ref in fixed_references]}, parent=self,
+        )
+        self.favorites.save_failed.connect(lambda message: self.status_bar.showMessage(f"Unable to save favorites · {message}", 7000))
         self.multi_cards.bind_favorites(self.favorites, fixed_references=fixed_references, submit_task=self.thread_manager.submit_task)
         if hasattr(self, "target_table"):
             self.target_table.bind_favorites(self.favorites)
@@ -357,9 +364,7 @@ class MainUi(
         if config.error:
             self.logger.warning("Pointing server disabled: %s", config.error)
         if config.enabled:
-            feed = PointingFeed(self.telemetry)
-            self._pointing_server = PointingServer(config.host, config.port, interval_s=config.interval_s, snapshot=feed.snapshot)
-            self._pointing_server.start()
+            self._pointing_server = self._start_configured_pointing_server(config)
 
     def _setup_compact_view_button(self) -> None:
         button = QToolButton(self.frame_top_bar)
@@ -436,6 +441,7 @@ class MainUi(
         pointing_server = getattr(self, "_pointing_server", None)
         if pointing_server is not None:
             pointing_server.close(timeout=0.25)
+        self.close_settings_runtime()
         self.close_settings()
         self.close_time_sync()
         self.close_application_settings()

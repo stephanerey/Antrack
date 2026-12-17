@@ -363,7 +363,11 @@ class ConnectionUiMixin:
             )
             return
         try:
-            update_and_persist_setting(self.settings, "ANTENNA_CONNECTION", "MODE", mode)
+            save = getattr(self, "_save_direct_settings", None)
+            if save is None:
+                update_and_persist_setting(self.settings, "ANTENNA_CONNECTION", "MODE", mode)
+            else:
+                save({"ANTENNA_CONNECTION": {"MODE": mode}})
         except (ConfigError, OSError, SettingsConflictError, ValueError) as exc:
             self._sync_connection_mode_selector()
             QMessageBox.warning(self, "Antenna mode", f"Unable to save antenna mode.\n\n{exc}")
@@ -390,7 +394,15 @@ class ConnectionUiMixin:
         pending = getattr(self, "_pending_connection_settings", None)
         if not pending or self.connection_ready or self.has_connection():
             return
-        self.settings.update({section: {**self.settings.get(section, {}), **values} for section, values in pending.items()})
+        updated = dict(self.settings)
+        for section, values in pending.items():
+            options = dict(updated.get(section, {}))
+            options.update({key: value for key, value in values.items() if value is not None})
+            for key, value in values.items():
+                if value is None:
+                    options.pop(key, None)
+            updated[section] = options
+        self.settings = updated
         pending.clear()
         self._sync_connection_mode_selector()
         self._refresh_connection_panel()
@@ -472,8 +484,13 @@ class ConnectionUiMixin:
         self._last_tracking_inhibit_signature = None
 
     def _accept_antenna_telemetry_payload(self, data: dict) -> bool:
-        """Reject queued telemetry snapshots older than the latest displayed status."""
+        """Reject old status samples and feedback queued in a previous calibration frame."""
         if not isinstance(data, dict):
+            return False
+        offsets = getattr(getattr(self, "axis_client", None), "position_offsets", None)
+        if offsets is not None and (
+            data.get("az_position_offset", offsets[0]), data.get("el_position_offset", offsets[1]),
+        ) != offsets:
             return False
         previous = self._latest_antenna_status_payload
         if not isinstance(previous, dict) or not previous:
@@ -757,6 +774,9 @@ class ConnectionUiMixin:
     def request_connect(self):
         """Start the selected antenna backend connection in a background thread."""
         if not self.connection_ready:
+            apply_settings = getattr(self, "_apply_pending_settings", None)
+            if apply_settings is not None:
+                apply_settings()
             self._apply_pending_connection_settings()
             mode = self.selected_antenna_mode()
             self.logger.info(
@@ -879,6 +899,9 @@ class ConnectionUiMixin:
             self.pushButton_server_connect.setText("CONNECT")
             self.connection_ready = False
             self.telemetry_ready = False
+            apply_settings = getattr(self, "_apply_pending_settings", None)
+            if apply_settings is not None:
+                apply_settings()
             self._apply_pending_connection_settings()
             self._refresh_connection_panel()
             self.status_bar.showMessage("Antenna disconnected")

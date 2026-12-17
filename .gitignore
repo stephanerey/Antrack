@@ -36,3 +36,6 @@ src/data/spacecrafts/horizons_cache/
 # SR local authentication state
 .playwright/.auth/
 docs/codex/upgrade_backups/
+
+# Local station profile, migration backups and atomic-write files
+/config/

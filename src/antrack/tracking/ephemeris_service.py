@@ -196,12 +196,15 @@ class EphemerisService:
             if self.logger:
                 self.logger.error(f"[Ephemeris] SpacecraftRepo init failed: {e}")
 
-        self._occultation_cache = None
-        self._precision_cache = None
-        self._live_range_rate_cache = None
-        self._horizons_doppler_cache = None
+        self._catalogue_configuration = None
+        self._install_site_caches(self.prepare_site_caches(self.observer, precision_window))
+        self.schedule_data_refresh()
+
+    def prepare_site_caches(self, observer, precision_window):
+        """Build receiver-dependent caches without starting remote requests."""
+        occultation = range_rate = doppler = precision = None
         site = None
-        longitude, latitude, elevation = (getattr(self.observer, key, None) for key in ("longitude", "latitude", "altitude"))
+        longitude, latitude, elevation = (getattr(observer, key, None) for key in ("longitude", "latitude", "altitude"))
         if all(value is not None and math.isfinite(value) for value in (longitude, latitude, elevation)):
             try:
                 site = ObserverSite((longitude + 180.0) % 360.0 - 180.0, latitude, elevation)
@@ -209,17 +212,60 @@ class EphemerisService:
                 if self.logger:
                     self.logger.warning("Spacecraft site geometry unavailable: %s", exc)
         if self._sc_repo is not None and site is not None:
-            self._occultation_cache = OccultationTrajectoryCache(
+            occultation = OccultationTrajectoryCache(
                 self._sc_repo.horizons, latitude_deg=site.latitude_deg, longitude_deg=site.longitude_deg,
                 elevation_m=site.elevation_m,
             )
-            self._live_range_rate_cache = HorizonsLiveRangeRateCache(self._sc_repo.horizons, site, logger=self.logger)
-            self._horizons_doppler_cache = HorizonsDopplerCache(self._sc_repo.horizons, logger=self.logger)
+            range_rate = HorizonsLiveRangeRateCache(self._sc_repo.horizons, site, logger=self.logger)
+            doppler = HorizonsDopplerCache(self._sc_repo.horizons, logger=self.logger)
         if precision_window is not None:
             provider = self._sc_repo.horizons if self._sc_repo is not None else None
-            self._precision_cache = HorizonsPrecisionCache(provider, precision_window, site, logger=self.logger)
+            precision = HorizonsPrecisionCache(provider, precision_window, site, logger=self.logger)
+        return occultation, range_rate, doppler, precision
 
-        self.schedule_data_refresh()
+    def _install_site_caches(self, caches) -> None:
+        (self._occultation_cache, self._live_range_rate_cache,
+         self._horizons_doppler_cache, self._precision_cache) = caches
+
+    def configure_site(self, observer, horizon, caches=None) -> None:
+        """Switch the active observing geometry and discard older pose revisions."""
+        with self._state_lock:
+            self.observer = observer
+            self.horizon_profile = horizon
+            old = (self._occultation_cache, self._live_range_rate_cache, self._horizons_doppler_cache)
+            if caches is not None:
+                self._install_site_caches(caches)
+            self.invalidate_clock()
+        if caches is not None:
+            for cache in old:
+                if cache is not None:
+                    cache.close()
+
+    def configure_catalogues(self, settings) -> None:
+        """Update the policy at the next regular, age-checked refresh."""
+        with self._data_refresh_lock:
+            self._catalogue_configuration = {name: dict(settings.get(name, {}))
+                                             for name in ("TLE", "TLE_GROUPS", "EPHEMERIS_DATA")}
+            self._next_data_refresh_check = 0.0
+
+    def _apply_catalogue_configuration(self) -> None:
+        with self._data_refresh_lock:
+            config, self._catalogue_configuration = self._catalogue_configuration, None
+        if config is None:
+            return
+        tle, data = config["TLE"], config["EPHEMERIS_DATA"]
+        if self._tle_repo is not None:
+            self._tle_repo.refresh_delta = timedelta(hours=float(tle.get("refresh_hours", 6)))
+            self._tle_repo.download_timeout_s = max(1.0, float(tle.get("download_timeout_s", 8)))
+            self._tle_repo.set_groups(config["TLE_GROUPS"] or DEFAULT_TLE_GROUPS)
+        if self._rs_catalog is not None:
+            self._rs_catalog.atnf_refresh_days = max(0.25, float(data.get("atnf_refresh_days", 7)))
+            self._rs_catalog.download_timeout_s = max(1.0, float(data.get("catalog_download_timeout_s", 60)))
+        if self._sc_repo is not None:
+            horizons = self._sc_repo.horizons
+            horizons.catalog_refresh_hours = max(1.0, float(data.get("horizons_catalog_refresh_hours", 24)))
+            horizons.track_refresh_hours = max(0.25, float(data.get("horizons_track_refresh_hours", 6)))
+            horizons.timeout_s = max(1.0, float(data.get("horizons_download_timeout_s", 20)))
 
     # ---------- API publique ----------
 
@@ -515,6 +561,7 @@ class EphemerisService:
 
     def refresh_remote_data(self, force: bool = False) -> Dict[str, bool]:
         """Refresh dynamic external data sources while retaining local caches on failure."""
+        self._apply_catalogue_configuration()
         result = {"tle": False, "radio_sources": False, "spacecraft": False}
         try:
             if self._tle_repo:

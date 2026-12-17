@@ -198,6 +198,23 @@ def test_controller_compensates_offsets_for_absolute_target_commands():
     assert backend.calls == [("set_target_position", 359.0, 10.0)]
 
 
+def test_controller_reprojects_a_cached_position_without_a_new_measurement():
+    backend = FakeBackend()
+    backend.telemetry.az = 359.0
+    backend.telemetry.el = 10.0
+    backend.telemetry.stamp_position_sample(123.0, 456.0)
+    controller = AntennaControllerQt(backend, thread_manager=DummyThreadManager())
+    controller.get_antenna_telemetry()
+
+    controller.set_position_offsets((2.0, -1.5))
+    assert (controller.antenna.az, controller.antenna.el) == (1.0, 8.5)
+    payload = controller.get_antenna_telemetry()
+    assert payload["position_sample_monotonic"] == 123.0
+    assert payload["position_sample_timestamp"] == 456.0
+    assert (payload["az_uncorrected"], payload["el_uncorrected"]) == (359.0, 10.0)
+    assert backend.calls == []
+
+
 def test_controller_methods_map_to_backend_calls():
     backend = FakeBackend()
     controller = AntennaControllerQt(backend, thread_manager=DummyThreadManager())

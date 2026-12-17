@@ -29,7 +29,9 @@ from antrack.utils.paths import (
     initialize_user_profile,
     migrate_legacy_installation,
 )
-from antrack.utils.settings_loader import load_settings, resolve_settings_path
+from antrack.utils.qt_settings import read_legacy_qt_preferences
+from antrack.utils.settings_loader import initialize_settings_profile
+from antrack.utils.paths import get_settings_profile
 from antrack.core.application_config import ApplicationSettingsError, load_application_settings
 from antrack.gui.application_icon import load_application_icon
 from antrack.gui.startup_splash import StartupSplash
@@ -77,6 +79,12 @@ def _import_legacy(source: Path, report_path: Path | None) -> int:
     return 0
 
 
+def _open_settings_profile(explicit_path):
+    profile = get_settings_profile(explicit_path)
+    legacy = read_legacy_qt_preferences() if profile.default_profile and not profile.active.exists() else None
+    return initialize_settings_profile(explicit_path, legacy_preferences=legacy)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=APP_NAME)
     parser.add_argument("--settings", type=Path, help="Path to the Antrack configuration file")
@@ -92,6 +100,7 @@ def main() -> int:
             from antrack.installation_check import check_installation
 
             initialize_user_profile()
+            _open_settings_profile(args.settings)
             report = check_installation(qt_args)
         except Exception as exc:
             _report_operation(args.report, {"ok": False, "error": str(exc)})
@@ -110,11 +119,12 @@ def main() -> int:
         initialize_user_profile()
         _configure_logging()
         logger.info("Starting %s %s", APP_NAME, app_version)
-        settings_path = resolve_settings_path(args.settings)
-        if args.settings is not None:
-            os.environ["ANTRACK_CONFIG_PATH"] = str(settings_path)
-        logger.info(f"Chargement des paramètres depuis: {settings_path}")
-        settings = load_settings(settings_path)
+        snapshot = _open_settings_profile(args.settings)
+        os.environ["ANTRACK_CONFIG_PATH"] = str(snapshot.path)
+        logger.info("Loading settings from %s", snapshot.path)
+        settings = snapshot.settings
+        for note in snapshot.migration_notices:
+            logger.warning("Settings migration · %s", note)
         logger.info("Paramètres chargés avec succès")
 
         antenna_config = load_antenna_connection_config(settings)
@@ -156,7 +166,7 @@ def main() -> int:
         # UI
         if splash is not None:
             splash.showMessage("Initializing pointing and tracking…")
-        ui = MainUi(thread_manager=thread_manager, settings=settings)
+        ui = MainUi(thread_manager=thread_manager, settings=settings, settings_snapshot=snapshot)
         if ui._application_settings.start_minimized:
             ui.showMinimized()
         else:

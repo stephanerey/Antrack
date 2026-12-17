@@ -76,6 +76,28 @@ class TimeSyncPage(QWidget):
         self._timer.setInterval(500)
         self._timer.timeout.connect(self.refresh_status)
 
+    def select_settings_section(self, *, servers: bool) -> None:
+        """Select the appropriate part of the shared time settings draft."""
+        for index in (0, 1, 2):
+            self.tabs.setTabVisible(index, servers if index else not servers)
+        if not servers or self.tabs.currentIndex() == 0:
+            self.tabs.setCurrentIndex(1 if servers else 0)
+        self.tabs.tabBar().setVisible(servers)
+
+    def setting_editor(self, key: str) -> QWidget:
+        if key.startswith("LAN_"):
+            self.tabs.setCurrentIndex(2)
+        specials = {"SERVERS": self.servers, "FIXED_SERVER": self.preferred, "MODE": self.mode,
+                    "SCHEDULE": self.schedule, "LAN_ADDRESS": self.lan_address}
+        return specials.get(key) or self._checks.get(key) or self._numbers.get(key) or self.enabled
+
+    def reset_setting_fields(self, settings, fields: set[str]) -> None:
+        previous = self._original
+        self.load_settings(settings)
+        for key, value in previous.items():
+            if key not in fields:
+                self._original[key] = value
+
     def _check(self, key: str, label: str) -> QCheckBox:
         check = QCheckBox(label)
         check.toggled.connect(self._edited)

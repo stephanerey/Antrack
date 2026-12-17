@@ -21,6 +21,18 @@ from antrack.gui.connection_ui import (
 from antrack.core.antenna.operational_status import decode_axis_operational_status
 
 
+def test_accept_antenna_feedback_rejects_samples_queued_before_calibration_change():
+    window = ConnectionUiMixin()
+    window.axis_client = SimpleNamespace(position_offsets=(1.0, -2.0))
+    window._latest_antenna_status_payload = {"status_update_monotonic": 20.0}
+    assert not window._accept_antenna_telemetry_payload({
+        "status_update_monotonic": 21.0, "az_position_offset": 0.0, "el_position_offset": 0.0,
+    })
+    assert window._accept_antenna_telemetry_payload({
+        "status_update_monotonic": 21.0, "az_position_offset": 1.0, "el_position_offset": -2.0,
+    })
+
+
 @pytest.mark.parametrize(("mode", "backend", "versions", "expected"), [
     ("axis_driver", "AxisDriver", {"driver_version_az": "25.03", "driver_version_el": "25.12"},
      "AZ 25.03 / EL 25.12"),

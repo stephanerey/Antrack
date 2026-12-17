@@ -17,6 +17,7 @@ from PyQt5.QtWidgets import (
 )
 
 from antrack.core.antenna.operational_status import antenna_forced_return_axes
+from antrack.tracking.motion_refresh import motion_setting_value
 from antrack.gui.ui_styles import (
     green_label_color,
     lightgrey_label_color,
@@ -266,12 +267,12 @@ class TrackingUiMixin:
         configured_rates = (
             (
                 "lineEdit_azimuth_goto_rate",
-                antenna.get("az_speed_manual", self._DEFAULT_MANUAL_AZ_RATE),
+                motion_setting_value(antenna, "az_speed_manual"),
                 self._DEFAULT_MANUAL_AZ_RATE,
             ),
             (
                 "lineEdit_elevation_goto_rate",
-                antenna.get("el_speed_manual", self._DEFAULT_MANUAL_EL_RATE),
+                motion_setting_value(antenna, "el_speed_manual"),
                 self._DEFAULT_MANUAL_EL_RATE,
             ),
         )
@@ -313,6 +314,7 @@ class TrackingUiMixin:
         """Stop motion controllers and unconditionally request both axes to stop."""
         self._cancel_tracking_start()
         self._positioning_start_generation = getattr(self, "_positioning_start_generation", 0) + 1
+        self._positioning_start_pending = None
         self._cancel_scan_for_motion_stop()
         try:
             if getattr(self, "tracker", None) is not None:
@@ -508,6 +510,10 @@ class TrackingUiMixin:
                 self.logger.error(f"Impossible d'initialiser le positioner: {exc}")
                 QMessageBox.warning(self, "Positioning", "Unable to initialize positioning.")
                 return False
+        elif not self.positioner.is_running():
+            # An operation keeps the settings it starts with, including a pair of
+            # pointing tolerances. An idle controller can be reused for a new one.
+            self.positioner.configure_next_operation(self.settings)
         return True
 
     def _clear_selected_target_details(self):
@@ -555,6 +561,7 @@ class TrackingUiMixin:
 
     def _start_fixed_positioning_motion(self, attempts_left: int = 20, generation: int | None = None):
         """Start fixed-position motion toward the already-loaded AZ/EL setpoints."""
+        waiting = False
         try:
             if generation is not None and generation != getattr(self, "_positioning_start_generation", 0):
                 return
@@ -565,6 +572,7 @@ class TrackingUiMixin:
                 return
             if getattr(self, "tracker", None) and self.tracker.is_running():
                 if attempts_left > 0:
+                    waiting = True
                     QTimer.singleShot(
                         100,
                         lambda: self._start_fixed_positioning_motion(attempts_left - 1, generation),
@@ -576,6 +584,7 @@ class TrackingUiMixin:
                 return
             if getattr(self, "positioner", None) and self.positioner.is_running():
                 if attempts_left > 0:
+                    waiting = True
                     QTimer.singleShot(
                         100,
                         lambda: self._start_fixed_positioning_motion(attempts_left - 1, generation),
@@ -602,6 +611,9 @@ class TrackingUiMixin:
             self.status_bar.showMessage(f"{label} in progress", 3000)
         except Exception as exc:
             self.logger.error(f"_start_fixed_positioning_motion error: {exc}")
+        finally:
+            if not waiting and (generation is None or generation == getattr(self, "_positioning_start_generation", 0)):
+                self._positioning_start_pending = None
 
         try:
             self._update_tracking_ui()
@@ -648,6 +660,7 @@ class TrackingUiMixin:
 
         self._clear_selected_target_details()
         self.status_bar.showMessage(f"Starting {label}…", 3000)
+        self._positioning_start_pending = generation
         QTimer.singleShot(
             100,
             lambda: self._start_fixed_positioning_motion(attempts_left=20, generation=generation),

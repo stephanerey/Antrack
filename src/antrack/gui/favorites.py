@@ -10,6 +10,7 @@ from antrack.utils.qt_settings import open_qt_preferences
 
 
 _SETTINGS_KEY = "Target/FavoritesV1"
+_READ_SAVED = object()
 _SUPPORTED_TYPES = frozenset(("Artificial Satellite", "Star", "Radio Source", "Reference", "Spacecraft"))
 _DEFAULTS = {
     "Artificial Satellite": (
@@ -33,6 +34,7 @@ class FavoriteTargets(QObject):
 
     settings_key = _SETTINGS_KEY
     changed = pyqtSignal(str, str, bool)
+    save_failed = pyqtSignal(str)
 
     def __init__(
         self,
@@ -61,16 +63,24 @@ class FavoriteTargets(QObject):
 
     def reload_preferences(self) -> None:
         self._settings.sync()
+        self.apply_profile_records(self._settings.value(_SETTINGS_KEY))
+
+    def apply_profile_records(self, records) -> None:
         previous = self._targets
-        self._targets = self._load(self._defaults)
+        self._targets = self._load(self._defaults, raw=records)
         for object_type in previous.keys() | self._targets.keys():
             before = tuple(previous.get(object_type, {}).values())
             after = self.entries(object_type)
             if before != after:
                 self.changed.emit(object_type, "", bool(after))
 
-    def _load(self, defaults: Mapping) -> dict[str, dict[str, FavoriteTarget]]:
-        raw = self._settings.value(_SETTINGS_KEY)
+    def update_reference_defaults(self, names) -> None:
+        self._defaults = {**self._defaults, "Reference": tuple(names)}
+        self.reload_preferences()
+
+    def _load(self, defaults: Mapping, raw=_READ_SAVED) -> dict[str, dict[str, FavoriteTarget]]:
+        if raw is _READ_SAVED:
+            raw = self._settings.value(_SETTINGS_KEY)
         try:
             records = json.loads(raw) if isinstance(raw, str) else None
         except ValueError:
@@ -111,6 +121,7 @@ class FavoriteTargets(QObject):
         if not query or not self.supports(object_type):
             return
         group = self._targets.setdefault(object_type, {})
+        original = dict(group)
         previous = self._find_key(object_type, query, label)
         label = label.strip() if label else ""
         entry = FavoriteTarget(object_type, query, label or query)
@@ -125,6 +136,12 @@ class FavoriteTargets(QObject):
         else:
             return
 
-        self._settings.setValue(_SETTINGS_KEY, json.dumps(self.settings_records(), ensure_ascii=False))
-        self._settings.sync()
+        try:
+            self._settings.setValue(_SETTINGS_KEY, json.dumps(self.settings_records(), ensure_ascii=False))
+            self._settings.sync()
+        except (OSError, RuntimeError, ValueError) as exc:
+            self._targets[object_type] = original
+            self.save_failed.emit(str(exc))
+            self.changed.emit(object_type, query, self.contains(object_type, query))
+            return
         self.changed.emit(object_type, query, bool(enabled))

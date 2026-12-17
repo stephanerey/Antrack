@@ -1,33 +1,38 @@
-"""Staged editing of Antrack's configuration file and Qt preferences."""
+"""Function-based navigation and a single draft for Antrack settings."""
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from configparser import Error as IniError
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import math
 
-from PyQt5.QtCore import QRegularExpression, QSettings, QSignalBlocker, Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QRegularExpressionValidator
+from PyQt5.QtCore import QSettings, QSignalBlocker, Qt, QTimer, QUrl, pyqtSignal
+from PyQt5.QtGui import QDesktopServices, QKeySequence
 from PyQt5.QtWidgets import (
-    QCheckBox,
-    QComboBox,
+    QApplication,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
+    QGridLayout,
     QHeaderView,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
-    QListWidget,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QShortcut,
     QSplitter,
-    QTabWidget,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
+    QToolButton,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -40,12 +45,26 @@ from antrack.core.time_config import TIME_SYNC_SECTION
 from antrack.gui.favorites import FavoriteTargets
 from antrack.gui.flyby_precision_ui import FlybyPrecisionPage
 from antrack.gui.horizon_settings_ui import HorizonSettingsPage
+from antrack.gui.instruments.sdr_settings import DISPLAY_DEFAULTS
+from antrack.gui.settings_editors import _BOOL, _decode_favorites, _text_label, make_editor
+from antrack.gui.settings_presentation import (
+    CHOICE_LABELS, LABELS, PAGE_BY_ID, PAGES, SPEED_MATRIX, TOLERANCE_MATRIX,
+    activation_label, group_for, page_for,
+)
 from antrack.gui.time_sync_ui import TimeSyncPage
 from antrack.tracking.horizon import HORIZON_SECTION
 from antrack.tracking.horizons_precision import PRECISION_SECTION
+from antrack.tracking.motion_refresh import motion_setting_value
 from antrack.utils.qt_settings import open_qt_preferences
-from antrack.utils.settings_loader import SettingsConflictError, SettingsSnapshot, preview_settings_batch, save_settings_batch
-from antrack.utils.settings_schema import SETTINGS_SCHEMA, SettingSpec, get_setting_spec, validate_settings
+from antrack.utils.settings_activation import activation_group
+from antrack.utils.settings_loader import (
+    SettingsConflictError, SettingsSnapshot, open_settings_snapshot, preview_settings_batch, rebase_settings_changes,
+    save_settings_batch,
+)
+from antrack.utils.settings_schema import (
+    SETTINGS_SCHEMA, SettingSpec, get_setting_spec, pointing_server_settings, scan_settle_timeout_margin_s,
+    validate_settings,
+)
 
 
 _FAVORITES = FavoriteTargets.settings_key
@@ -54,20 +73,13 @@ _AUDIO_LABEL = "noise_monitor/audio_device_label"
 _AUTO_SCALE = "noise_monitor/auto_scale_y"
 _Y_MIN = "noise_monitor/y_min"
 _Y_MAX = "noise_monitor/y_max"
-_ACTIVATION = {
-    "immediate": "Applies on save",
-    "reconnect": "Reconnect required",
-    "restart": "Restart required",
+_JSON_PREFERENCES = {
+    _FAVORITES: ("FAVORITES", "targets"),
+    **{key: ("NOISE_MONITOR", key.split("/", 1)[1]) for key in (_AUDIO_ID, _AUDIO_LABEL, _AUTO_SCALE, _Y_MIN, _Y_MAX)},
 }
-_BOOL = {"true": True, "false": False, "yes": True, "no": False, "on": True, "off": False, "1": True, "0": False}
-_NUMBER = {
-    "int": r"[+-]?\d+",
-    "float": r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?",
-}
-_LEGACY_FIELDS = {
-    "ANTENNA": frozenset(("AZ_ERROR_THRESHOLD", "EL_ERROR_THRESHOLD", "APPROACH_TRACKING_DEGREES", "CLOSE_TRACKING_DEGREES")),
-    "SDR": frozenset(("DISPLAY_DECIMATION",)),
-}
+_PREFERENCE_KEYS = {(section.upper(), key.upper()): name for name, (section, key) in _JSON_PREFERENCES.items()}
+_FieldId = tuple[str, str]
+_Draft = dict[_FieldId, str | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,7 +95,12 @@ class _Field:
     choices: tuple[tuple[str, str], ...] = ()
     readonly: bool = False
     unset: bool = False
-    inherited: str = ""
+
+    @property
+    def search_text(self) -> str:
+        category, page = PAGE_BY_ID[page_for(*self.identity)]
+        return " ".join((category, page.title, self.section, self.key, self.label, self.help, self.unit,
+                         f"{self.section}.{self.key}", self.key.replace("_", " "))).casefold()
 
     @property
     def identity(self) -> tuple[str, str]:
@@ -91,10 +108,10 @@ class _Field:
 
 
 def _file_field(
-    section: str, key: str, value: str, spec: SettingSpec | None, *, unset: bool = False, inherited: str = "",
+    section: str, key: str, value: str, spec: SettingSpec | None, *, unset: bool = False,
 ) -> _Field:
     if spec is None:
-        return _Field(section, key, value, key)
+        return _Field(section, key, value, key, unset=unset)
     help_text = spec.description
     if spec.minimum is not None and spec.maximum is not None:
         help_text += f" Range {spec.minimum:g} to {spec.maximum:g}."
@@ -103,478 +120,671 @@ def _file_field(
     elif spec.maximum is not None:
         help_text += f" Maximum {spec.maximum:g}."
     return _Field(
-        section, key, value, spec.label, spec.kind, help_text, spec.unit, spec.activation,
-        tuple((option, option) for option in spec.options), unset=unset, inherited=inherited,
+        section, key, value, LABELS.get((section.upper(), key.upper()), spec.label), spec.kind, help_text,
+        spec.unit, activation_label(section, key),
+        tuple((option, CHOICE_LABELS.get(option, option.replace("_", " ").capitalize())) for option in spec.options),
+        unset=unset,
     )
 
 
-def _text_label(text: str = "", *, role: str = "") -> QLabel:
-    label = QLabel(text)
-    label.setTextFormat(Qt.PlainText)
-    label.setWordWrap(True)
-    if role:
-        label.setProperty("role", role)
-    return label
-
-
-def _decode_favorites(value: str, *, complete: bool = True) -> dict[str, list[list[str]]]:
-    groups = json.loads(value)
-    if not isinstance(groups, dict) or any(
-        not isinstance(entries, list) or any(
-            not isinstance(entry, list) or len(entry) != 2 or any(not isinstance(part, str) for part in entry)
-            for entry in entries
-        )
-        for entries in groups.values()
-    ):
-        raise ValueError("Expected favorite groups containing target IDs and labels.")
-    if complete and any(
-        not group.strip() or any(not value.strip() for entry in entries for value in entry)
-        for group, entries in groups.items()
-    ):
-        raise ValueError("Enter the group, target ID and label for every favorite.")
-    if complete and any(not FavoriteTargets.supports(group) for group in groups):
-        raise ValueError("Use one of the supported favorite groups listed below the table.")
-    return groups
-
-
-class _FavoritesEditor(QWidget):
-    changed = pyqtSignal(str)
-
-    def __init__(self, groups: dict[str, list[list[str]]]) -> None:
-        super().__init__()
-        self._groups = tuple(group for group in groups if group.strip())
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        self.table = QTableWidget(0, 3)
-        self.table.setAccessibleName("Favorite targets")
-        self.table.setHorizontalHeaderLabels(("Group", "Target ID", "Label"))
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.table.verticalHeader().hide()
-        self.table.setSelectionBehavior(QTableWidget.SelectRows)
-        self.table.setMinimumHeight(230)
-        layout.addWidget(self.table)
-        for group, entries in groups.items():
-            for query, label in entries:
-                self._append_row((group, query, label))
-        controls = QHBoxLayout()
-        add = QPushButton("Add favorite")
-        add.clicked.connect(self._add)
-        controls.addWidget(add)
-        self._remove_button = QPushButton("Remove selected")
-        self._remove_button.clicked.connect(self._remove)
-        self._remove_button.setEnabled(False)
-        controls.addWidget(self._remove_button)
-        controls.addStretch(1)
-        layout.addLayout(controls)
-        self.table.itemChanged.connect(self._emit_changes)
-        self.table.itemSelectionChanged.connect(
-            lambda: self._remove_button.setEnabled(bool(self.table.selectedItems()))
-        )
-
-    def _append_row(self, values: tuple[str, str, str]) -> int:
-        row = self.table.rowCount()
-        self.table.insertRow(row)
-        for column, value in enumerate(values):
-            self.table.setItem(row, column, QTableWidgetItem(value))
-        return row
-
-    def _add(self) -> None:
-        with QSignalBlocker(self.table):
-            row = self._append_row(("", "", ""))
-        first = self.table.item(row, 0)
-        self.table.setCurrentItem(first)
-        self.table.editItem(first)
-        self._emit_changes()
-
-    def _remove(self) -> None:
-        for row in sorted({item.row() for item in self.table.selectedItems()}, reverse=True):
-            self.table.removeRow(row)
-        self._emit_changes()
-
-    def _emit_changes(self) -> None:
-        groups = {group: [] for group in self._groups}
-        for row in range(self.table.rowCount()):
-            group, query, label = (self.table.item(row, column).text() for column in range(3))
-            groups.setdefault(group, []).append([query, label])
-        self.changed.emit(json.dumps(groups, ensure_ascii=False))
-
-
-class _SettingsPage(QWidget):
-    changed = pyqtSignal()
-
-    def __init__(self, parent=None, *, include_unset: bool = False):
-        super().__init__(parent)
-        layout = QVBoxLayout(self)
-        self.search = QLineEdit()
-        self.search.setPlaceholderText("Search sections or settings…")
-        self.search.setAccessibleName("Search settings")
-        self.search.setClearButtonEnabled(True)
-        layout.addWidget(self.search)
-        self.show_unset = QCheckBox("Show unset settings") if include_unset else None
-        if self.show_unset is not None:
-            self.show_unset.toggled.connect(self._filter)
-            layout.addWidget(self.show_unset)
-        splitter = QSplitter(Qt.Horizontal)
-        self.sections = QListWidget()
-        self.sections.setAccessibleName("Settings sections")
-        self.sections.setMinimumWidth(160)
-        self.scroll = QScrollArea()
-        self.scroll.setWidgetResizable(True)
-        splitter.addWidget(self.sections)
-        splitter.addWidget(self.scroll)
-        splitter.setStretchFactor(1, 1)
-        splitter.setSizes([185, 620])
-        layout.addWidget(splitter, 1)
-
-        self._fields: list[_Field] = []
-        self._visible: list[_Field] = []
-        self._draft: dict[tuple[str, str], str] = {}
-        self._errors: dict[tuple[str, str], str] = {}
-        self._error_labels: dict[tuple[str, str], QLabel] = {}
-        self.search.textChanged.connect(self._filter)
-        self.sections.currentTextChanged.connect(self._show_section)
-
-    @property
-    def changes(self) -> dict[tuple[str, str], str]:
-        return dict(self._draft)
-
-    def load_fields(self, fields: Iterable[_Field]) -> None:
-        self._fields = list(fields)
-        self._draft.clear()
-        self._errors.clear()
-        self._filter()
-
-    def set_errors(self, errors: Mapping[tuple[str, str], str]) -> None:
-        self._errors = dict(errors)
-        for key, label in self._error_labels.items():
-            error = self._errors.get(key, "")
-            label.setText(error)
-            label.setVisible(bool(error))
-
-    def _filter(self) -> None:
-        item = self.sections.currentItem()
-        selected = item.text() if item is not None else ""
-        query = self.search.text().strip().casefold()
-        show_unset = self.show_unset is not None and self.show_unset.isChecked()
-        self._visible = [
-            field for field in self._fields
-            if (not field.unset or show_unset or field.identity in self._draft)
-            and query in " ".join((field.section, field.key, field.label, field.help)).casefold()
-        ]
-        sections = list(dict.fromkeys(field.section for field in self._visible))
-        with QSignalBlocker(self.sections):
-            self.sections.clear()
-            self.sections.addItems(sections)
-            if sections:
-                self.sections.setCurrentRow(sections.index(selected) if selected in sections else 0)
-        self._show_section(self.sections.currentItem().text() if sections else "")
-
-    def _show_section(self, section: str) -> None:
-        content = QWidget()
-        layout = QFormLayout(content)
-        layout.setContentsMargins(12, 10, 12, 12)
-        layout.setSpacing(10)
-        layout.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
-        layout.setRowWrapPolicy(QFormLayout.WrapLongRows)
-        self._error_labels.clear()
-
-        for field in self._visible:
-            if field.section != section:
-                continue
-            body = QWidget()
-            row = QVBoxLayout(body)
-            row.setContentsMargins(0, 0, 0, 0)
-            row.setSpacing(3)
-            editor = self._make_editor(field)
-            editor.setObjectName(f"setting:{field.section}/{field.key}")
-            editor.setAccessibleName(field.label)
-            row.addWidget(editor)
-            unset = f"Inherited value: {field.inherited}" if field.inherited else "Unset in the file" if field.unset else ""
-            metadata = " · ".join(
-                item for item in (field.unit, _ACTIVATION.get(field.activation, ""), unset, field.help) if item
-            )
-            if metadata:
-                row.addWidget(_text_label(metadata, role="muted"))
-            error = self._errors.get(field.identity, "")
-            error_label = _text_label(error, role="danger")
-            error_label.setVisible(bool(error))
-            row.addWidget(error_label)
-            self._error_labels[field.identity] = error_label
-            label = _text_label(field.label)
-            label.setToolTip(f"{field.section} / {field.key}")
-            label.setBuddy(editor)
-            layout.addRow(label, body)
-        if not section:
-            layout.addRow(_text_label("No matching settings.", role="muted"))
-        self.scroll.setWidget(content)
-
-    def _make_editor(self, field: _Field) -> QWidget:
-        value = self._draft.get(field.identity, field.value)
-        if field.kind == "bool":
-            editor = QCheckBox("Enabled" if not field.unset else "Enabled (partial uses default)")
-            state = _BOOL.get(value.strip().casefold())
-            editor.setTristate(field.unset or state is None)
-            editor.setCheckState(Qt.PartiallyChecked if state is None else Qt.Checked if state else Qt.Unchecked)
-            editor.stateChanged.connect(lambda state: self._set_bool(field, state))
-        elif field.kind == "enum":
-            editor = QComboBox()
-            if field.unset:
-                editor.addItem("Unset (use default)", "")
-            for option, label in field.choices:
-                editor.addItem(label, option)
-            index = editor.findData(value)
-            if index < 0:
-                editor.addItem(f"Stored value ({value})" if value else "Stored value (empty)", value)
-                index = editor.count() - 1
-            editor.setCurrentIndex(index)
-            editor.currentIndexChanged.connect(lambda _index: self._set_value(field, str(editor.currentData())))
-        elif field.kind == "json":
-            try:
-                groups = _decode_favorites(value, complete=False)
-            except ValueError:
-                editor = QPlainTextEdit(value)
-                editor.setMaximumHeight(140)
-                editor.textChanged.connect(lambda: self._set_value(field, editor.toPlainText()))
-            else:
-                editor = _FavoritesEditor(groups)
-                editor.changed.connect(lambda text: self._set_value(field, text))
-        elif "\n" in value:
-            editor = QPlainTextEdit(value)
-            editor.setMaximumHeight(95)
-            editor.setReadOnly(field.readonly)
-            editor.textChanged.connect(lambda: self._set_value(field, editor.toPlainText()))
-        else:
-            editor = QLineEdit(value)
-            editor.setReadOnly(field.readonly)
-            if field.unset:
-                editor.setPlaceholderText("Unset (use default)")
-            if field.kind in _NUMBER:
-                editor.setValidator(QRegularExpressionValidator(QRegularExpression(_NUMBER[field.kind]), editor))
-            editor.textChanged.connect(lambda text: self._set_value(field, text))
-        return editor
-
-    def _set_bool(self, field: _Field, state: int) -> None:
-        if state == Qt.PartiallyChecked:
-            if field.unset:
-                self._set_value(field, "")
-            return
-        original = _BOOL.get(field.value.strip().casefold())
-        checked = state == Qt.Checked
-        value = field.value if original is checked else "true" if checked else "false"
-        self._set_value(field, value)
-
-    def _set_value(self, field: _Field, value: str) -> None:
-        same_value = value == field.value
-        if not same_value and field.kind == "json":
-            try:
-                same_value = json.loads(value) == json.loads(field.value)
-            except ValueError:
-                pass
-        if same_value:
-            self._draft.pop(field.identity, None)
-        else:
-            self._draft[field.identity] = value
-        self.changed.emit()
-
-
-class _ApplicationPage(QWidget):
-    changed = pyqtSignal()
-
-    def __init__(self) -> None:
-        super().__init__()
-        layout = QVBoxLayout(self)
-        self._checks = {}
-        for key, spec in SETTINGS_SCHEMA[APPLICATION_SECTION].items():
-            check = QCheckBox(spec.label)
-            check.setToolTip(spec.description)
-            check.toggled.connect(self.changed)
-            layout.addWidget(check)
-            self._checks[key] = check
-        layout.addStretch(1)
-        self._original = {}
-
-    def _values(self) -> dict[str, str]:
-        return {key: "true" if check.isChecked() else "false" for key, check in self._checks.items()}
-
-    @property
-    def changes(self) -> dict[str, str]:
-        return {key: value for key, value in self._values().items() if value != self._original.get(key)}
-
-    def load_settings(self, settings) -> None:
-        valid = True
-        try:
-            values = load_application_settings(settings)
-        except ApplicationSettingsError:
-            values = ApplicationSettings()
-            valid = False
-        for key, check in self._checks.items():
-            with QSignalBlocker(check):
-                check.setChecked(getattr(values, key.lower()))
-        self._original = self._values() if valid else {}
-
-
 class SettingsDialog(QDialog):
-    """Edit the file and Qt preferences in independent save operations."""
+    """Edit, validate and save the entire settings draft as one revision."""
 
     file_saved = pyqtSignal(object, object)
     preferences_saved = pyqtSignal(object)
+    retry_requested = pyqtSignal()
+    revert_requested = pyqtSignal()
 
     def __init__(
-        self,
-        snapshot: SettingsSnapshot,
-        parent=None,
-        *,
-        qt_settings: QSettings | None = None,
-        qt_defaults: Mapping[str, object] | None = None,
-        audio_outputs: Iterable[tuple[str, str]] = (),
-        axis_parameters: QWidget | None = None,
-        flyby_precision: FlybyPrecisionPage | None = None,
-        time_sync: TimeSyncPage | None = None,
+        self, snapshot: SettingsSnapshot, parent=None, *, qt_settings: QSettings | None = None,
+        qt_defaults: Mapping[str, object] | None = None, audio_outputs: Iterable[tuple[str, str]] = (),
+        axis_parameters: QWidget | None = None, flyby_precision: FlybyPrecisionPage | None = None,
+        time_sync: TimeSyncPage | None = None, tracking_active: Callable[[], bool] | None = None,
+        pointing_status: Callable[[], str] | None = None,
+        axis_parameters_factory: Callable[[], QWidget] | None = None,
+        flyby_precision_factory: Callable[[], FlybyPrecisionPage] | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Settings")
-        self.resize(900, 645)
+        self.resize(940, 660)
         self._snapshot = snapshot
-        self._qt = qt_settings if qt_settings is not None else open_qt_preferences()
+        self._is_json = snapshot.path.suffix.casefold() == ".json"
+        self._qt = qt_settings if qt_settings is not None else (None if self._is_json else open_qt_preferences())
         self._qt_defaults = dict(qt_defaults or {})
-        self._audio_outputs = {"__default__": "Default system output"}
-        self._audio_outputs.update(audio_outputs)
-        self._qt_original: dict[str, tuple[bool, object]] = {}
-        self._qt_values: dict[str, str] = {}
-
-        layout = QVBoxLayout(self)
-        path_label = _text_label(str(snapshot.path), role="muted")
-        path_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        layout.addWidget(path_label)
-        self.tabs = QTabWidget()
-        self.file_page = _SettingsPage(include_unset=True)
-        self.preferences_page = _SettingsPage()
-        self.application_page = _ApplicationPage()
+        self._audio_outputs = {"__default__": "Default system output", **dict(audio_outputs)}
+        self._qt_original = {}
+        self._draft: _Draft = {}
+        self._reload_fields: set[_FieldId] = set()
+        self._external_conflict = False
+        self._errors: dict[_FieldId, str] = {}
+        self._fields: dict[_FieldId, _Field] = {}
+        self._editors: dict[_FieldId, QWidget] = {}
+        self._error_labels: dict[_FieldId, QLabel] = {}
+        self._tree_items = {}
+        self._sections = {}
+        self._page_id = "startup"
+        self._saving = False
+        self._tracking_active = tracking_active or (lambda: False)
+        self._pointing_status = pointing_status
+        self._pointing_status_label = None
+        self._status_timer = QTimer(self)
+        self._status_timer.setInterval(500)
+        self._status_timer.timeout.connect(self._refresh_pointing_status)
+        self.apply_on_next_cycle = False
+        self._activation_rows = []
         self.horizon_page = HorizonSettingsPage()
-        self.tabs.addTab(self.file_page, "Configuration file")
-        self.tabs.addTab(self.preferences_page, "Qt preferences")
-        self.tabs.addTab(self.application_page, "Application")
-        self.tabs.addTab(self.horizon_page, "Artificial Horizon")
         self.axis_parameters_page = axis_parameters
-        if self.axis_parameters_page is not None:
-            self.tabs.addTab(self.axis_parameters_page, "Axis Parameters")
         self.flyby_precision_page = flyby_precision
-        if self.flyby_precision_page is not None:
-            self.tabs.addTab(self.flyby_precision_page, "Flyby Precision")
-            self.flyby_precision_page.configure_requested.connect(self._open_flyby_configuration)
+        self._make_axis_parameters = axis_parameters_factory
+        self._make_flyby_precision = flyby_precision_factory
         self.time_sync_page = time_sync
-        if self.time_sync_page is not None:
-            self.tabs.addTab(self.time_sync_page, "Time Sync")
-        layout.addWidget(self.tabs, 1)
+        if flyby_precision is not None:
+            self._bind_flyby_configuration()
+
+        outer = QVBoxLayout(self)
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        outer.addWidget(splitter, 1)
+        navigation = QWidget()
+        navigation.setMinimumWidth(190)
+        left = QVBoxLayout(navigation)
+        left.setContentsMargins(0, 0, 0, 0)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Search settings…")
+        self.search.setAccessibleName("Search settings")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self._rebuild_navigation)
+        self.search.returnPressed.connect(self._open_first_match)
+        QShortcut(QKeySequence.Find, self, activated=self.search.setFocus)
+        self.tree = QTreeWidget()
+        self.tree.setHeaderHidden(True)
+        self.tree.setAccessibleName("Settings categories and search results")
+        self.tree.currentItemChanged.connect(self._navigate)
+        self.tree.itemClicked.connect(self._expand_category)
+        left.addWidget(self.search)
+        left.addWidget(self.tree, 1)
+        splitter.addWidget(navigation)
+
+        right = QWidget()
+        layout = QVBoxLayout(right)
+        layout.setContentsMargins(5, 0, 0, 0)
+        self._breadcrumb = _text_label(role="muted")
+        self._title = _text_label()
+        font = self._title.font()
+        font.setBold(True)
+        font.setPointSizeF(max(13, font.pointSizeF() + 3))
+        self._title.setFont(font)
+        self._description = _text_label(role="muted")
+        for label in (self._breadcrumb, self._title, self._description):
+            layout.addWidget(label)
+        self._pages = QStackedWidget()
+        self._form_scroll = self._scroll()
+        self._pages.addWidget(self._form_scroll)
+        self._containers = {}
+        for name, widget in (
+            ("horizon", self.horizon_page), ("axis_readback", self.axis_parameters_page),
+            ("time", self.time_sync_page),
+        ):
+            if widget is not None:
+                self._add_specialized(name, widget)
+        layout.addWidget(self._pages, 1)
+        splitter.addWidget(right)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([255, 660])
         self.status = _text_label()
         self.status.setAccessibleName("Settings status")
-        layout.addWidget(self.status)
-        buttons = QDialogButtonBox(QDialogButtonBox.Apply | QDialogButtonBox.Cancel)
+        outer.addWidget(self.status)
+        self._pending_button = QPushButton("Application status…")
+        self._pending_button.clicked.connect(self._show_activation_details)
+        self._pending_button.hide()
+        self._reset_page_button = QPushButton("Reset page")
+        self._reset_page_button.clicked.connect(self._reset_page)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel | QDialogButtonBox.Apply)
         self.apply_button = buttons.button(QDialogButtonBox.Apply)
         self.apply_button.clicked.connect(self._apply_current)
+        buttons.accepted.connect(self._apply_and_close)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
-
-        self._validation = QTimer(self)
-        self._validation.setSingleShot(True)
-        self._validation.setInterval(160)
-        self._validation.timeout.connect(self._check_current)
-        self.file_page.changed.connect(self._draft_changed)
-        self.preferences_page.changed.connect(self._draft_changed)
-        self.application_page.changed.connect(self._draft_changed)
-        self.horizon_page.changed.connect(self._draft_changed)
+        footer = QHBoxLayout()
+        footer.addWidget(self._reset_page_button)
+        footer.addWidget(self._pending_button)
+        footer.addStretch(1)
+        footer.addWidget(buttons)
+        outer.addLayout(footer)
+        self.horizon_page.changed.connect(self._check_current)
         if self.time_sync_page is not None:
-            self.time_sync_page.changed.connect(self._draft_changed)
-            self.time_sync_page.load_settings(self._snapshot.settings)
-        self.tabs.currentChanged.connect(self._check_current)
-        self._load_file_page()
-        self._load_preferences_page()
-        self.application_page.load_settings(self._snapshot.settings)
-        self.horizon_page.load_settings(self._snapshot.settings)
+            self.time_sync_page.changed.connect(self._check_current)
+        self._load_specialized()
+        self._load_fields()
+        self.open_page("startup")
         self._check_current()
 
-    def _load_file_page(self) -> None:
-        raw = self._snapshot.raw_settings
-        fields = [
-            _file_field(section, key, value, get_setting_spec(section, key))
-            for section, values in raw.items()
-            if section.casefold() != "powermeter"
-            for key, value in values.items()
-            if section.upper() != HORIZON_SECTION or key.upper() not in SETTINGS_SCHEMA[HORIZON_SECTION]
-            if section.upper() not in {APPLICATION_SECTION, LEGACY_APPLICATION_SECTION}
-            or key.upper() not in APPLICATION_SETTING_KEYS
-        ]
-        sections = {section.upper(): section for section in raw}
-        for canonical_section, specs in SETTINGS_SCHEMA.items():
-            if canonical_section in {HORIZON_SECTION, APPLICATION_SECTION}:
-                continue
-            section = sections.get(canonical_section, canonical_section)
-            written = {key.upper() for key in raw.get(section, {})}
-            inherited = self._snapshot.settings.get(section, {})
-            legacy = _LEGACY_FIELDS.get(canonical_section, ())
-            fields.extend(
-                _file_field(section, key, "", spec, unset=True, inherited=str(inherited.get(key.lower(), "")))
-                for key, spec in specs.items() if key not in written and key not in legacy
-            )
-        self.file_page.load_fields(fields)
+    @staticmethod
+    def _scroll() -> QScrollArea:
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        return area
 
-    def _load_preferences_page(self) -> None:
+    def _add_specialized(self, name: str, widget: QWidget) -> None:
+        area = self._scroll()
+        area.setWidget(widget)
+        self._pages.addWidget(area)
+        self._containers[name] = area
+
+    def _bind_flyby_configuration(self) -> None:
+        self.flyby_precision_page.configure_requested.connect(
+            lambda: self.open_page("flyby_precision", (PRECISION_SECTION, "TARGET"))
+        )
+
+    @staticmethod
+    def _identity(section: str, key: str) -> _FieldId:
+        return section.upper(), key.upper()
+
+    @staticmethod
+    def _text_value(value) -> str:
+        if isinstance(value, (dict, list)):
+            return json.dumps(value, ensure_ascii=False)
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        return "" if value is None else str(value)
+
+    def _load_specialized(self, *, preserve_draft: bool = False) -> None:
+        if not preserve_draft or not self.horizon_page.changes:
+            self.horizon_page.load_settings(self._snapshot.settings)
+        if self.time_sync_page is not None and (not preserve_draft or not self.time_sync_page.changes):
+            self.time_sync_page.load_settings(self._snapshot.settings)
+
+    def _load_fields(self) -> None:
+        runtime = {section.upper(): values for section, values in self._snapshot.settings.items()}
+        explicit = {
+            self._identity(section, key): self._text_value(value)
+            for section, values in self._snapshot.raw_settings.items() for key, value in values.items()
+            if section.casefold() != "powermeter"
+        }
+        try:
+            app = load_application_settings(self._snapshot.settings)
+        except ApplicationSettingsError:
+            app = ApplicationSettings()
+        fields = {}
+        for section, specs in SETTINGS_SCHEMA.items():
+            for key, spec in specs.items():
+                identity = section, key
+                value = runtime.get(section, {}).get(key.lower())
+                if section == APPLICATION_SECTION:
+                    value = getattr(app, key.lower())
+                elif identity == ("SCAN", "SETTLE_TIMEOUT_MARGIN_S"):
+                    value = scan_settle_timeout_margin_s(self._snapshot.settings)
+                elif section == "POINTING_SERVER":
+                    value = getattr(pointing_server_settings(self._snapshot.settings), key.lower())
+                elif section == "ANTENNA":
+                    value = motion_setting_value(runtime.get(section, {}), key.lower())
+                elif section == "SDR" and value is None:
+                    value = DISPLAY_DEFAULTS.get(key.lower())
+                fields[identity] = _file_field(section, key, explicit.get(identity, self._text_value(value)), spec,
+                                               unset=identity not in explicit)
+        for identity, value in explicit.items():
+            if identity not in fields and identity not in _PREFERENCE_KEYS and not (
+                identity[0] == LEGACY_APPLICATION_SECTION and identity[1] in APPLICATION_SETTING_KEYS
+            ):
+                field = _file_field(*identity, value, get_setting_spec(*identity))
+                if self._is_json and not isinstance(runtime.get(identity[0], {}).get(identity[1].lower()), (str, type(None))):
+                    field = replace(field, kind="native_json", help="Enter a JSON value for this extension.")
+                fields[identity] = field
+        for identity in self._draft:
+            if identity not in fields and identity[0] == "TLE_GROUPS":
+                fields[identity] = _file_field(*identity, "", get_setting_spec(*identity), unset=True)
+        fields.update(self._preference_fields(explicit))
+        self._fields = fields
+        self._rebuild_navigation()
+
+    def _preference_fields(self, explicit) -> dict[_FieldId, _Field]:
         defaults = {
             _FAVORITES: {}, _AUDIO_ID: "__default__", _AUDIO_LABEL: "", _AUTO_SCALE: True,
             _Y_MIN: -120.0, _Y_MAX: -20.0, **self._qt_defaults,
         }
-        for key in (_FAVORITES, _AUDIO_ID, _AUDIO_LABEL, _AUTO_SCALE, _Y_MIN, _Y_MAX):
-            present = self._qt.contains(key)
-            raw = self._qt.value(key) if present else defaults[key]
-            self._qt_original[key] = (present, raw)
-            self._qt_values[key] = json.dumps(raw, ensure_ascii=False, indent=2) if isinstance(raw, dict) else str(raw)
-        values = self._qt_values
-        audio_id = values[_AUDIO_ID]
-        audio_outputs = tuple(self._audio_outputs.items())
-        if audio_id not in self._audio_outputs:
-            saved_label = values[_AUDIO_LABEL] or ("No audio output" if audio_id == "__none__" else "")
-            if saved_label:
-                audio_outputs += ((audio_id, f"{saved_label} (stored)"),)
-        self.preferences_page.load_fields((
-            _Field("Favorites", _FAVORITES, values[_FAVORITES], "Favorite targets", "json",
-                   "Groups include Artificial Satellite, Star, Radio Source, Spacecraft and Reference."),
-            _Field("Noise Monitor", _AUDIO_ID, audio_id, "Audio output", "enum",
-                   choices=audio_outputs),
-            _Field("Noise Monitor", _AUDIO_LABEL, values[_AUDIO_LABEL], "Stored output label", readonly=True),
-            _Field("Noise Monitor", _AUTO_SCALE, values[_AUTO_SCALE], "Automatic vertical scale", "bool"),
-            _Field("Noise Monitor", _Y_MIN, values[_Y_MIN], "Manual scale minimum", "float", unit="dB"),
-            _Field("Noise Monitor", _Y_MAX, values[_Y_MAX], "Manual scale maximum", "float", unit="dB"),
-        ))
+        values = {}
+        present = {}
+        for name, identity in _JSON_PREFERENCES.items():
+            if self._is_json:
+                identity = self._identity(*identity)
+                present[name] = identity in explicit
+                values[name] = explicit.get(identity, self._text_value(defaults[name]))
+            else:
+                present[name] = self._qt.contains(name)
+                raw = self._qt.value(name) if present[name] else defaults[name]
+                self._qt_original[name] = present[name], raw
+                values[name] = self._text_value(raw)
+        outputs = tuple(self._audio_outputs.items())
+        if values[_AUDIO_ID] not in self._audio_outputs and values[_AUDIO_LABEL]:
+            outputs += ((values[_AUDIO_ID], f"{values[_AUDIO_LABEL]} (stored)"),)
+        definitions = {
+            _FAVORITES: ("Favorite targets", "json", (), ""),
+            _AUDIO_ID: ("Audio output", "enum", outputs, ""),
+            _AUDIO_LABEL: ("Stored output label", "text", (), ""),
+            _AUTO_SCALE: ("Automatic vertical scale", "bool", (), ""),
+            _Y_MIN: ("Manual scale minimum", "float", (), "dB"),
+            _Y_MAX: ("Manual scale maximum", "float", (), "dB"),
+        }
+        return {
+            self._identity(section, key): _Field(
+                section, key, values[name], label, kind, unit=unit, choices=choices,
+                readonly=name == _AUDIO_LABEL, unset=not present[name], activation="On Apply",
+            )
+            for name, (section, key) in _JSON_PREFERENCES.items()
+            for label, kind, choices, unit in (definitions[name],)
+        }
 
-    def _draft_changed(self) -> None:
-        self.apply_button.setEnabled(bool(getattr(self.tabs.currentWidget(), "changes", None)))
-        self._validation.start()
+    def _matching_fields(self) -> list[tuple[_FieldId, _Field]]:
+        terms = self.search.text().strip().casefold().split()
+        return [(identity, field) for identity, field in self._fields.items()
+                if terms and all(word in field.search_text for word in terms)]
 
-    def _file_changes(self) -> dict[str, dict[str, str]]:
-        changes: dict[str, dict[str, str]] = {}
-        for (section, key), value in self.file_page.changes.items():
-            changes.setdefault(section, {})[key] = value
+    def _rebuild_navigation(self) -> None:
+        query = self.search.text().strip().casefold()
+        matches = self._matching_fields()
+        with QSignalBlocker(self.tree):
+            self.tree.clear()
+            self._tree_items.clear()
+            for category, pages in PAGES:
+                root = QTreeWidgetItem([category])
+                for page in pages:
+                    fields = [(identity, field) for identity, field in matches if self._route(identity) == page.name]
+                    if page.name == "extensions" and not any(
+                        self._route(identity) == "extensions" for identity in self._fields
+                    ):
+                        continue
+                    if query and not fields and query not in f"{category} {page.title}".casefold():
+                        continue
+                    item = QTreeWidgetItem(root, [page.title])
+                    item.setData(0, Qt.UserRole, page.name)
+                    self._tree_items[page.name] = item
+                    for identity, field in fields:
+                        match = QTreeWidgetItem(item, [field.label])
+                        match.setData(0, Qt.UserRole, page.name)
+                        match.setData(0, Qt.UserRole + 1, identity)
+                        match.setToolTip(0, f"{identity[0]}.{identity[1]}")
+                if root.childCount():
+                    self.tree.addTopLevelItem(root)
+                    root.setExpanded(bool(query) or any(
+                        root.child(index).data(0, Qt.UserRole) == self._page_id for index in range(root.childCount())
+                    ))
+            if query:
+                self.tree.expandAll()
+            if self._page_id in self._tree_items:
+                self.tree.setCurrentItem(self._tree_items[self._page_id])
+
+    @staticmethod
+    def _route(identity: _FieldId) -> str:
+        if get_setting_spec(*identity) is None and identity not in _PREFERENCE_KEYS:
+            return "extensions"
+        return page_for(*identity)
+
+    def _open_first_match(self) -> None:
+        matches = self._matching_fields()
+        if matches:
+            identity = matches[0][0]
+            self.open_page(self._route(identity), identity)
+        elif self._tree_items:
+            self.open_page(next(iter(self._tree_items)))
+
+    def _navigate(self, item, _previous) -> None:
+        if item is not None:
+            page_id = item.data(0, Qt.UserRole)
+            if page_id:
+                self._show_page(page_id)
+                self._focus_field(item.data(0, Qt.UserRole + 1))
+
+    def _expand_category(self, item, _column) -> None:
+        if item.parent() is None:
+            item.setExpanded(True)
+
+    def open_page(self, page_id: str, field_id: _FieldId | str | None = None) -> None:
+        """Open a stable route and optionally focus its editor."""
+        if page_id not in PAGE_BY_ID:
+            raise ValueError(f"Unknown settings page {page_id!r}.")
+        if page_id not in self._tree_items:
+            self.search.clear()
+        item = self._tree_items.get(page_id)
+        if item is not None:
+            with QSignalBlocker(self.tree):
+                item.parent().setExpanded(True)
+                self.tree.setCurrentItem(item)
+                self.tree.scrollToItem(item)
+        self._show_page(page_id)
+        if isinstance(field_id, str):
+            separator = "/" if "/" in field_id else "."
+            section, found, key = field_id.partition(separator)
+            field_id = (section, key) if found else next(
+                (identity for identity in self._fields if identity[1] == field_id.upper()
+                 and self._route(identity) == page_id), None,
+            )
+        self._focus_field(field_id)
+
+    def _focus_field(self, field_id) -> None:
+        if field_id is None:
+            return
+        identity = self._identity(*field_id)
+        editor = self._editors.get(identity)
+        if editor is None:
+            if self._page_id == "horizon":
+                editor = (self.horizon_page.enabled if identity[1] == "ENABLED" else self.horizon_page.points)
+            elif self._page_id.startswith("time_") and self.time_sync_page is not None:
+                editor = self.time_sync_page.setting_editor(identity[1])
+            if editor is not None:
+                editor.setFocus(Qt.OtherFocusReason)
+            return
+        toggle = self._sections.get((self._page_id, group_for(*identity)))
+        if toggle is not None:
+            toggle.setChecked(True)
+        editor.setFocus(Qt.OtherFocusReason)
+        self._form_scroll.ensureWidgetVisible(editor, 12, 14)
+
+    def _show_page(self, page_id: str) -> None:
+        self._page_id = page_id
+        self._status_timer.stop()
+        self._pointing_status_label = None
+        category, page = PAGE_BY_ID[page_id]
+        self._breadcrumb.setText(category)
+        self._title.setText(page.title)
+        self._description.setText(page.description)
+        self._editors.clear()
+        self._error_labels.clear()
+        self._sections.clear()
+        if page_id == "axis_readback" and self.axis_parameters_page is None and self._make_axis_parameters is not None:
+            self.axis_parameters_page = self._make_axis_parameters()
+            self._add_specialized(page_id, self.axis_parameters_page)
+        if page_id == "flyby_precision" and self.flyby_precision_page is None and self._make_flyby_precision is not None:
+            self.flyby_precision_page = self._make_flyby_precision()
+            self._bind_flyby_configuration()
+        route = "time" if page_id.startswith("time_") else page_id
+        self._reset_page_button.setEnabled(self._is_json and page_id not in {"stars", "axis_readback"})
+        if route in self._containers:
+            self._pages.setCurrentWidget(self._containers[route])
+            if route == "time":
+                self.time_sync_page.select_settings_section(servers=page_id == "time_servers")
+            return
+        self._build_form(page_id)
+        self._pages.setCurrentWidget(self._form_scroll)
+
+    def _build_form(self, page_id: str) -> None:
+        old = self._form_scroll.takeWidget()
+        if old is not None:
+            if self.flyby_precision_page is not None and self.flyby_precision_page.parent() is old:
+                self.flyby_precision_page.hide()
+                self.flyby_precision_page.setParent(self)
+            old.deleteLater()
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(9, 8, 9, 10)
+        if page_id == "startup":
+            path = _text_label(str(self._snapshot.path), role="muted")
+            path.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            layout.addWidget(path)
+            row = QHBoxLayout()
+            folder = QPushButton("Open settings folder")
+            folder.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._snapshot.path.parent))))
+            reload_button = QPushButton("Reload from disk")
+            reload_button.clicked.connect(self._reload_from_disk)
+            row.addWidget(folder)
+            row.addWidget(reload_button)
+            if self._snapshot.migration_notices:
+                migration = QPushButton("Migration details…")
+                migration.clicked.connect(self._show_migration_notices)
+                row.addWidget(migration)
+            row.addStretch(1)
+            layout.addLayout(row)
+        fields = {identity: field for identity, field in self._fields.items() if self._route(identity) == page_id}
+        if page_id == "speeds":
+            self._add_axis_matrix(layout, fields, "Controller speeds", SPEED_MATRIX, "controller units")
+            self._add_axis_matrix(layout, fields, "Thresholds and tolerances", TOLERANCE_MATRIX, "°")
+        elif page_id == "references":
+            self._add_reference_matrix(layout, fields)
+        groups: dict[str, list[_Field]] = {}
+        for identity, field in fields.items():
+            groups.setdefault(group_for(*identity), []).append(field)
+        for group, entries in groups.items():
+            self._add_group(layout, page_id, group, entries)
+        if page_id == "tle":
+            add = QPushButton("Add catalog group…")
+            add.clicked.connect(self._add_tle_group)
+            layout.addWidget(add, alignment=Qt.AlignLeft)
+        if page_id == "flyby_precision" and self.flyby_precision_page is not None:
+            layout.addWidget(self.flyby_precision_page, 1)
+            self.flyby_precision_page.show()
+        if page_id == "stars":
+            layout.addWidget(_text_label("Catalog: Hipparcos\nSource: bundled data"))
+        if page_id == "pointing_server" and self._pointing_status is not None:
+            layout.addWidget(self._group_heading("Listener status"))
+            self._pointing_status_label = _text_label()
+            self._pointing_status_label.setAccessibleName("Pointing server listener status")
+            layout.addWidget(self._pointing_status_label)
+            self._refresh_pointing_status()
+            self._status_timer.start()
+        layout.addStretch(1)
+        self._form_scroll.setWidget(content)
+
+    def _refresh_pointing_status(self) -> None:
+        if self._pointing_status_label is not None:
+            self._pointing_status_label.setText(self._pointing_status())
+
+    def _show_migration_notices(self) -> None:
+        message = QMessageBox(QMessageBox.Information, "Settings migration",
+                              "Review preserved legacy values and conversion notes.", parent=self)
+        message.setDetailedText("\n\n".join(self._snapshot.migration_notices))
+        message.exec()
+
+    def _add_group(self, layout, page_id: str, group: str, fields: list[_Field]) -> None:
+        body = QWidget()
+        form = QFormLayout(body)
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        for field in fields:
+            label = _text_label(field.label)
+            box = self._field_box(field)
+            label.setBuddy(self._editors[self._identity(*field.identity)])
+            form.addRow(label, box)
+        if page_id == "axis_driver" and group != "Serial link and devices":
+            toggle = QToolButton()
+            toggle.setText(group)
+            toggle.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+            toggle.setArrowType(Qt.RightArrow)
+            toggle.setCheckable(True)
+            toggle.toggled.connect(body.setVisible)
+            toggle.toggled.connect(lambda shown: toggle.setArrowType(Qt.DownArrow if shown else Qt.RightArrow))
+            layout.addWidget(toggle)
+            body.hide()
+            self._sections[(page_id, group)] = toggle
+        else:
+            layout.addWidget(self._group_heading(group))
+        layout.addWidget(body)
+
+    @staticmethod
+    def _group_heading(title: str) -> QLabel:
+        label = _text_label(title)
+        label.setAutoFillBackground(True)
+        label.setMargin(5)
+        font = label.font()
+        font.setBold(True)
+        label.setFont(font)
+        return label
+
+    def _add_axis_matrix(self, layout, fields, title, rows, unit) -> None:
+        layout.addWidget(self._group_heading(f"{title} ({unit})"))
+        grid = QGridLayout()
+        for column, heading in enumerate(("Setting", "Azimuth", "Elevation")):
+            grid.addWidget(self._group_heading(heading), 0, column)
+        grid.setColumnMinimumWidth(0, 150)
+        for row, (text, azimuth, elevation) in enumerate(rows, 1):
+            grid.addWidget(_text_label(text), row, 0)
+            for column, key in enumerate((azimuth, elevation), 1):
+                field = fields.pop(("ANTENNA", key))
+                grid.addWidget(self._field_box(field, compact=True), row, column)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(2, 1)
+        layout.addLayout(grid)
+
+    def _add_reference_matrix(self, layout, fields) -> None:
+        layout.addWidget(self._group_heading("Fixed pointing references"))
+        grid = QGridLayout()
+        for column, heading in enumerate(("#", "Name", "Description", "Azimuth (°)", "Elevation (°)")):
+            grid.addWidget(self._group_heading(heading), 0, column)
+        for slot in range(1, 10):
+            grid.addWidget(_text_label(str(slot)), slot, 0)
+            for column, key in enumerate(("NAME", "DESCRIPTION", "AZIMUTH", "ELEVATION"), 1):
+                field = fields.pop(("REFERENCES", f"REFERENCE_{slot}_{key}"))
+                box = self._field_box(field, compact=True)
+                self._editors[self._identity(*field.identity)].setMinimumWidth(35)
+                grid.addWidget(box, slot, column)
+        for column in (1, 2, 3, 4):
+            grid.setColumnStretch(column, 1)
+        layout.addLayout(grid)
+
+    def _field_box(self, field: _Field, *, compact: bool = False) -> QWidget:
+        identity = self._identity(*field.identity)
+        body = QWidget()
+        column = QVBoxLayout(body)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(3)
+        row = QHBoxLayout()
+        editor = self._make_editor(field)
+        editor.setObjectName(f"setting:{identity[0]}/{identity[1]}")
+        editor.setAccessibleName(field.label)
+        self._editors[identity] = editor
+        metadata = " · ".join(item for item in (
+            f"{identity[0]}.{identity[1]}", field.unit, field.activation,
+            "Uses default" if field.unset else "Saved override", field.help,
+        ) if item)
+        editor.setToolTip(metadata)
+        row.addWidget(editor, 1)
+        if field.unit and not compact:
+            row.addWidget(_text_label(field.unit, role="muted"))
+        if not field.readonly and self._is_json:
+            reset = QToolButton()
+            reset.setText("↶")
+            reset.setToolTip("Reset to default")
+            reset.setAccessibleName(f"Reset {field.label} to default")
+            reset.clicked.connect(lambda: self._reset_fields((identity,)))
+            row.addWidget(reset)
+        column.addLayout(row)
+        if not compact and field.unset:
+            column.addWidget(_text_label("Inherited" if field.value else "Uses default", role="muted"))
+        error = _text_label(self._errors.get(identity, ""), role="danger")
+        error.setVisible(bool(error.text()))
+        self._error_labels[identity] = error
+        column.addWidget(error)
+        return body
+
+    def _make_editor(self, field: _Field) -> QWidget:
+        identity = self._identity(*field.identity)
+        value = self._draft.get(identity, field.value)
+        if value is None:
+            try:
+                cleared = preview_settings_batch(self._snapshot, {identity[0]: {identity[1]: None}})
+                section, key = identity[0], identity[1].lower()
+                value = cleared.settings.get(section, {}).get(key)
+                if section == "ANTENNA":
+                    value = motion_setting_value(cleared.settings.get(section, {}), key)
+                elif section == "APPLICATION":
+                    value = getattr(load_application_settings(cleared.settings), key)
+                elif section == "POINTING_SERVER":
+                    value = getattr(pointing_server_settings(cleared.settings), key)
+                elif identity == ("SCAN", "SETTLE_TIMEOUT_MARGIN_S"):
+                    value = scan_settle_timeout_margin_s(cleared.settings)
+                elif _PREFERENCE_KEYS.get(identity) == _FAVORITES:
+                    value = self._qt_defaults.get(_FAVORITES, {})
+                value = self._text_value(value)
+            except (IniError, ValueError):
+                value = ""
+        return make_editor(field, value, lambda text: self._set_value(field, text))
+
+    def _set_value(self, field: _Field, value: str) -> None:
+        identity = self._identity(*field.identity)
+        original = field.value
+        same = value == original
+        if field.kind == "bool":
+            same = _BOOL.get(value.casefold(), value) == _BOOL.get(original.casefold(), original)
+        elif field.kind in {"json", "native_json"}:
+            try:
+                same = json.loads(value) == json.loads(original)
+            except ValueError:
+                pass
+        if same:
+            self._draft.pop(identity, None)
+        else:
+            self._draft[identity] = value
+        self._check_current()
+
+    def _add_tle_group(self) -> None:
+        name, confirmed = QInputDialog.getText(self, "Add catalog group", "Group ID")
+        key = name.strip().upper()
+        if not confirmed:
+            return
+        if not key or not all(character.isalnum() or character in "_-" for character in key):
+            self.status.setText("Use letters, digits, hyphens or underscores for a catalog group ID.")
+        elif ("TLE_GROUPS", key) in self._fields:
+            self._focus_field(("TLE_GROUPS", key))
+        else:
+            self._draft["TLE_GROUPS", key] = ""
+            self._load_fields()
+            self.open_page("tle", ("TLE_GROUPS", key))
+            self._check_current()
+
+    def _reset_page(self) -> None:
+        self._reset_fields(identity for identity in self._fields if self._route(identity) == self._page_id)
+
+    def _reset_fields(self, identities: Iterable[_FieldId]) -> None:
+        if not self._is_json:
+            return
+        identities = set(identities)
+        if ("NOISE_MONITOR", "AUDIO_DEVICE_ID") in identities:
+            identities.add(("NOISE_MONITOR", "AUDIO_DEVICE_LABEL"))
+        for identity in identities:
+            if self._fields[identity].unset:
+                self._draft.pop(identity, None)
+            else:
+                self._draft[identity] = None
+        if self._page_id in {"horizon", "time_schedule", "time_servers"}:
+            reset_only = {}
+            for (section, key), value in self._draft.items():
+                if value is None and section in {HORIZON_SECTION, TIME_SYNC_SECTION}:
+                    reset_only.setdefault(section, {})[key] = value
+            if self.time_sync_page is not None and self._page_id.startswith("time_"):
+                preserved = {key: value for key, value in self.time_sync_page.changes.items()
+                             if self._identity(TIME_SYNC_SECTION, key) not in identities}
+                reset_only.setdefault(TIME_SYNC_SECTION, {}).update(preserved)
+            preview = preview_settings_batch(self._snapshot, reset_only)
+            if self._page_id == "horizon":
+                self.horizon_page.load_settings(preview.settings)
+            elif self.time_sync_page is not None:
+                self.time_sync_page.reset_setting_fields(preview.settings, {key for _, key in identities})
+        self._show_page(self._page_id)
+        self._check_current()
+
+    def _file_changes(self) -> dict[str, dict[str, object]]:
+        changes: dict[str, dict[str, object]] = {}
+        for (section, key), value in self._draft.items():
+            if (section, key) not in _PREFERENCE_KEYS:
+                changes.setdefault(section, {})[key] = value
+        for section, values in self.horizon_page.prepared_changes().items():
+            changes.setdefault(section, {}).update(values)
+        if self.time_sync_page is not None and self.time_sync_page.changes:
+            changes.setdefault(TIME_SYNC_SECTION, {}).update(self.time_sync_page.changes)
         return changes
 
-    def _file_errors(self, changes: dict[str, dict[str, str]]) -> dict[tuple[str, str], str]:
-        if not changes:
-            return {}
-        candidate = preview_settings_batch(self._snapshot, changes)
-        fields = ((section, key) for section, values in changes.items() for key in values)
-        return validate_settings(candidate.settings, fields)
-
-    def _qt_changes(self) -> tuple[dict[str, object], dict[tuple[str, str], str]]:
-        draft = self.preferences_page.changes
+    def _preference_changes(self) -> tuple[dict[str, object], dict[_FieldId, str]]:
         changes: dict[str, object] = {}
         errors = {}
-        for identity, value in draft.items():
-            _section, key = identity
-            if key == _FAVORITES:
+        for identity, value in self._draft.items():
+            key = _PREFERENCE_KEYS.get(identity)
+            if key is None:
+                continue
+            if value is None:
+                changes[key] = value
+            elif key == _FAVORITES:
                 try:
-                    _decode_favorites(value)
+                    changes[key] = _decode_favorites(value)
                 except ValueError as exc:
                     errors[identity] = str(exc)
-                changes[key] = value
             elif key in (_Y_MIN, _Y_MAX):
                 try:
                     numeric = float(value)
@@ -590,116 +800,268 @@ class SettingsDialog(QDialog):
                 if value in self._audio_outputs:
                     changes[_AUDIO_LABEL] = self._audio_outputs[value]
         if (_Y_MIN in changes or _Y_MAX in changes) and not errors:
+            low, high = (self._identity(*_JSON_PREFERENCES[key]) for key in (_Y_MIN, _Y_MAX))
+            saved_min = changes.get(_Y_MIN, self._fields[low].value)
+            saved_max = changes.get(_Y_MAX, self._fields[high].value)
             try:
-                minimum = float(changes.get(_Y_MIN, self._qt_values[_Y_MIN]))
-                maximum = float(changes.get(_Y_MAX, self._qt_values[_Y_MAX]))
+                minimum = -120.0 if saved_min is None else float(saved_min)
+                maximum = -20.0 if saved_max is None else float(saved_max)
             except ValueError:
                 minimum = maximum = math.nan
             if not minimum < maximum:
-                for field in (_Y_MIN, _Y_MAX):
-                    errors[("Noise Monitor", field)] = "The minimum must be less than the maximum."
+                for field in (low, high):
+                    errors[field] = "The minimum must be less than the maximum."
         return changes, errors
 
-    def _open_flyby_configuration(self) -> None:
-        self.tabs.setCurrentWidget(self.file_page)
-        self.file_page.show_unset.setChecked(True)
-        self.file_page.search.setText(PRECISION_SECTION)
+    def _batch(self) -> tuple[dict[str, dict[str, object]], dict[str, object], dict[_FieldId, str]]:
+        preferences, errors = self._preference_changes()
+        if self.horizon_page.changes:
+            errors.update(self.horizon_page.validation_errors())
+        if self.time_sync_page is not None and self.time_sync_page.changes:
+            errors.update(self.time_sync_page.validation_errors())
+        if errors:
+            return {}, preferences, errors
+        changes = self._file_changes()
+        for identity, field in self._fields.items():
+            if field.kind == "native_json" and (value := self._draft.get(identity)) is not None:
+                try:
+                    parsed = json.loads(value)
+                    if parsed is None:
+                        raise ValueError("Use Reset to remove the extension value.")
+                    json.dumps(parsed, allow_nan=False)
+                    changes[identity[0]][identity[1]] = parsed
+                except ValueError as exc:
+                    errors[identity] = str(exc)
+        if self._is_json:
+            for name, value in preferences.items():
+                section, key = _JSON_PREFERENCES[name]
+                changes.setdefault(section, {})[key] = value
+        if changes:
+            candidate = {section.upper(): dict(values) for section, values in self._snapshot.settings.items()}
+            for section, values in changes.items():
+                options = candidate.setdefault(section.upper(), {})
+                for key, value in values.items():
+                    if value is None:
+                        options.pop(key.lower(), None)
+                    else:
+                        options[key.lower()] = value
+            keys = (self._identity(section, key) for section, values in changes.items() for key in values)
+            errors.update(validate_settings(candidate, keys))
+        return changes, preferences, errors
 
     def _check_current(self) -> bool:
-        page = self.tabs.currentWidget()
-        self._validation.stop()
-        if page is self.axis_parameters_page or page is self.flyby_precision_page:
-            self.status.clear()
-            self.apply_button.setEnabled(False)
-            return False
+        if self._saving:
+            return True
         try:
-            if page is self.file_page:
-                errors = self._file_errors(self._file_changes())
-                original_spelling = {
-                    (section.upper(), key.upper()): (section, key)
-                    for section, values in self._snapshot.raw_settings.items() for key in values
-                }
-                original_spelling.update({(section.upper(), key.upper()): (section, key) for section, key in page.changes})
-                errors = {original_spelling.get(key, key): error for key, error in errors.items()}
-            elif page is self.horizon_page:
-                errors = page.validation_errors()
-            elif page is self.application_page:
-                errors = self._file_errors({APPLICATION_SECTION: page.changes}) if page.changes else {}
-            elif page is self.time_sync_page:
-                errors = page.validation_errors()
-                if not errors and page.changes:
-                    errors = self._file_errors({TIME_SYNC_SECTION: page.changes})
-            else:
-                _, errors = self._qt_changes()
+            changes, preferences, errors = self._batch()
         except (IniError, OSError, ValueError) as exc:
             self.status.setText(str(exc))
             self.apply_button.setEnabled(False)
             return False
-        if page not in (self.horizon_page, self.time_sync_page, self.application_page):
-            page.set_errors(errors)
-        self.apply_button.setEnabled(bool(page.changes) and not errors)
-        if errors:
-            (section, key), error = next(iter(errors.items()))
-            self.status.setText(f"{section} / {key} · {error}")
+        self._errors = {self._identity(*key): message for key, message in errors.items()}
+        for key, label in self._error_labels.items():
+            message = self._errors.get(key, "")
+            label.setText(message)
+            label.setVisible(bool(message))
+        pending = bool(changes or preferences or self._reload_fields or self._draft or errors)
+        self.apply_button.setEnabled(pending)
+        if self._errors:
+            (section, key), message = next(iter(self._errors.items()))
+            self.status.setText(f"{section} / {key} · {message}")
+        elif self._external_conflict:
+            self.status.setText("Settings changed outside this draft. Reload to review the differences.")
+        elif pending:
+            self.status.setText("Unsaved changes" if not self._reload_fields else "Review disk changes, then Apply to activate them.")
         else:
-            self.status.setText("Unsaved changes in this tab." if page.changes else "")
+            self.status.clear()
         return not errors
 
-    def _apply_current(self) -> None:
-        if not self._check_current():
+    @staticmethod
+    def _effective_map(snapshot: SettingsSnapshot) -> dict[_FieldId, object]:
+        return {(section.upper(), key.upper()): value
+                for section, values in snapshot.settings.items() for key, value in values.items()}
+
+    def _changed_keys(self, latest: SettingsSnapshot) -> set[_FieldId]:
+        before = self._effective_map(self._snapshot)
+        after = self._effective_map(latest)
+        missing = object()
+        return {key for key in before.keys() | after.keys() if before.get(key, missing) != after.get(key, missing)}
+
+    def _adopt_snapshot(self, latest: SettingsSnapshot) -> None:
+        focused = QApplication.focusWidget()
+        identity = next((key for key, editor in self._editors.items() if editor is focused), None)
+        cursor = focused.cursorPosition() if identity is not None and isinstance(focused, QLineEdit) else None
+        self._snapshot = latest
+        self._external_conflict = False
+        self._load_specialized(preserve_draft=True)
+        self._load_fields()
+        self._show_page(self._page_id)
+        self._check_current()
+        self._focus_field(identity)
+        if cursor is not None and isinstance(editor := self._editors.get(identity), QLineEdit):
+            editor.setCursorPosition(min(cursor, len(editor.text())))
+
+    def profile_updated(self, snapshot: SettingsSnapshot) -> None:
+        """Refresh intact fields when a direct control saves a new revision."""
+        if self._saving or snapshot.path != self._snapshot.path:
             return
         try:
-            if self.tabs.currentWidget() is self.file_page:
-                changes = self._file_changes()
-                if changes:
-                    self._save_file(changes)
-            elif self.tabs.currentWidget() is self.horizon_page:
-                changes = self.horizon_page.prepared_changes()
-                if changes:
-                    self._save_file(changes, horizon=True)
-            elif self.tabs.currentWidget() is self.time_sync_page:
-                if self.time_sync_page.changes:
-                    self._save_file({TIME_SYNC_SECTION: self.time_sync_page.changes})
-            elif self.tabs.currentWidget() is self.application_page:
-                if self.application_page.changes:
-                    self._save_file({APPLICATION_SECTION: self.application_page.changes})
-            else:
-                changes, _ = self._qt_changes()
-                if changes:
-                    self._save_preferences(changes)
-        except SettingsConflictError:
-            self.status.setText("Settings changed outside this dialog. Close and reopen Settings to refresh.")
+            changes, _, errors = self._batch()
+            if errors and set(self._draft) & self._changed_keys(snapshot):
+                raise SettingsConflictError()
+            rebased = rebase_settings_changes(self._snapshot, snapshot, changes)
+        except (SettingsConflictError, IniError, ValueError):
+            self._external_conflict = True
+            self.status.setText("A saved setting also has an edit in this draft. Reload to resolve the conflict.")
+            return
+        requested = {self._identity(section, key) for section, values in changes.items() for key in values}
+        outstanding = {self._identity(section, key) for section, values in rebased.items() for key in values}
+        for identity in requested - outstanding:
+            self._draft.pop(identity, None)
+        self._adopt_snapshot(snapshot)
+
+    def _reload_from_disk(self) -> None:
+        try:
+            latest = open_settings_snapshot(self._snapshot.path)
+            changed = self._changed_keys(latest)
+            if not changed:
+                self._adopt_snapshot(latest)
+                self.status.setText("The settings file has no changes.")
+                return
+            changes, _, errors = self._batch()
+            if errors:
+                self._check_current()
+                return
+            use_disk = False
+            try:
+                rebase_settings_changes(self._snapshot, latest, changes)
+            except SettingsConflictError as exc:
+                box = QMessageBox(QMessageBox.Warning, "Resolve settings conflict", str(exc), parent=self)
+                keep = box.addButton("Keep my edits", QMessageBox.AcceptRole)
+                discard = box.addButton("Use saved values", QMessageBox.DestructiveRole)
+                box.addButton(QMessageBox.Cancel)
+                box.exec()
+                use_disk = box.clickedButton() is discard
+                if not use_disk and box.clickedButton() is not keep:
+                    return
+            before = self._effective_map(self._snapshot)
+            after = self._effective_map(latest)
+            preview = "\n".join(f"{section}.{key}  {before.get((section, key), 'default')} → {after.get((section, key), 'default')}"
+                                for section, key in sorted(changed))
+            box = QMessageBox(
+                QMessageBox.Information, "Review disk changes",
+                f"{len(changed)} saved settings changed. Load them into Settings for review?",
+                QMessageBox.Ok | QMessageBox.Cancel, self,
+            )
+            box.setDetailedText(preview)
+            if box.exec() != QMessageBox.Ok:
+                return
+            if use_disk:
+                self._draft = {identity: value for identity, value in self._draft.items() if identity not in changed}
+                if any(section == HORIZON_SECTION for section, _ in changed):
+                    self.horizon_page.load_settings(latest.settings)
+                if self.time_sync_page is not None and any(section == TIME_SYNC_SECTION for section, _ in changed):
+                    self.time_sync_page.load_settings(latest.settings)
+            self._reload_fields.update(changed)
+            self._adopt_snapshot(latest)
+        except (IniError, OSError, ValueError) as exc:
+            self.status.setText(f"Could not reload settings · {exc}")
+
+    def _confirm_tracking_cycle(self, keys: set[_FieldId], candidate: SettingsSnapshot) -> bool:
+        self.apply_on_next_cycle = False
+        tracking = {key for key in keys if activation_group(*key) == "tracking"}
+        if not tracking or not self._tracking_active():
+            return True
+        before = self._effective_map(self._snapshot)
+        after = self._effective_map(candidate)
+        summary = "\n".join(
+            f"{self._fields[key].label}: {before.get(key, 'Default')} → {after.get(key, 'Default')}"
+            for key in sorted(tracking)
+        )
+        box = QMessageBox(QMessageBox.Question, "Apply tracking settings", summary, parent=self)
+        next_cycle = box.addButton("Apply on next cycle", QMessageBox.AcceptRole)
+        wait = box.addButton("Wait until idle", QMessageBox.AcceptRole)
+        cancel = box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(wait)
+        box.setEscapeButton(cancel)
+        box.exec()
+        self.apply_on_next_cycle = box.clickedButton() is next_cycle
+        return box.clickedButton() in (next_cycle, wait)
+
+    def _apply_current(self) -> bool:
+        if not self._check_current():
+            if self._errors:
+                first = next(iter(self._errors))
+                self.open_page(self._route(first), first)
+            return False
+        try:
+            changes, preferences, _ = self._batch()
+            keys = {self._identity(section, key) for section, values in changes.items() for key in values}
+            keys.update(self._reload_fields)
+            if not keys and not preferences:
+                return True
+            candidate = preview_settings_batch(self._snapshot, changes) if changes else self._snapshot
+            actual_errors = validate_settings(candidate.settings, keys)
+            if actual_errors:
+                first, message = next(iter(actual_errors.items()))
+                self.open_page(self._route(first), first)
+                self.status.setText(f"{first[0]} / {first[1]} · {message}")
+                return False
+            if not self._confirm_tracking_cycle(keys, candidate):
+                return False
+            self._saving = True
+            if not self._is_json and preferences:
+                self._check_legacy_preferences(preferences)
+            if changes or self._reload_fields:
+                try:
+                    self._snapshot = save_settings_batch(self._snapshot, changes)
+                except SettingsConflictError:
+                    if self._reload_fields:
+                        raise
+                    latest = open_settings_snapshot(self._snapshot.path)
+                    changes = rebase_settings_changes(self._snapshot, latest, changes)
+                    candidate = preview_settings_batch(latest, changes)
+                    errors = validate_settings(candidate.settings, keys)
+                    if errors:
+                        self._errors = errors
+                        field, message = next(iter(errors.items()))
+                        self.open_page(self._route(field), field)
+                        self.status.setText(f"{field[0]} / {field[1]} · {message}")
+                        return False
+                    self._snapshot = save_settings_batch(latest, changes)
+            if not self._is_json and preferences:
+                self._save_legacy_preferences(preferences)
+            self._draft.clear()
+            self._reload_fields.clear()
+            self._external_conflict = False
+            self._load_specialized()
+            self._load_fields()
+            self._show_page(self._page_id)
+            self.apply_button.setEnabled(False)
+            self.status.setText("Settings saved.")
+            if keys:
+                self.file_saved.emit(self._snapshot, frozenset(keys))
+            if preferences:
+                self.preferences_saved.emit(preferences)
+            if self.time_sync_page is not None:
+                self.time_sync_page.refresh_status()
+            return True
+        except SettingsConflictError as exc:
+            self.status.setText(f"Settings changed outside this draft. Reload to review the conflict. {exc}")
         except (IniError, OSError, ValueError) as exc:
             self.status.setText(f"Could not save settings · {exc}")
+        finally:
+            self._saving = False
+        return False
 
-    def _save_file(self, changes: dict[str, dict[str, str]], *, horizon: bool = False) -> None:
-        keys = frozenset((section.upper(), key.upper()) for section, values in changes.items() for key in values)
-        refresh_time_page = self.time_sync_page is not None and any(section == TIME_SYNC_SECTION for section, _ in keys)
-        activations = {
-            spec.activation for section, key in keys if (spec := get_setting_spec(section, key)) is not None
-        }
-        if any(get_setting_spec(section, key) is None for section, key in keys):
-            activations.add("restart")
-        self._snapshot = save_settings_batch(self._snapshot, changes)
-        if horizon:
-            self.horizon_page.load_settings(self._snapshot.settings)
-        else:
-            self._load_file_page()
-        if refresh_time_page:
-            self.time_sync_page.load_settings(self._snapshot.settings)
-        if any(section == APPLICATION_SECTION for section, _ in keys):
-            self.application_page.load_settings(self._snapshot.settings)
-        self.apply_button.setEnabled(False)
-        notes = [_ACTIVATION[mode] for mode in ("reconnect", "restart") if mode in activations]
-        self.status.setText("Configuration saved." + (f" {' · '.join(notes)}." if notes else ""))
-        self.file_saved.emit(self._snapshot, keys)
-        if refresh_time_page:
-            self.time_sync_page.refresh_status()
+    def _apply_and_close(self) -> None:
+        if self._apply_current():
+            self.accept()
 
-    def _save_preferences(self, changes: dict[str, object]) -> None:
+    def _check_legacy_preferences(self, changes: dict[str, object]) -> None:
         self._qt.sync()
         if self._qt.status() != QSettings.NoError:
-            raise OSError("Qt preferences are inaccessible.")
+            raise OSError("Legacy preferences are inaccessible.")
         checked = set(changes)
         if _Y_MIN in checked or _Y_MAX in checked:
             checked.update((_Y_MIN, _Y_MAX))
@@ -708,22 +1070,78 @@ class SettingsDialog(QDialog):
             before_present, before_value = self._qt_original[key]
             if present != before_present or (present and value != before_value):
                 raise SettingsConflictError()
+
+    def _save_legacy_preferences(self, changes: dict[str, object]) -> None:
         for key, value in changes.items():
-            self._qt.setValue(key, value)
+            self._qt.setValue(key, json.dumps(value, ensure_ascii=False) if key == _FAVORITES else value)
         self._qt.sync()
         if self._qt.status() != QSettings.NoError:
-            raise OSError("Qt could not confirm that the preferences were written.")
-        self._load_preferences_page()
-        self.application_page.load_settings(self._snapshot.settings)
-        self.apply_button.setEnabled(False)
-        self.status.setText("Qt preferences saved.")
-        self.preferences_saved.emit(changes)
+            raise OSError("Could not save legacy preferences.")
+
+    def set_activation_status(self, rows: Iterable[tuple]) -> None:
+        self._activation_rows = list(rows)
+        self._pending_button.setVisible(bool(self._activation_rows))
+        self._pending_button.setText(f"Application status ({len(self._activation_rows)})…")
+
+    def _show_activation_details(self) -> None:
+        rows = tuple(self._activation_rows)
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Settings application status")
+        dialog.resize(800, 340)
+        layout = QVBoxLayout(dialog)
+        table = QTableWidget(len(rows), 4, dialog)
+        table.setHorizontalHeaderLabels(("Setting", "Active", "Saved", "Status"))
+        table.setEditTriggers(QTableWidget.NoEditTriggers)
+        table.setSelectionBehavior(QTableWidget.SelectRows)
+        table.verticalHeader().hide()
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        for row, values in enumerate(rows):
+            for column, value in enumerate(values[1:5]):
+                cell = QTableWidgetItem(str(value))
+                cell.setToolTip(str(value))
+                table.setItem(row, column, cell)
+        table.resizeRowsToContents()
+        layout.addWidget(table, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        locate = buttons.addButton("Open setting", QDialogButtonBox.ActionRole)
+        locate.setEnabled(False)
+        retry = buttons.addButton("Retry", QDialogButtonBox.ActionRole)
+        revert = buttons.addButton("Restore active values…", QDialogButtonBox.ActionRole)
+
+        def retry_groups() -> None:
+            dialog.accept()
+            self.retry_requested.emit()
+
+        def restore() -> None:
+            if QMessageBox.question(dialog, "Restore active values",
+                                    "Replace the saved pending values with the active settings?") == QMessageBox.Yes:
+                dialog.accept()
+                self.revert_requested.emit()
+
+        def open_selected() -> None:
+            row = table.currentRow()
+            values = rows[row] if 0 <= row < len(rows) else ()
+            if len(values) > 5:
+                field = self._identity(*values[5])
+                dialog.accept()
+                self.open_page(self._route(field), field)
+
+        table.itemSelectionChanged.connect(lambda: locate.setEnabled(
+            0 <= table.currentRow() < len(rows) and len(rows[table.currentRow()]) > 5
+        ))
+        table.cellDoubleClicked.connect(lambda *_: open_selected())
+        locate.clicked.connect(open_selected)
+        retry.clicked.connect(retry_groups)
+        revert.clicked.connect(restore)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.exec()
 
     def done(self, result: int) -> None:
-        self._validation.stop()
+        self._status_timer.stop()
         if self.axis_parameters_page is not None:
             self.axis_parameters_page.cancel_pending()
-        self._load_file_page()
-        self._load_preferences_page()
-        self.horizon_page.load_settings(self._snapshot.settings)
+        self._draft.clear()
+        self._reload_fields.clear()
+        self._load_specialized()
         super().done(result)

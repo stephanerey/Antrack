@@ -118,17 +118,21 @@ $fixtureInstall = Join-Path $fixtureRoot 'Program files'
 $fixtureExecutable = Join-Path $fixtureInstall 'Antrack.exe'
 $fixtureDesktopShortcut = Join-Path $fixtureInstall 'Desktop\Antrack.lnk'
 $fixtureProfile = Join-Path $fixtureRoot 'User data'
-$fixtureSettings = Join-Path $fixtureProfile 'settings.txt'
+$fixtureSettings = Join-Path $fixtureProfile 'config\settings.json'
+$fixtureLegacySettings = Join-Path $fixtureProfile 'settings.txt'
 $fixtureCache = Join-Path $fixtureProfile 'data\tle\example.tle'
 $fixtureSession = Join-Path $fixtureProfile 'logs\sessions\sample.jsonl'
 $fixtureExtra = Join-Path $fixtureInstall 'unmanaged.txt'
 $migratedProfile = Join-Path $fixtureRoot 'Migrated profile'
 $migratedHashes = @()
-$null = New-Item -ItemType Directory -Path (Split-Path -Parent $fixtureCache), (Split-Path -Parent $fixtureSession) -Force
-Set-Content -LiteralPath $fixtureSettings -Value '[preserved_settings]' -Encoding utf8
+$null = New-Item -ItemType Directory -Force -Path @(
+    (Split-Path -Parent $fixtureSettings), (Split-Path -Parent $fixtureCache), (Split-Path -Parent $fixtureSession)
+)
+[IO.File]::WriteAllText($fixtureSettings, '{"schema_version":1,"observer":{"name":"Preserved JSON profile"}}' + "`n")
+[IO.File]::WriteAllText($fixtureLegacySettings, "[OBSERVER]`nNAME = Original INI profile`n")
 Set-Content -LiteralPath $fixtureCache -Value 'preserved cache' -Encoding utf8
 Set-Content -LiteralPath $fixtureSession -Value '{"session":"preserved"}' -Encoding utf8
-$expectedProfile = Get-FileHash -LiteralPath $fixtureSettings, $fixtureCache, $fixtureSession
+$expectedProfile = Get-FileHash -LiteralPath $fixtureSettings, $fixtureLegacySettings, $fixtureCache, $fixtureSession
 $previousValidationRoot = [Environment]::GetEnvironmentVariable('ANTRACK_SETUP_VALIDATION_ROOT', 'Process')
 $previousDataRoot = [Environment]::GetEnvironmentVariable('ANTRACK_USER_DATA_DIR', 'Process')
 $previousStartup = Get-RegistryValue $userStartup 'Antrack.TimeSync'
@@ -150,9 +154,17 @@ try {
         $legacySettings = Join-Path $legacy 'settings.txt'
         $legacyCache = Join-Path $legacy 'src\data\tle\example.tle'
         $legacySession = Join-Path $legacy 'src\logs\sessions\sample.jsonl'
-        $defaults = Join-Path $fixtureInstall '_internal\antrack_resources\settings.txt'
         $null = New-Item -ItemType Directory -Path (Split-Path -Parent $legacyCache), (Split-Path -Parent $legacySession) -Force
-        Copy-Item -LiteralPath $defaults -Destination $legacySettings
+        [IO.File]::WriteAllText($legacySettings, @'
+# This file is retained by the migrated profile.
+[OBSERVER]
+NAME = Imported test station
+LATITUDE = 45.5
+[TLE_GROUPS]
+custom = preserved
+[UNKNOWN]
+reference = 00123
+'@ + "`n")
         Copy-Item -LiteralPath $fixtureCache -Destination $legacyCache
         Copy-Item -LiteralPath $fixtureSession -Destination $legacySession
         $legacyHashes = Get-FileHash -LiteralPath $legacySettings, $legacyCache, $legacySession
@@ -210,6 +222,28 @@ try {
         Invoke-InstalledAntrack $fixtureInstall $migratedProfile $fixtureRoot @(
             '--verify-install'
         ) (Join-Path $fixtureRoot 'verify-upgrade.json')
+        $migratedSettings = Join-Path $migratedProfile 'config\settings.json'
+        $converted = Get-Content -LiteralPath $migratedSettings -Raw | ConvertFrom-Json
+        if ($converted.schema_version -ne 1 -or $converted.observer.name -cne 'Imported test station' -or
+            $converted.observer.latitude -ne 45.5 -or $converted.tle_groups.custom -cne 'preserved' -or
+            $converted.unknown.reference -cne '00123') {
+            throw 'Legacy settings did not survive JSON migration.'
+        }
+        $migratedHashes += Get-FileHash -LiteralPath $migratedSettings
+        Invoke-InstalledAntrack $fixtureInstall $fixtureProfile $fixtureRoot @(
+            '--verify-install'
+        ) (Join-Path $fixtureRoot 'verify-preserved-profile.json')
+        $freshProfile = Join-Path $fixtureRoot 'New profile'
+        Invoke-InstalledAntrack $fixtureInstall $freshProfile $fixtureRoot @(
+            '--verify-install'
+        ) (Join-Path $fixtureRoot 'verify-new-profile.json')
+        $freshSettings = Join-Path $freshProfile 'config\settings.json'
+        $defaults = Get-Content -LiteralPath $freshSettings -Raw | ConvertFrom-Json
+        if ($defaults.schema_version -ne 1 -or $defaults.sdr.source_mode -ne 'simulation' -or
+            $defaults.pointing_server.enabled -ne $false -or $defaults.time_sync.enabled -ne $false -or
+            (Test-Path -LiteralPath (Join-Path $freshProfile 'settings.txt'))) {
+            throw 'The new profile did not use the bundled JSON defaults.'
+        }
     }
 
     $uninstaller = Get-ChildItem -LiteralPath $fixtureInstall -Filter 'unins*.exe' -File | Select-Object -First 1

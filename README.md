@@ -27,7 +27,7 @@ The application is built around:
 ```text
 Antrack/
 ├── pyproject.toml         # Project metadata and dependencies
-├── settings.txt           # Local application configuration
+├── config/settings.json  # Local application configuration (created on first launch)
 ├── src/
 │   ├── antrack/           # Main application package
 │   │   ├── core/          # Hardware I/O, SDR, Axis, DSP
@@ -168,7 +168,7 @@ retained locally for later analysis and replay.
 
 An optional read-only TCP / JSON Lines stream shares live pointing, visibility,
 occultation and Doppler with SDR software. Enable `POINTING_SERVER` in
-**Tools → Settings** and restart Antrack. The default listener is
+**Tools → Settings → Pointing Server** and apply. The default listener is
 `127.0.0.1:8877`. The protocol guide includes the reference client command.
 [Pointing protocol](docs/POINTING_PROTOCOL.md)
 
@@ -196,7 +196,7 @@ CSV export. The history database is local to Antrack's logs. The optional
 Time TCP/UDP and HTTP Date protocols provide indicative offsets only.
 [SNTP](https://www.rfc-editor.org/rfc/rfc4330.html) · [Time Protocol](https://www.rfc-editor.org/rfc/rfc868.html) · [HTTP Date](https://www.rfc-editor.org/rfc/rfc9110.html#name-date)
 
-**Settings → Application** controls sign-in startup, minimized launch and the
+**Settings → General → Startup & behavior** controls sign-in startup, minimized launch and the
 notification-area icon. **Time Sync → Windows Time and LAN** contains the
 Windows clock shortcut and the optional LAN listener. The listener uses a private or
 loopback address and reports unsynchronized until the local clock has been
@@ -312,45 +312,47 @@ measurement record for later calibration work.
 
 ## Configuration
 
-A development run uses `settings.txt` from the repository root. An installed
-copy uses `%LOCALAPPDATA%\Antrack\settings.txt`.
+A development run uses `config/settings.json` from the repository root. An installed
+copy uses `%LOCALAPPDATA%\Antrack\config\settings.json`. At first launch Antrack
+copies the values of the existing profile into JSON and keeps the legacy files.
+The [default profile](packaging/settings.default.json) shows the supported JSON format.
+See [Profiles, migration and recovery](docs/SETTINGS_PROFILE.md) for explicit paths, manual edits and backups.
 
-Open **Tools → Settings** to edit the active configuration file or Qt preferences, such as
-favorite targets and Noise Monitor settings. **Apply** saves the tab you are editing.
-Select **Show unset settings** to set a recognized option that is absent from the file.
-The editor shows which file settings need an antenna reconnection or an application restart.
-Saving antenna connection settings takes effect the next time you connect.
+Open **Tools → Settings** to edit the profile, including favorites and Noise Monitor preferences.
+**Apply** validates and saves all edited pages together. The editor shows the saved and active
+values for settings that need a safe tracking cycle, idle hardware or a fresh connection.
+Use **General → Startup & behavior** to open the settings folder or review edits made on disk.
 
 In **Tools → Settings → Artificial Horizon**, enter or paste azimuth/elevation points, or import
-a profile. Restart Antrack to use the profile for visibility and AOS/LOS. **Pass Preview** shows
+a profile. Apply to update visibility and AOS/LOS once motion and scanning are idle. **Pass Preview** shows
 the profile on both plots. Its **Before Tracking** tab estimates where the selected pass fits the
 local antenna limits. **Other Site** computes a separate forecast using the geometric horizon.
 
-**Tools → Settings → Axis Parameters** displays AxisDriver register values, firmware and age by
+**Tools → Settings → Antenna Controller → Axis readback** displays AxisDriver register values, firmware and age by
 axis. **Read from Axis** requests a read-only refresh while the drives are stopped. The CW and CCW
 limit values come from registers 108 and 109. Antrack prefers a complete, valid Axis readback and
 uses the forbidden zones in the configuration file when the readback is unavailable. Select
 **Local** in **AXIS_REPOSITIONING → Travel limit source** to always use the file.
 
 **Before Tracking** shows a read-only repositioning estimate from a fresh, referenced antenna
-position. Under **Show unset settings → AXIS_REPOSITIONING**, enter conservative AZ and EL speeds,
+position. Under **Antenna Controller → Travel & repositioning**, enter conservative AZ and EL speeds,
 the settling allowance and the measured mechanical AZ bounds for use with local limits. The estimate shows the waiting
 point and reacquisition time when the full route fits the travel and forbidden sectors.
 
-For a planned flyby, enable **Show unset settings** and open **SPACECRAFT_PRECISION**.
-Enter a target and a UTC start and end time, up to 24 hours apart, and restart Antrack.
+For a planned flyby, open **Ephemeris → Flyby Precision**. Enter a target and a UTC start and end time,
+up to 24 hours apart, and apply at rest.
 Selecting the target within two hours of the window queues the topocentric Horizons
 trajectory. Antrack interpolates the precomputed 10-second samples locally and
 identifies the trajectory as **Horizons · 10 s** while covered. An incomplete window
 can leave gaps in the pass forecast.
-Open **Tools → Settings → Flyby Precision** to inspect the loaded table, including
+Use the same page to inspect the loaded table, including
 its source, UTC coverage, number of samples and gaps. The tab also shows a table
 loaded in advance, before the active window starts.
 
 You can override the configuration path with:
 
 ```powershell
-$env:ANTRACK_CONFIG_PATH = "C:\path\to\settings.txt"
+$env:ANTRACK_CONFIG_PATH = "C:\path\to\settings.json"
 antrack
 ```
 
@@ -386,7 +388,7 @@ These files should not be overwritten casually on a production setup.
 ## Typical First Start Checklist
 
 1. Clone the repository and install dependencies.
-2. Review `settings.txt` for the target PC and hardware setup.
+2. Review the profile in **Tools → Settings** for the target PC and hardware setup.
 3. Start the application.
 4. Connect to the Axis controller.
 5. Verify live antenna telemetry.

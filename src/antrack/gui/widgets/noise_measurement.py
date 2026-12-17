@@ -252,11 +252,11 @@ class NoiseMeasurementWidget(QWidget):
 
     monitorToggled = pyqtSignal(bool)
 
-    def __init__(self, parent=None, *, logger=None, status_callback=None) -> None:
+    def __init__(self, parent=None, *, logger=None, status_callback=None, preferences=None) -> None:
         super().__init__(parent)
         self.logger = logger
         self.status_callback = status_callback
-        self._settings = open_qt_preferences()
+        self._settings = open_qt_preferences() if preferences is None else preferences
         self._state = NoiseMeasurementState()
         self._audio_controller: _QtAudioToneManager | None = None
         self._test_tone_controller: _QtAudioToneManager | None = None
@@ -474,7 +474,7 @@ class NoiseMeasurementWidget(QWidget):
         self.sound_button.setEnabled(False)
         self.window_button.setEnabled(False)
         self.clear_button.setEnabled(False)
-        self._on_auto_scale_y_toggled(self.auto_scale_y_checkbox.isChecked())
+        self._apply_scale_mode(self.auto_scale_y_checkbox.isChecked())
 
     @staticmethod
     def _metric_column(title: str, value_label: QLabel, parent: QWidget) -> QWidget:
@@ -565,7 +565,7 @@ class NoiseMeasurementWidget(QWidget):
         self._refresh_plot(force=True)
 
     def _on_auto_scale_y_toggled(self, checked: bool) -> None:
-        self._settings.setValue("noise_monitor/auto_scale_y", bool(checked))
+        self._save_noise_preferences({"noise_monitor/auto_scale_y": bool(checked)})
         self._apply_scale_mode(checked)
 
     def _apply_scale_mode(self, checked: bool) -> None:
@@ -583,8 +583,7 @@ class NoiseMeasurementWidget(QWidget):
             self._set_status("Noise monitor Y range ignored: Y min must be lower than Y max.", 3000)
             return
         self._last_valid_y_range = (minimum, maximum)
-        self._settings.setValue("noise_monitor/y_min", minimum)
-        self._settings.setValue("noise_monitor/y_max", maximum)
+        self._save_noise_preferences({"noise_monitor/y_min": minimum, "noise_monitor/y_max": maximum})
         if not self.auto_scale_y_checkbox.isChecked():
             self._apply_manual_y_range()
 
@@ -598,8 +597,18 @@ class NoiseMeasurementWidget(QWidget):
         if device_id is None:
             return
         if self._apply_audio_output(str(device_id)):
-            self._settings.setValue("noise_monitor/audio_device_id", self._selected_audio_device_id)
-            self._settings.setValue("noise_monitor/audio_device_label", self._selected_audio_label())
+            self._save_noise_preferences({"noise_monitor/audio_device_id": self._selected_audio_device_id,
+                                          "noise_monitor/audio_device_label": self._selected_audio_label()})
+
+    def _save_noise_preferences(self, values):
+        try:
+            if hasattr(self._settings, "set_values"):
+                self._settings.set_values(values)
+            else:
+                for key, value in values.items():
+                    self._settings.setValue(key, value)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._set_status(f"Unable to save Noise Monitor settings · {exc}", 5000)
 
     def _apply_audio_output(self, new_device_id: str) -> bool:
         if new_device_id == self._selected_audio_device_id:
@@ -618,8 +627,16 @@ class NoiseMeasurementWidget(QWidget):
     def audio_output_choices(self) -> tuple[tuple[str, str], ...]:
         return tuple((str(entry["id"]), str(entry["label"])) for entry in self._audio_devices)
 
-    def apply_saved_preferences(self, values: dict[str, object]) -> None:
+    def apply_saved_preferences(self, values: dict[str, object]) -> bool:
         self._settings.sync()
+        if "noise_monitor/audio_device_id" in values:
+            device_id = str(values["noise_monitor/audio_device_id"])
+            index = self.audio_output_combo.findData(device_id)
+            if index < 0:
+                return False
+            with QSignalBlocker(self.audio_output_combo):
+                self.audio_output_combo.setCurrentIndex(index)
+            self._apply_audio_output(device_id)
         if any(key in values for key in ("noise_monitor/auto_scale_y", "noise_monitor/y_min", "noise_monitor/y_max")):
             minimum, maximum = self._last_valid_y_range
             minimum = float(values.get("noise_monitor/y_min", minimum))
@@ -631,13 +648,7 @@ class NoiseMeasurementWidget(QWidget):
                 self.y_max_spin.setValue(maximum)
                 self.auto_scale_y_checkbox.setChecked(checked)
             self._apply_scale_mode(checked)
-        if "noise_monitor/audio_device_id" in values:
-            device_id = str(values["noise_monitor/audio_device_id"])
-            index = self.audio_output_combo.findData(device_id)
-            if index >= 0:
-                with QSignalBlocker(self.audio_output_combo):
-                    self.audio_output_combo.setCurrentIndex(index)
-                self._apply_audio_output(device_id)
+        return True
 
     def _on_refresh_audio_clicked(self) -> None:
         self._stop_test_tone()
@@ -1011,8 +1022,6 @@ class NoiseMeasurementWidget(QWidget):
                 self._selected_audio_device_id = _DEFAULT_AUDIO_DEVICE_ID
             self._audio_error_message = ""
 
-        self._settings.setValue("noise_monitor/audio_device_id", self._selected_audio_device_id)
-        self._settings.setValue("noise_monitor/audio_device_label", self._selected_audio_label())
         self._rebuild_audio_combo()
         self._update_audio_status_label()
         self._update_button_text()

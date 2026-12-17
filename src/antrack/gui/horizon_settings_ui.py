@@ -69,7 +69,7 @@ class HorizonSettingsPage(QWidget):
         layout.addWidget(self.enabled)
         layout.addWidget(self._label(
             "Enter azimuth and elevation in degrees, one pair per line. Azimuth is measured clockwise "
-            "from true north. Apply and restart Antrack to use the profile. Predictions use 0° where the "
+            "from true north. Antrack applies the profile when the antenna and scanning are idle. Predictions use 0° where the "
             "profile is below the geometric horizon."
         ))
         layout.addLayout(buttons)

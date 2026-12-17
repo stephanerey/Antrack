@@ -39,6 +39,7 @@ class NoiseMeasurementUiMixin:
             self.tab_noise_measurement,
             logger=self.logger.getChild("NoiseMeasurement"),
             status_callback=lambda message, duration_ms=3000: self.status_bar.showMessage(message, duration_ms),
+            preferences=getattr(self, "_profile_preferences", None),
         )
         if getattr(self, "_sdr_full_scale", False):
             self.noise_measurement_widget.reset_source(absolute_unit="dBFS")

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from antrack.core.antenna.types import AntennaConnectionMode
+from antrack.gui.motion_settings import MotionSettingsMixin
 from antrack.tracking.pass_trackability import PreviewLimits
 from antrack.tracking.reacquisition import MotionEnvelope
 from antrack.tracking.tracking import Tracker, TrackedObject, automatic_tracking_elevation_allowed
@@ -118,6 +119,132 @@ def _tracking_settings():
             "el_forbidden_ranges": "",
         }
     }
+
+
+def test_tracking_settings_take_effect_together_without_restarting_motion():
+    client = AxisDriverClient()
+    tracked = _tracked_object()
+    tracked.az_set = 35.0
+    tracked.el_set = 20.04
+    old = _tracking_settings()
+    tracker = Tracker(client, settings=old, thread_manager=DummyThreadManager(), tracked_object=tracked)
+    tracker.step()
+    assert ("set_az_speed", 500.0) in client.commands
+    assert "move_cw" in client.commands
+    client.commands.clear()
+
+    new = {"ANTENNA": {**old["ANTENNA"], "az_tracking_error_threshold": 0.03,
+                      "el_tracking_error_threshold": 0.03, "az_speed_far_tracking": 450}}
+    assert not tracker.stage_runtime_settings(new, lambda: True)
+    assert tracker.settings["ANTENNA"]["az_tracking_error_threshold"] == 0.05
+    assert tracker.settings["ANTENNA"]["el_tracking_error_threshold"] == 0.05
+    assert client.commands == []
+    tracker.step()
+
+    assert tracker.settings["ANTENNA"]["az_tracking_error_threshold"] == 0.03
+    assert tracker.settings["ANTENNA"]["el_tracking_error_threshold"] == 0.03
+    assert ("set_az_speed", 450.0) in client.commands
+    assert "move_up" in client.commands
+    assert "stop_az" not in client.commands and "move_cw" not in client.commands
+    assert tracker.stage_runtime_settings(new, lambda: True)
+
+
+def test_tracking_settings_defer_during_scan_and_stop_keeps_priority():
+    client = AxisDriverClient()
+    old = _tracking_settings()
+    tracker = Tracker(client, settings=old, thread_manager=None, tracked_object=_tracked_object())
+    tracker.step()
+    client.commands.clear()
+
+    controller = MotionSettingsMixin()
+    controller.axis_client = client
+    controller._scan_repeat_pending = True
+    new = {"ANTENNA": {**old["ANTENNA"], "az_speed_far_tracking": 401}}
+    assert not tracker.stage_runtime_settings(new, lambda: not controller._motion_settings_blocked())
+    tracker.step()
+    assert tracker.settings == old
+    assert ("set_az_speed", 401) not in client.commands
+
+    controller._scan_repeat_pending = False
+    client.tracking_permission_allowed = False
+    tracker.step()
+    assert tracker.settings == old
+    tracker.stop()
+    client.tracking_permission_allowed = True
+    tracker.step()
+    assert tracker.settings == old
+    assert ("set_az_speed", 401) not in client.commands
+    assert tracker.configure_while_idle(new)
+    assert tracker.stage_runtime_settings(new, lambda: True)
+
+
+def test_superseding_settings_cancels_a_tracking_update_before_gui_acknowledgement():
+    old = _tracking_settings()
+    client = AxisDriverClient()
+    tracker = Tracker(client, settings=old, thread_manager=None, tracked_object=_tracked_object())
+    new = {"ANTENNA": {**old["ANTENNA"], "az_speed_far_tracking": 425}}
+    assert not tracker.stage_runtime_settings(new, lambda: True)
+    tracker.step()
+    assert tracker.settings == new
+    tracker.cancel_runtime_settings()
+    assert tracker.settings == old
+    assert tracker.stage_runtime_settings(old, lambda: True)
+
+
+def test_mechanical_settings_wait_for_idle_with_no_motion_command():
+    controller = MotionSettingsMixin()
+    client = AxisDriverClient()
+    client.is_connected = lambda: True
+    controller.axis_client = client
+    controller.preview_axes_stationary = lambda: True
+    offsets = []
+    client.set_position_offsets = offsets.append
+    new = {"ANTENNA": {"az_position_offset": 1.0, "el_position_offset": -2.0}}
+    fields = frozenset({("ANTENNA", "az_position_offset"), ("ANTENNA", "el_position_offset")})
+
+    controller._scan_current_stage = "paused"
+    assert not controller.apply_motion_configuration(new, fields)
+    controller._scan_current_stage = "completed"
+    controller._scan_repeat_pending = True
+    assert not controller.apply_motion_configuration(new, fields)
+    controller._scan_repeat_pending = False
+    client.antenna.endstop_el = 3
+    assert not controller.apply_motion_configuration(new, fields)
+    assert not offsets
+
+    client.antenna.endstop_el = 0
+    assert controller.apply_motion_configuration(new, fields)
+    assert offsets == [(1.0, -2.0)]
+    assert not client.commands
+
+
+def test_idle_performance_and_diagnostic_settings_change_without_movement():
+    client = AxisDriverClient()
+    old = {
+        **_tracking_settings(), "PERFORMANCE": {
+            "cpu_optimized": True, "min_move_duration": 0.4, "move_refresh_interval": 2.0,
+        },
+    }
+    tracker = Tracker(client, settings=old, thread_manager=None)
+    tracker._refresh_runtime_tuning()
+    assert tracker.get_loop_interval() == pytest.approx(0.4)
+    assert tracker._move_refresh_interval == pytest.approx(2.0)
+    assert not tracker.diagnostics_enabled
+
+    new = {
+        **old, "PERFORMANCE": {**old["PERFORMANCE"], "cpu_optimized": False},
+        "TRACKING_DIAGNOSTICS": {"enabled": True, "log_to_csv": False},
+    }
+    controller = MotionSettingsMixin()
+    controller.tracker = tracker
+    assert controller.apply_motion_configuration(
+        new, {("PERFORMANCE", "cpu_optimized"), ("TRACKING_DIAGNOSTICS", "enabled")},
+    )
+    tracker._refresh_runtime_tuning()
+    assert tracker.get_loop_interval() == pytest.approx(0.1)
+    assert tracker._move_refresh_interval == pytest.approx(1.0)
+    assert tracker.diagnostics_enabled
+    assert not client.commands
 
 
 def test_automatic_tracking_horizon_rule_allows_zero_but_not_negative():

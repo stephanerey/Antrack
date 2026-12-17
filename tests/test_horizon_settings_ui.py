@@ -22,7 +22,7 @@ def test_horizon_tab_import_review_save_and_reload(application, tmp_path):
     dialog = SettingsDialog(open_settings_snapshot(settings_path), qt_settings=qt_settings)
     try:
         page = dialog.horizon_page
-        dialog.tabs.setCurrentWidget(page)
+        dialog.open_page("horizon")
         assert not page.enabled.isChecked()
         assert not dialog.apply_button.isEnabled()
 
@@ -34,7 +34,7 @@ def test_horizon_tab_import_review_save_and_reload(application, tmp_path):
 
         page.enabled.setChecked(True)
         dialog.apply_button.click()
-        assert "Restart required" in dialog.status.text()
+        assert dialog.status.text() == "Settings saved."
         assert settings_path.read_text(encoding="utf-8").startswith(original)
         snapshot = open_settings_snapshot(settings_path)
         assert snapshot.settings["ARTIFICIAL_HORIZON"]["source"] == "lady_heather"
@@ -52,13 +52,12 @@ def test_invalid_horizon_draft_never_changes_settings(application, tmp_path):
     dialog = SettingsDialog(open_settings_snapshot(settings_path), qt_settings=qt_settings)
     try:
         page = dialog.horizon_page
-        dialog.tabs.setCurrentWidget(page)
+        dialog.open_page("horizon")
         page.points.setPlainText("0, 95")
         page.enabled.setChecked(True)
 
         dialog.apply_button.click()
 
-        assert not dialog.apply_button.isEnabled()
         assert "Elevation must be between" in dialog.status.text()
         assert settings_path.read_text(encoding="utf-8") == original
     finally:

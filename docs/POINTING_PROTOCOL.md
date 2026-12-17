@@ -5,8 +5,8 @@ and one-way Doppler. The client supplies its own transmit frequency.
 
 ## Enable and connect
 
-In **Tools → Settings → Configuration file**, select **Show unset settings**,
-open **POINTING_SERVER**, set **ENABLED** to true, apply and restart Antrack.
+In **Tools → Settings → Pointing Server**, turn on **Enable pointing server** and apply.
+The saved listener configuration is active once Antrack confirms that the TCP port is listening.
 The default address is `127.0.0.1`, the TCP port is `8877` and the publication
 interval is 0.5 seconds. **Tools → Pointing Server…** shows the listener and
 the number of connected clients or the startup error. A numerical IPv4 or IPv6

@@ -1,5 +1,11 @@
 # Antrack changelog
 
+## [2.2.8] — 2026-12-17
+
+- Organize **Tools → Settings** by function, with global search, azimuth and elevation matrices, and one draft across all pages. Click a category name to expand its pages while keeping the current page open.
+- Store the active profile in `config/settings.json`. Migrate legacy configuration and preferences with backups. Use **Reload from disk** to review manual edits before applying them.
+- Apply compatible settings to the running application. Queue changes that require idle motion, a new connection or another safe application point. The application status shows active and saved values and links to the affected settings.
+
 ## [2.2.7] — 2026-12-16
 
 - Retry temporary SDR read failures up to three times per scan point, with fresh IQ for every attempt. Mark a lost point in purple on the map, record its failure in exports, and continue scanning. Changes to the RF configuration still stop the scan.
@@ -92,6 +98,7 @@ Hardware validation remains open for AxisDriver retreat, automatic repositioning
 
 - First phase of the Python application refactor, covering paths, logging and threads.
 
+[2.2.8]: https://github.com/stephanerey/Antrack/compare/2.2.7...2.2.8
 [2.2.7]: https://github.com/stephanerey/Antrack/compare/2.2.6...2.2.7
 [2.2.6]: https://github.com/stephanerey/Antrack/compare/2.2.5...2.2.6
 [2.2.5]: https://github.com/stephanerey/Antrack/compare/2.2.4...2.2.5

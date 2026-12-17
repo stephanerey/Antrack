@@ -572,6 +572,10 @@ class TargetTable(QWidget):
                 if not preserve_primary or identity != self.model.active:
                     self.model.update_pose(identity, None)
 
+    def invalidate_geometry(self):
+        self._discard_browse(clear_cache=True, preserve_primary=False)
+        self._schedule_browse()
+
     def _poll_browse(self):
         if self._ephem is None or not self.isVisible() or self._motion_active:
             return

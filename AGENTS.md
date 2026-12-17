@@ -6,7 +6,7 @@ Antrack is a Python 3.12 desktop app (PyQt5 + qasync) for antenna tracking.
 ## Project Structure & Module Organization
 - `pyproject.toml` metadata, dependencies, `antrack` entry point.
 - `src/antrack/` main package: `core/` (hardware I/O), `gui/` (Qt UI), `tracking/` (tracking logic), `threading_utils/`, `utils/`.
-- `settings.txt` repo-local configuration file (override with `ANTRACK_CONFIG_PATH`).
+- `config/settings.json` repo-local configuration file (override with `--settings` or `ANTRACK_CONFIG_PATH`). Legacy `settings.txt` is a migration source.
 - `src/data/` assets (ephemeris `*.bsp`, TLEs `*.tle`, catalogs `*.csv`).
 - `tests/` pytest tests; `logs/` runtime logs; `docs/` docs.
 
@@ -38,7 +38,7 @@ python -m pytest -q
 
 ## Path, Data, and Configuration
 - Build paths via `pathlib.Path`; never assume the current working directory.
-- `settings.txt` is the default; avoid hard-coded IPs, ports, or device IDs.
+- Keep profile defaults in the existing loaders and the installer template. Avoid hard-coded IPs, ports, or device IDs in new consumers.
 - Large files under `src/data/` must never be auto-downloaded or overwritten without explicit user intent.
 
 ## Testing Guidelines

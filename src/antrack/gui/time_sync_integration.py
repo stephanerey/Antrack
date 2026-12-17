@@ -49,8 +49,8 @@ class TimeSyncUiMixin:
     def show_time_sync_settings(self) -> None:
         self.show_settings()
         dialog = getattr(self, "_settings_dialog", None)
-        if dialog is not None and dialog.time_sync_page is not None:
-            dialog.tabs.setCurrentWidget(dialog.time_sync_page)
+        if dialog is not None:
+            dialog.open_page("time_schedule")
 
     def _preview_time_sync_enabled(self, enabled: bool) -> None:
         if enabled:

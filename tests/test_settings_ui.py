@@ -4,18 +4,22 @@ import json
 from types import SimpleNamespace
 
 import pytest
-from PyQt5.QtCore import QSettings, Qt
-from PyQt5.QtWidgets import QApplication, QCheckBox, QComboBox, QLineEdit, QTableWidget
+from PyQt5.QtCore import QPoint, QSettings, Qt
+from PyQt5.QtTest import QTest
+from PyQt5.QtWidgets import QApplication, QCheckBox, QComboBox, QLineEdit, QTableWidget, QWidget
 
 from antrack.core.application_config import APPLICATION_SECTION, load_application_settings
 from antrack.core.time_config import TIME_SYNC_SECTION, load_time_settings
 from antrack.gui.favorites import FavoriteTargets
 from antrack.gui.flyby_precision_ui import FlybyPrecisionPage
 from antrack.gui.settings_integration import SettingsUiMixin
+from antrack.gui.settings_presentation import PAGES
+from antrack.gui.settings_runtime import SettingsRuntimeMixin
 from antrack.gui.settings_ui import SettingsDialog
 from antrack.gui.time_sync_ui import TimeSyncPage
 from antrack.tracking.horizons_precision import FlybyDiagnostics, FlybyTable, ObserverSite, PrecisionSample, PrecisionWindow
-from antrack.utils.settings_loader import open_settings_snapshot
+from antrack.utils.settings_loader import open_settings_snapshot, save_settings_batch
+from antrack.utils.settings_schema import SETTINGS_SCHEMA
 
 
 @pytest.fixture
@@ -35,11 +39,7 @@ def config(tmp_path):
     return path, QSettings(str(tmp_path / "prefs.ini"), QSettings.IniFormat)
 
 
-def _select(page, section):
-    page.sections.setCurrentItem(page.sections.findItems(section, Qt.MatchExactly)[0])
-
-
-def test_flyby_settings_tab_shows_preloaded_rows_and_links_to_configuration(application, config):
+def test_flyby_settings_page_combines_preloaded_rows_and_configuration(application, config):
     path, qt = config
     start = datetime(2027, 1, 2, 3, 4, tzinfo=UTC)
     end = start + timedelta(seconds=30)
@@ -49,7 +49,7 @@ def test_flyby_settings_tab_shows_preloaded_rows_and_links_to_configuration(appl
     dialog = SettingsDialog(open_settings_snapshot(path), qt_settings=qt, flyby_precision=page)
 
     try:
-        dialog.tabs.setCurrentWidget(page)
+        dialog.open_page("flyby_precision")
         dialog.show()
         application.processEvents()
         assert "Loading" in page.status.text()
@@ -73,10 +73,9 @@ def test_flyby_settings_tab_shows_preloaded_rows_and_links_to_configuration(appl
 
         page.configure_requested.emit()
         application.processEvents()
-        assert dialog.tabs.currentWidget() is dialog.file_page
-        assert dialog.file_page.show_unset.isChecked()
-        assert dialog.file_page.sections.currentItem().text() == "SPACECRAFT_PRECISION"
-        assert not page._timer.isActive()
+        assert dialog._page_id == "flyby_precision"
+        assert dialog.findChild(QLineEdit, "setting:SPACECRAFT_PRECISION/TARGET").hasFocus()
+        assert page._timer.isActive()
     finally:
         dialog.close()
 
@@ -98,12 +97,13 @@ def test_time_sync_can_disable_the_last_server_and_save_without_restart(applicat
 
     dialog.file_saved.connect(apply_time)
     try:
-        dialog.tabs.setCurrentWidget(page)
+        dialog.open_page("time_schedule")
         page.enabled.setChecked(True)
         assert dialog._check_current()
         dialog.apply_button.click()
         assert controller.options.enabled
 
+        dialog.open_page("time_servers", (TIME_SYNC_SECTION, "SERVERS"))
         page.servers.item(0, 0).setCheckState(Qt.Unchecked)
         assert not page.enabled.isChecked()
         assert previews == [True, False]
@@ -117,7 +117,7 @@ def test_time_sync_can_disable_the_last_server_and_save_without_restart(applicat
         dialog.close()
 
 
-def test_application_settings_tab_preserves_legacy_values_and_saves_separately(application, config):
+def test_application_settings_page_preserves_legacy_values(application, config):
     path, qt = config
     with path.open("a", encoding="utf-8") as stream:
         stream.write("\n[TIME_SYNC]\nENABLED = false\nSTART_MINIMIZED = true\nTRAY_ICON = true\n")
@@ -125,14 +125,13 @@ def test_application_settings_tab_preserves_legacy_values_and_saves_separately(a
     saved = []
     dialog.file_saved.connect(lambda snapshot, fields: saved.append((snapshot.settings, fields)))
     try:
-        page = dialog.application_page
-        dialog.tabs.setCurrentWidget(page)
-        assert dialog.tabs.tabText(dialog.tabs.currentIndex()) == "Application"
-        assert page._checks["START_MINIMIZED"].isChecked()
-        assert page._checks["TRAY_ICON"].isChecked()
-        assert not page.changes
+        dialog.open_page("startup")
+        start = dialog.findChild(QCheckBox, "setting:APPLICATION/START_MINIMIZED")
+        assert start.isChecked()
+        assert dialog.findChild(QCheckBox, "setting:APPLICATION/TRAY_ICON").isChecked()
+        assert not dialog.apply_button.isEnabled()
 
-        page._checks["START_MINIMIZED"].setChecked(False)
+        start.setChecked(False)
         assert dialog._check_current()
         dialog.apply_button.click()
         settings, fields = saved[-1]
@@ -142,7 +141,7 @@ def test_application_settings_tab_preserves_legacy_values_and_saves_separately(a
         assert application_settings.tray_icon
         assert not load_time_settings(settings).options.enabled
         assert "START_MINIMIZED = true" in path.read_text(encoding="utf-8")
-        assert "Restart required" in dialog.status.text()
+        assert dialog.status.text() == "Settings saved."
     finally:
         dialog.close()
 
@@ -154,61 +153,67 @@ def test_settings_stage_validate_write_and_discard(application, config):
     dialog.file_saved.connect(lambda snapshot, keys: saved.append((snapshot, keys)))
     original = path.read_text(encoding="utf-8")
 
-    _select(dialog.file_page, "OBSERVER")
+    dialog.open_page("observer")
     latitude = dialog.findChild(QLineEdit, "setting:OBSERVER/LATITUDE")
     latitude.setText("91")
     assert not dialog._check_current()
-    assert not dialog.apply_button.isEnabled()
     assert "LATITUDE" in dialog.status.text()
     latitude.setText("45.125")
 
-    dialog.file_page.search.setText("custom")
-    dialog.findChild(QLineEdit, "setting:Vendor/Custom").setText("after")
+    dialog.search.setText("custom")
+    dialog.search.returnPressed.emit()
+    dialog.findChild(QLineEdit, "setting:VENDOR/CUSTOM").setText("after")
     assert path.read_text(encoding="utf-8") == original
     dialog.apply_button.click()
 
     assert saved[0][1] == {("OBSERVER", "LATITUDE"), ("VENDOR", "CUSTOM")}
     assert path.read_text(encoding="utf-8") == original.replace("46.3", "45.125").replace("before", "after")
-    dialog.findChild(QLineEdit, "setting:Vendor/Custom").setText("discard this")
+    dialog.findChild(QLineEdit, "setting:VENDOR/CUSTOM").setText("discard this")
     dialog.reject()
-    assert not dialog.file_page.changes
+    assert not dialog._draft
     assert "discard this" not in path.read_text(encoding="utf-8")
 
 
-def test_unset_fields_only_appear_on_request_and_only_edited_fields_are_written(application, config):
+def test_unset_fields_are_found_and_only_edited_fields_are_written(application, config):
     path, qt = config
     dialog = SettingsDialog(open_settings_snapshot(path), qt_settings=qt)
-    assert not dialog.file_page.sections.findItems("PERFORMANCE", Qt.MatchExactly)
-    dialog.file_page.show_unset.setChecked(True)
-    _select(dialog.file_page, "PERFORMANCE")
+    dialog.search.setText("MAX_WORKERS")
+    dialog.search.returnPressed.emit()
     workers = dialog.findChild(QLineEdit, "setting:PERFORMANCE/MAX_WORKERS")
     assert not workers.text()
     assert not dialog.apply_button.isEnabled()
     workers.setText("4")
-    dialog.file_page.show_unset.setChecked(False)
-    assert dialog.file_page.sections.currentItem().text() == "PERFORMANCE"
+    dialog.search.clear()
+    assert dialog._page_id == "diagnostics"
     dialog.apply_button.click()
     assert open_settings_snapshot(path).raw_settings["PERFORMANCE"] == {"MAX_WORKERS": "4"}
 
 
 def test_scan_settle_timeout_margin_applies_to_the_running_application(application, config):
     path, qt = config
-    window = SettingsUiMixin()
+
+    class Window(QWidget, SettingsUiMixin, SettingsRuntimeMixin):
+        def apply_motion_configuration(self, settings, fields, *, allow_tracking_cycle=False):
+            return True
+
+        def refresh_motion_configuration(self, fields):
+            pass
+
+    window = Window()
     window.settings = {}
+    window.setup_settings_runtime()
     dialog = SettingsDialog(open_settings_snapshot(path), qt_settings=qt)
     dialog.file_saved.connect(window._on_configuration_saved)
     try:
-        dialog.file_page.show_unset.setChecked(True)
-        _select(dialog.file_page, "SCAN")
+        dialog.open_page("positioning", ("SCAN", "SETTLE_TIMEOUT_MARGIN_S"))
         margin = dialog.findChild(QLineEdit, "setting:SCAN/SETTLE_TIMEOUT_MARGIN_S")
         margin.setText("-1")
         assert not dialog._check_current()
-        assert not dialog.apply_button.isEnabled()
         margin.setText("42.5")
         assert dialog.apply_button.isEnabled()
         dialog.apply_button.click()
 
-        assert dialog.status.text() == "Configuration saved."
+        assert dialog.status.text() == "Settings saved."
         assert open_settings_snapshot(path).settings["SCAN"]["settle_timeout_margin_s"] == 42.5
         assert window.settings == {"SCAN": {"settle_timeout_margin_s": 42.5}}
     finally:
@@ -221,12 +226,11 @@ def test_legacy_powermeter_section_is_hidden_and_preserved_on_unrelated_save(app
     original = path.read_bytes() + legacy
     path.write_bytes(original)
     dialog = SettingsDialog(open_settings_snapshot(path), qt_settings=qt)
-    dialog.file_page.show_unset.setChecked(True)
-    dialog.file_page.search.setText("powermeter")
-    assert dialog.file_page.sections.count() == 0
-    dialog.file_page.search.clear()
-    _select(dialog.file_page, "Vendor")
-    dialog.findChild(QLineEdit, "setting:Vendor/Custom").setText("after")
+    dialog.search.setText("powermeter")
+    assert dialog.tree.topLevelItemCount() == 0
+    dialog.search.clear()
+    dialog.open_page("extensions", ("VENDOR", "CUSTOM"))
+    dialog.findChild(QLineEdit, "setting:VENDOR/CUSTOM").setText("after")
     dialog.apply_button.click()
 
     assert path.read_bytes() == original.replace(b"Custom = before", b"Custom = after")
@@ -245,14 +249,13 @@ def test_qt_preferences_use_existing_keys_and_validate_coupled_ranges(applicatio
     )
     saved = []
     dialog.preferences_saved.connect(saved.append)
-    dialog.tabs.setCurrentIndex(1)
-    _select(dialog.preferences_page, "Noise Monitor")
-    audio = dialog.findChild(QComboBox, "setting:Noise Monitor/noise_monitor/audio_device_id")
+    dialog.open_page("noise_monitor")
+    audio = dialog.findChild(QComboBox, "setting:NOISE_MONITOR/AUDIO_DEVICE_ID")
     assert audio.currentData() == "unavailable"
     assert audio.findData("__none__") == -1
     audio.setCurrentIndex(audio.findData("speakers"))
-    dialog.findChild(QCheckBox, "setting:Noise Monitor/noise_monitor/auto_scale_y").setChecked(False)
-    minimum = dialog.findChild(QLineEdit, "setting:Noise Monitor/noise_monitor/y_min")
+    dialog.findChild(QCheckBox, "setting:NOISE_MONITOR/AUTO_SCALE_Y").setChecked(False)
+    minimum = dialog.findChild(QLineEdit, "setting:NOISE_MONITOR/Y_MIN")
     minimum.setText("-10")
     assert not dialog._check_current()
     assert "minimum must be less" in dialog.status.text()
@@ -265,8 +268,8 @@ def test_qt_preferences_use_existing_keys_and_validate_coupled_ranges(applicatio
         "noise_monitor/y_min": -140.5,
     }
 
-    _select(dialog.preferences_page, "Favorites")
-    table = dialog.findChild(QTableWidget)
+    dialog.open_page("favorites")
+    table = dialog._form_scroll.widget().findChild(QTableWidget)
     assert table.columnCount() == 3
     table.item(0, 2).setText("Voyager II")
     dialog.apply_button.click()
@@ -278,9 +281,8 @@ def test_qt_preferences_use_existing_keys_and_validate_coupled_ranges(applicatio
 def test_qt_preferences_detect_concurrent_update_to_other_range_bound(application, config):
     path, qt = config
     dialog = SettingsDialog(open_settings_snapshot(path), qt_settings=qt)
-    dialog.tabs.setCurrentIndex(1)
-    _select(dialog.preferences_page, "Noise Monitor")
-    dialog.findChild(QLineEdit, "setting:Noise Monitor/noise_monitor/y_min").setText("-40")
+    dialog.open_page("noise_monitor")
+    dialog.findChild(QLineEdit, "setting:NOISE_MONITOR/Y_MIN").setText("-40")
     other = QSettings(qt.fileName(), QSettings.IniFormat)
     other.setValue("noise_monitor/y_max", -60)
     other.sync()
@@ -288,3 +290,109 @@ def test_qt_preferences_detect_concurrent_update_to_other_range_bound(applicatio
     assert "changed outside" in dialog.status.text()
     assert not qt.contains("noise_monitor/y_min")
     assert qt.value("noise_monitor/y_max", type=int) == -60
+
+
+def test_json_settings_apply_all_pages_in_one_save_and_keep_invalid_draft(application, tmp_path, monkeypatch):
+    import antrack.gui.settings_ui as ui
+
+    path = tmp_path / "settings.json"
+    path.write_text('{"schema_version": 1, "observer": {"latitude": 40}}', encoding="utf-8")
+    dialog = SettingsDialog(open_settings_snapshot(path))
+    original = path.read_bytes()
+    saved = []
+    actual_save = ui.save_settings_batch
+
+    def wrapped(snapshot, changes):
+        saved.append(changes)
+        return actual_save(snapshot, changes)
+
+    monkeypatch.setattr(ui, "save_settings_batch", wrapped)
+    dialog.open_page("observer")
+    dialog.findChild(QLineEdit, "setting:OBSERVER/LATITUDE").setText("91")
+    dialog.open_page("noise_monitor")
+    dialog.findChild(QCheckBox, "setting:NOISE_MONITOR/AUTO_SCALE_Y").setChecked(False)
+    dialog.apply_button.click()
+    assert dialog._page_id == "observer"
+    assert not saved
+    assert path.read_bytes() == original
+
+    dialog.findChild(QLineEdit, "setting:OBSERVER/LATITUDE").setText("47.25")
+    dialog.apply_button.click()
+    assert len(saved) == 1
+    document = json.loads(path.read_text(encoding="utf-8"))
+    assert document["observer"]["latitude"] == 47.25
+    assert document["noise_monitor"]["auto_scale_y"] is False
+
+    dialog._reset_fields((("OBSERVER", "LATITUDE"),))
+    dialog.apply_button.click()
+    document = json.loads(path.read_text(encoding="utf-8"))
+    assert "latitude" not in document.get("observer", {})
+    assert document["noise_monitor"]["auto_scale_y"] is False
+    dialog.close()
+
+
+def test_navigation_has_all_schema_keys_and_visiting_pages_has_no_effect(application, tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text('{"schema_version": 1}', encoding="utf-8")
+    dialog = SettingsDialog(open_settings_snapshot(path))
+    assert dialog.tree.topLevelItemCount() == 9
+    assert {(section, key) for section, specs in SETTINGS_SCHEMA.items() for key in specs} <= set(dialog._fields)
+    applied = []
+    dialog.file_saved.connect(lambda *arguments: applied.append(arguments))
+    for _category, pages in PAGES:
+        for page in pages:
+            dialog.open_page(page.name)
+            assert not dialog.apply_button.isEnabled(), page.name
+    assert not applied
+    dialog.close()
+
+
+def test_clicking_a_category_expands_it_and_keeps_the_current_settings_page(application, tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text('{"schema_version": 1}', encoding="utf-8")
+    dialog = SettingsDialog(open_settings_snapshot(path))
+    dialog.show()
+    application.processEvents()
+    tree = dialog.tree
+    controller = next(tree.topLevelItem(index) for index in range(tree.topLevelItemCount())
+                      if tree.topLevelItem(index).text(0) == "Antenna Controller")
+    assert not controller.isExpanded()
+    startup_form = dialog._form_scroll.widget()
+
+    row = tree.visualItemRect(controller)
+    label = QPoint(row.left() + 25, row.center().y())
+    QTest.mouseClick(tree.viewport(), Qt.LeftButton, pos=label)
+    assert controller.isExpanded()
+    assert dialog._page_id == "startup"
+    assert dialog._form_scroll.widget() is startup_form
+
+    QTest.keyClick(tree, Qt.Key_Left)
+    assert not controller.isExpanded()
+    QTest.mouseClick(tree.viewport(), Qt.LeftButton, pos=label)
+    assert controller.isExpanded()
+    assert dialog._page_id == "startup"
+
+    QTest.mouseClick(tree.viewport(), Qt.LeftButton, pos=tree.visualItemRect(controller.child(0)).center())
+    assert dialog._page_id == controller.child(0).data(0, Qt.UserRole)
+    dialog.close()
+
+
+def test_profile_update_refreshes_favorites_and_keeps_an_independent_draft(application, tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text('{"schema_version": 1, "observer": {"latitude": 40}}', encoding="utf-8")
+    base = open_settings_snapshot(path)
+    dialog = SettingsDialog(base)
+    dialog.open_page("observer")
+    dialog.findChild(QLineEdit, "setting:OBSERVER/LATITUDE").setText("47.25")
+    saved = save_settings_batch(base, {"FAVORITES": {"TARGETS": {"Spacecraft": [["-61", "Juno"]]}}})
+    dialog.profile_updated(saved)
+    dialog.open_page("favorites")
+    table = dialog._form_scroll.widget().findChild(QTableWidget)
+    assert table.item(0, 1).text() == "-61"
+    assert table.item(0, 2).text() == "Juno"
+    dialog.apply_button.click()
+
+    settings = open_settings_snapshot(path).settings
+    assert settings["OBSERVER"]["latitude"] == 47.25
+    assert settings["FAVORITES"]["targets"]["Spacecraft"][0]["label"] == "Juno"
+    dialog.close()
