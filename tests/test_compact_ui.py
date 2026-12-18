@@ -3,6 +3,7 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication, QLabel, QMainWindow, QPushButton, QToolButton, QVBoxLayout, QWidget
 
 from antrack.gui.compact_ui import CompactView
+from antrack.gui.connection_ui import _axis_index_style
 from antrack.gui.main_ui import MainUi
 from antrack.gui.ui_styles import green_label_color, lightgrey_label_color, orange_label_color, red_label_color
 from antrack.gui.widgets.angle_gauge_widget import AngleGauge
@@ -40,11 +41,13 @@ def test_compact_mirrors_axes_and_target_and_restores_full_view(application):
     axis_labels[0][3].setAccessibleDescription("Monitoring")
     axis_labels[0][3].setStyleSheet(green_label_color)
     axis_labels[0][4].setAccessibleDescription("REF")
+    axis_labels[0][4].setStyleSheet(_axis_index_style("REF"))
     axis_labels[0][5].setAccessibleDescription("Clear")
     axis_labels[0][5].setStyleSheet(green_label_color)
     axis_labels[1][3].setAccessibleDescription("Reached")
     axis_labels[1][3].setStyleSheet(red_label_color)
     axis_labels[1][4].setAccessibleDescription("PASSING")
+    axis_labels[1][4].setStyleSheet(_axis_index_style("PASSING"))
     axis_labels[1][5].setAccessibleDescription("Alarm active")
     axis_labels[1][5].setStyleSheet(red_label_color)
     axis_labels[1][5].setToolTip("Live drive alarm detail")
@@ -98,7 +101,9 @@ def test_compact_mirrors_axes_and_target_and_restores_full_view(application):
     az_endstop = window.findChild(QLabel, "compactAZEndstop")
     assert az_endstop.text() == "" and az_endstop.accessibleDescription() == "Monitoring"
     assert az_endstop.styleSheet() == green_label_color
-    assert reading("AZ", "Index") == "REF"
+    az_index = window.findChild(QLabel, "compactAZIndex")
+    assert az_index.text() == "" and az_index.accessibleDescription() == "REF"
+    assert az_index.styleSheet() == _axis_index_style("REF")
     az_motor = window.findChild(QLabel, "compactAZMotor")
     assert az_motor.text() == "" and az_motor.accessibleDescription() == "Clear"
     assert az_motor.styleSheet() == green_label_color
@@ -109,12 +114,28 @@ def test_compact_mirrors_axes_and_target_and_restores_full_view(application):
     assert el_endstop.text() == "" and el_endstop.accessibleDescription() == "Reached"
     assert el_endstop.styleSheet() == red_label_color
     el_index = window.findChild(QLabel, "compactELIndex")
-    assert el_index.text().startswith("PASS")
+    assert el_index.text() == ""
     assert el_index.accessibleDescription() == "PASSING"
+    assert el_index.styleSheet() == _axis_index_style("PASSING")
     assert "PASSING" in el_index.toolTip()
     el_motor = window.findChild(QLabel, "compactELMotor")
     assert el_motor.text() == "" and el_motor.accessibleDescription() == "Alarm active"
     assert el_motor.styleSheet() == red_label_color
+    for name in ("Endstop", "Index", "Motor"):
+        heading = window.findChild(QLabel, f"compact{name}Heading")
+        assert heading.isVisible() and heading.width() >= heading.sizeHint().width()
+        az = window.findChild(QLabel, f"compactAZ{name}")
+        el = window.findChild(QLabel, f"compactEL{name}")
+        assert az.isVisible() and az.width() == az.height() == 14
+        assert el.isVisible() and el.width() == el.height() == 14
+        assert az.x() == el.x()
+        assert az.y() < el.y()
+
+    axis_labels[1][4].setAccessibleDescription("REF")
+    axis_labels[1][4].setStyleSheet(_axis_index_style("REF"))
+    compact._refresh_status()
+    assert el_index.accessibleDescription() == "REF"
+    assert el_index.styleSheet() == _axis_index_style("REF")
     header_target = window.findChild(QLabel, "compactTarget")
     assert header_target.text() != target_name
     assert target_name in header_target.toolTip()
@@ -133,8 +154,13 @@ def test_compact_mirrors_axes_and_target_and_restores_full_view(application):
 
     state["connected"] = False
     compact._refresh_status()
-    assert all(label.text() == "—" for _, field, _, label in compact._axis_readings if field not in {"Endstop", "Motor"})
-    assert el_motor.accessibleDescription() == "Unavailable" and el_motor.styleSheet() == lightgrey_label_color
+    indicators = {"Endstop", "Index", "Motor"}
+    for _, field, _, label in compact._axis_readings:
+        if field in indicators:
+            assert label.text() == "" and label.accessibleDescription() == "Unavailable"
+            assert label.styleSheet() == lightgrey_label_color
+        else:
+            assert label.text() == "—"
     assert "Live drive alarm detail" not in el_motor.toolTip()
     assert header_target.accessibleDescription() == "Voyager 1"
 

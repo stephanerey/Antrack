@@ -1,4 +1,4 @@
-# Antrack 2.2.10 User Manual
+# Antrack 2.2.11 User Manual
 
 Antrack predicts where an astronomical target is, points an antenna through a compatible controller, and records the pointing and RF measurements. You can browse targets, preview passes, inspect saved sessions, and try the SDR displays with the antenna disconnected.
 
@@ -75,7 +75,7 @@ The gauges show **Set** for the target or requested pointing position, **Actual*
 
 The table is browsing the spacecraft catalogue while the Moon remains the active target. The predicted angles appear under **Set** while the antenna is disconnected.
 
-Choose **Compact View** in the top bar or **View** menu to show side-by-side gauges, the selected target, connection and tracking state, and the motion, rate, limit, index and status indicators for each axis. **Emergency Stop** remains accessible there. **Full View** restores the main layout.
+Choose **Compact View** in the top bar or **View** menu to show side-by-side gauges, the selected target, connection and tracking state, and each axis's motion and rates. **Endstop**, **Index**, and **Motor** use the same colored indicators as in Full View. Hover over a light for its state. **Emergency Stop** remains accessible there. **Full View** restores the main layout.
 
 ![Compact View showing the selected target, antenna status, and side-by-side azimuth and elevation gauges](manual_images/compact-view.png)
 

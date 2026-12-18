@@ -31,7 +31,7 @@ _AXIS_COLUMNS = (
     ("Index", "Index"),
     ("Motor", "Motor"),
 )
-_AXIS_INDICATORS = {"Endstop", "Motor"}
+_AXIS_INDICATORS = {"Endstop", "Index", "Motor"}
 _UNAVAILABLE = {"", "-", "--", "—", "unknown", "unavailable"}
 
 
@@ -187,12 +187,15 @@ class CompactView:
         grid.setHorizontalSpacing(4)
         grid.setVerticalSpacing(1)
         for column, (short, full) in enumerate(_AXIS_COLUMNS, start=1):
-            heading = _ElidedLabel(Qt.AlignCenter)
+            heading = QLabel(short)
+            heading.setTextFormat(Qt.PlainText)
+            heading.setAlignment(Qt.AlignCenter)
+            heading.setObjectName(f"compact{full.replace(' ', '')}Heading")
             detail = f"{full} (degrees per second)" if full == "Rate Actual" else full
             heading.setAccessibleName(detail)
-            heading.set_reading(short, detail)
+            heading.setToolTip(detail)
             grid.addWidget(heading, 0, column)
-            grid.setColumnStretch(column, 3 if column in (2, 3, 5) else 2)
+            grid.setColumnStretch(column, 3 if column in (2, 3) else 2)
         for row, (axis, sources) in enumerate(zip(("AZ", "EL"), axis_labels), start=1):
             grid.addWidget(QLabel(axis), row, 0)
             for column, ((_, full), source) in enumerate(zip(_AXIS_COLUMNS, sources), start=1):

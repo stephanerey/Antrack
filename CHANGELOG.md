@@ -1,5 +1,9 @@
 # Antrack changelog
 
+## [2.2.11] — 2026-12-18
+
+- Show **Endstop**, **Index**, and **Motor** as aligned status lights for both axes in **Compact View**, with the same colors and live states as **Full View**. Keep the short column headings readable and expose the state on hover.
+
 ## [2.2.10] — 2026-12-18
 
 - Give Target and the favorite tiles the same categories and order. Separate Stars from Radiosources and make Solar System favorites selectable in Target.
@@ -117,6 +121,7 @@ Hardware validation remains open for AxisDriver retreat, automatic repositioning
 
 - First phase of the Python application refactor, covering paths, logging and threads.
 
+[2.2.11]: https://github.com/stephanerey/Antrack/compare/2.2.10...2.2.11
 [2.2.10]: https://github.com/stephanerey/Antrack/compare/2.2.9...2.2.10
 [2.2.9]: https://github.com/stephanerey/Antrack/compare/2.2.8...2.2.9
 [2.2.8]: https://github.com/stephanerey/Antrack/compare/2.2.7...2.2.8
