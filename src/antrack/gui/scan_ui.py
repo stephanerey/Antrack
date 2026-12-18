@@ -65,6 +65,9 @@ _MOVE_DISPATCH_TIMEOUT_S = 10.0
 _TARGET_MAX_AGE_S = 1.0
 _SCAN_INTEGRATION_TOLERANCE_FACTOR = 2.0
 _SCAN_REFINEMENT_PHASES = {"grid_el", "fine"}
+_SCAN_INTERPOLATION_TOOLTIP = (
+    "Show the interpolated map and profiles when the scan finishes. Acquisition shows measured samples."
+)
 _SCAN_PHASE_TEXT = {
     "move": "MOVING",
     "settle": "SETTLING",
@@ -173,8 +176,7 @@ class ScanUiMixin:
         self.scan_save_button.setEnabled(False)
         self.scan_auto_export_checkbox = QCheckBox("Auto export CSV", config_group)
         self.scan_interpolate_checkbox = QCheckBox("Interpolate map", config_group)
-        self.scan_interpolate_checkbox.setEnabled(False)
-        self.scan_interpolate_checkbox.setToolTip("Available after a completed 2D scan.")
+        self.scan_interpolate_checkbox.setToolTip(_SCAN_INTERPOLATION_TOOLTIP)
         self.scan_repeat_checkbox = QCheckBox("Repeat While Tracking", config_group)
         self.scan_repeat_interval_spin = QDoubleSpinBox(config_group)
         self.scan_repeat_interval_spin.setRange(1.0, 3600.0)
@@ -331,19 +333,22 @@ class ScanUiMixin:
         )
         self.scan_horizontal_plot.addItem(self.scan_horizontal_theoretical_marker)
         self.scan_horizontal_plot.addItem(self.scan_horizontal_real_marker)
-        fit_pen = pg.mkPen(70, 235, 245, width=2, style=Qt.DashLine)
+        fit_color = (238, 125, 255)
+        fit_pen = pg.mkPen(*fit_color, width=2, style=Qt.DashLine)
         self.scan_horizontal_fit_curve = self.scan_horizontal_plot.plot(pen=fit_pen)
         self.scan_vertical_fit_curve = self.scan_vertical_plot.plot(pen=fit_pen)
-        self.scan_horizontal_fit_marker = pg.ScatterPlotItem(symbol="d", size=11, brush=pg.mkBrush(70, 235, 245), pen=pg.mkPen("k"))
-        self.scan_vertical_fit_marker = pg.ScatterPlotItem(symbol="d", size=11, brush=pg.mkBrush(70, 235, 245), pen=pg.mkPen("k"))
+        self.scan_horizontal_fit_marker = pg.ScatterPlotItem(symbol="d", size=11, brush=pg.mkBrush(*fit_color), pen=pg.mkPen("k"))
+        self.scan_vertical_fit_marker = pg.ScatterPlotItem(symbol="d", size=11, brush=pg.mkBrush(*fit_color), pen=pg.mkPen("k"))
         self.scan_horizontal_plot.addItem(self.scan_horizontal_fit_marker)
         self.scan_vertical_plot.addItem(self.scan_vertical_fit_marker)
         for marker in (self.scan_horizontal_fit_marker, self.scan_vertical_fit_marker):
             marker.setToolTip("Fitted peak")
         for marker in (self.scan_horizontal_real_marker, self.scan_vertical_real_marker):
             marker.setToolTip("Strongest measured sample on this profile")
+        for curve in (self.scan_horizontal_curve, self.scan_vertical_curve):
+            curve.setToolTip("Measured samples")
         for curve in (self.scan_horizontal_fit_curve, self.scan_vertical_fit_curve):
-            curve.setToolTip("Section through the fitted peak")
+            curve.setToolTip("Interpolated profile through the fitted peak")
         self.scan_horizontal_minus3_line = pg.InfiniteLine(angle=0, movable=False, pen=beam_pen)
         self.scan_horizontal_beam_left_line = pg.InfiniteLine(angle=90, movable=False, pen=beam_pen)
         self.scan_horizontal_beam_right_line = pg.InfiniteLine(angle=90, movable=False, pen=beam_pen)
@@ -528,7 +533,6 @@ class ScanUiMixin:
         self._scan_last_completed_result = None
         self._scan_saving_result = None
         self._scan_last_saved_path: Path | None = None
-        self._scan_visual_reset_pending = False
         self._scan_interpolated_heatmap = None
         self._scan_eta = ScanEtaEstimator()
         self._scan_plan_points = []
@@ -772,11 +776,9 @@ EL +1  o--o--o--o--o
         }
         self._scan_eta.reset(started_monotonic_s=time.monotonic())
         self._update_scan_eta_label(current=0, total=self._scan_progress_total)
-        self._scan_visual_reset_pending = bool(repeating)
-        if not repeating:
-            self._clear_scan_visuals_for_new_scan()
-            self._update_scan_error_plot(self._scan_error_history)
-            self._refresh_scan_path_visuals()
+        self._clear_scan_visuals_for_new_scan()
+        self._update_scan_error_plot(self._scan_error_history)
+        self._refresh_scan_path_visuals()
         self.scan_progress_label.setText(f"0/{len(self._scan_plan_points)}")
         self._scan_telemetry_id = uuid4().hex
         self._set_scan_config_controls_enabled(False)
@@ -786,8 +788,7 @@ EL +1  o--o--o--o--o
     def _clear_scan_visuals_for_new_scan(self) -> None:
         self.scan_heatmap_widget.clear()
         self._scan_interpolated_heatmap = None
-        self.scan_interpolate_checkbox.setEnabled(False)
-        self.scan_interpolate_checkbox.setToolTip("Available after a completed 2D scan.")
+        self._update_scan_interpolation()
         self._update_scan_profile_axes(self._scan_uses_tracking_relative(self._scan_active_config))
         self.scan_horizontal_curve.clear()
         self.scan_vertical_curve.clear()
@@ -795,7 +796,6 @@ EL +1  o--o--o--o--o
         self._reset_scan_profile_metric_ranges()
         self._reset_scan_postprocess_summary()
         self._update_profile_beam_items([], [], [], [])
-        self._scan_visual_reset_pending = False
 
     @staticmethod
     def _format_scan_duration(seconds: float | None) -> str:
@@ -812,12 +812,26 @@ EL +1  o--o--o--o--o
         remaining_text = self._format_scan_duration(snapshot.get("remaining_s"))
         estimated_end = snapshot.get("estimated_end_s")
         end_text = "--" if estimated_end is None else time.strftime("%H:%M:%S", time.localtime(float(estimated_end)))
-        lost_count = len(getattr(self, "_scan_lost_points", ()))
-        lost_text = f" | Lost: {lost_count}" if lost_count else ""
         self.scan_eta_label.setText(
-            f"Points: {int(current)} / {int(total)}{lost_text} | Elapsed: {elapsed_text} | "
+            f"{self._scan_point_count_text(current, total)} | Elapsed: {elapsed_text} | "
             f"Remaining: {remaining_text} | End: {end_text}"
         )
+
+    def _scan_point_count_text(self, current: int, total: int) -> str:
+        text = f"Points: {current} / {total}"
+        if self._scan_active_strategy() == "grid":
+            grid = sum(point.get("phase") != "grid_el" for point in getattr(self, "_scan_plan_points", ()))
+            if 0 < grid < total:
+                text += f" ({grid} grid + {total - grid} EL cut)"
+        lost = len(getattr(self, "_scan_lost_points", ()))
+        return f"{text} | Lost: {lost}" if lost else text
+
+    def _show_interrupted_scan_progress(self) -> None:
+        current = len(self._scan_samples) + len(getattr(self, "_scan_lost_points", ()))
+        total = max(current, self._scan_progress_total)
+        self._scan_progress_current = current
+        self.scan_progress_label.setText(f"{current}/{total}")
+        self.scan_eta_label.setText(self._scan_point_count_text(current, total))
 
     @staticmethod
     def _scan_uses_tracking_relative(config: dict | None) -> bool:
@@ -1333,7 +1347,7 @@ EL +1  o--o--o--o--o
         result = result if isinstance(result, dict) else {}
         samples = list(result.get("samples", self._scan_samples or []))
         measured, fitted = self._scan_comparison_peaks(result, samples)
-        use_fit = fitted is not None and self.scan_interpolate_checkbox.isChecked()
+        use_fit = fitted is not None and self._scan_shows_interpolation()
         peak = fitted if use_fit else measured
 
         strategy = str(result.get("strategy", self._scan_active_strategy()))
@@ -1586,10 +1600,6 @@ EL +1  o--o--o--o--o
             self.scan_metric_combo, self.scan_peak_estimator_combo,
         ):
             widget.setEnabled(enabled)
-        if enabled:
-            self._update_scan_interpolation()
-        else:
-            self.scan_interpolate_checkbox.setEnabled(False)
         self._refresh_scan_integration_label(active=not enabled)
 
     def _stop_scan_session(self) -> None:
@@ -1911,14 +1921,21 @@ EL +1  o--o--o--o--o
         return self._scan_combo_value(self.scan_strategy_combo, "grid") if hasattr(self, "scan_strategy_combo") else "grid"
 
     def _on_scan_interpolate_toggled(self, _checked: bool) -> None:
-        if self._scan_current_result and not self._scan_visual_reset_pending:
-            self._update_scan_interpolation()
+        self._update_scan_interpolation()
+        if self._scan_current_result:
             self._refresh_scan_path_visuals()
             self._update_scan_postprocess_summary(self._scan_current_result)
             self._update_scan_error_plot(self._scan_error_history)
 
+    def _scan_shows_interpolation(self) -> bool:
+        return bool(getattr(self, "_scan_current_result", None)) and self.scan_interpolate_checkbox.isChecked()
+
     def _update_scan_interpolation(self) -> None:
         result = self._scan_current_result or {}
+        tooltip = _SCAN_INTERPOLATION_TOOLTIP
+        if not self._scan_shows_interpolation():
+            self.scan_interpolate_checkbox.setToolTip(tooltip)
+            return
         heatmap = result.get("heatmap")
         has_grid = (
             result.get("strategy") in {"grid", "adaptive"}
@@ -1929,12 +1946,8 @@ EL +1  o--o--o--o--o
         if has_grid and self._scan_interpolated_heatmap is None:
             self._scan_interpolated_heatmap = interpolate_heatmap(heatmap)
         has_fit = bool((result.get("peak_estimate") or {}).get("interpolation_used"))
-        available = bool(result) and (self._scan_interpolated_heatmap is not None or has_fit)
-        tooltip = (
-            "Interpolate supported grid cells and show fitted profiles. Theoretical Error uses the fitted peak when available."
-            if available else "Interpolation is available when a completed scan has sufficient measurements."
-        )
-        self.scan_interpolate_checkbox.setEnabled(available)
+        if self._scan_interpolated_heatmap is None and not has_fit:
+            tooltip = "The completed scan has insufficient data for interpolation. Measured samples are shown."
         self.scan_interpolate_checkbox.setToolTip(tooltip)
 
     def _refresh_scan_path_visuals(self) -> None:
@@ -1957,7 +1970,7 @@ EL +1  o--o--o--o--o
         self.scan_heatmap_widget.set_scan_bounds(x_min, x_max, y_min, y_max)
         current_result = getattr(self, "_scan_current_result", None) or {}
         strategy = current_result.get("strategy", self._scan_active_strategy())
-        show_interpolation = current_result and self.scan_interpolate_checkbox.isChecked()
+        show_interpolation = self._scan_shows_interpolation()
         image = self._scan_interpolated_heatmap if show_interpolation else None
         if strategy == "spiral":
             image = current_result.get("heatmap")
@@ -1988,7 +2001,7 @@ EL +1  o--o--o--o--o
             )
             self.scan_heatmap_widget.set_sample_cells(
                 [coords for coords, _value, _phase in dots], [value for _coords, value, _phase in dots],
-                size=symbol_size, levels=levels,
+                size=symbol_size, levels=levels, elevation_cut=strategy == "grid",
             )
         lost_raster = [coords for coords, phase in lost if phase not in _SCAN_REFINEMENT_PHASES] if strategy in {"grid", "adaptive"} else []
         width, height = self._scan_grid_cell_size()
@@ -2181,8 +2194,6 @@ EL +1  o--o--o--o--o
         }
 
     def _on_scan_point_measured(self, sample: dict) -> None:
-        if self._scan_visual_reset_pending:
-            self._clear_scan_visuals_for_new_scan()
         if sample.get("status") == "lost":
             self._scan_lost_points.append(sample)
             self.scan_last_measurement_label.setText(f"Point lost after {sample['attempts']} SDR attempts")
@@ -2237,8 +2248,7 @@ EL +1  o--o--o--o--o
         planned_segment = snapshot.get("planned_segment")
         if planned_segment:
             self._scan_plan_points.extend(planned_segment)
-        if not self._scan_visual_reset_pending:
-            self._refresh_scan_path_visuals()
+        self._refresh_scan_path_visuals()
         coords = self._scan_plot_coordinates(point)
         if coords is None:
             self.scan_progress_label.setText(f"{current}/{total}")
@@ -2265,13 +2275,8 @@ EL +1  o--o--o--o--o
         self._scan_current_stage = "error"
         self._set_scan_phase_label("error")
         self._scan_current_point = None
-        if not self._scan_visual_reset_pending:
-            self._refresh_scan_path_visuals()
-        current = int(getattr(self, "_scan_progress_current", 0))
-        total = int(getattr(self, "_scan_progress_total", 0))
-        self.scan_progress_label.setText(f"{current}/{total}")
-        lost_count = len(getattr(self, "_scan_lost_points", ()))
-        self.scan_eta_label.setText(f"Points: {len(self._scan_samples) + lost_count} / {total}")
+        self._refresh_scan_path_visuals()
+        self._show_interrupted_scan_progress()
         self.status_bar.showMessage(detail, 5000)
 
     def _on_scan_completed(self, result: dict) -> None:
@@ -2325,7 +2330,7 @@ EL +1  o--o--o--o--o
     def _update_scan_error_plot(self, error_trace: list[dict]) -> None:
         points = self._scan_error_points(error_trace)
         self.scan_error_peak_mode_label.setText(
-            "Interpolated peaks where available" if self.scan_interpolate_checkbox.isChecked() else "Measured peaks"
+            "Interpolated peaks where available" if self._scan_shows_interpolation() else "Measured peaks"
         )
         y_extent = max(0.1, float(self.scan_span_spin.value()) / 2.0)
         self.scan_az_history_plot.setYRange(-y_extent, y_extent, padding=0.0)
@@ -2344,7 +2349,7 @@ EL +1  o--o--o--o--o
         self.scan_el_error_curve.setData(el_x, el_y)
 
     def _scan_error_points(self, error_trace: list[dict]) -> list[dict]:
-        use_fit = self.scan_interpolate_checkbox.isChecked()
+        use_fit = self._scan_shows_interpolation()
         return [(point.get("_fitted_peak") or point) if use_fit else point
                 for point in error_trace if isinstance(point, dict)]
 
@@ -2502,17 +2507,12 @@ EL +1  o--o--o--o--o
             self._cancel_scan_repeat_countdown()
             self._reset_scan_probe_offset(stop_fixed_positioner=True)
             self._scan_current_point = None
-            if not self._scan_visual_reset_pending:
-                self._refresh_scan_path_visuals()
+            self._refresh_scan_path_visuals()
         if state == "stopped" and self._scan_current_stage not in {"idle", "stopped", "completed", "error"}:
             self._scan_current_stage = "stopped"
             self._set_scan_phase_label("stopped")
             self._show_scan_outcome("Scan stopped.")
-            self.scan_progress_label.setText(f"{self._scan_progress_current}/{self._scan_progress_total}")
-            self.scan_eta_label.setText(
-                f"Points: {self._scan_progress_current} / {self._scan_progress_total} | "
-                "Elapsed: -- | Remaining: -- | End: --"
-            )
+            self._show_interrupted_scan_progress()
         elif state == "stopped" and self._scan_current_stage == "completed":
             self._set_scan_phase_label("completed")
         if state != "error" and self._scan_current_stage != "error":

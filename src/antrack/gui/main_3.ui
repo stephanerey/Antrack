@@ -643,10 +643,10 @@
                <widget class="QLabel" name="label_antenna_endstop_el">
                 <property name="geometry">
                  <rect>
-                  <x>115</x>
-                  <y>120</y>
-                  <width>31</width>
-                  <height>21</height>
+                  <x>193</x>
+                  <y>123</y>
+                  <width>14</width>
+                  <height>14</height>
                  </rect>
                 </property>
                 <property name="font">
@@ -664,7 +664,7 @@
                  <enum>QFrame::NoFrame</enum>
                 </property>
                 <property name="text">
-                 <string>000</string>
+                 <string/>
                 </property>
                 <property name="alignment">
                  <set>Qt::AlignCenter</set>
@@ -673,10 +673,10 @@
                <widget class="QLabel" name="label_antenna_endstop_az">
                 <property name="geometry">
                  <rect>
-                  <x>185</x>
-                  <y>120</y>
-                  <width>31</width>
-                  <height>21</height>
+                  <x>123</x>
+                  <y>123</y>
+                  <width>14</width>
+                  <height>14</height>
                  </rect>
                 </property>
                 <property name="font">
@@ -694,7 +694,7 @@
                  <enum>QFrame::NoFrame</enum>
                 </property>
                 <property name="text">
-                 <string>000</string>
+                 <string/>
                 </property>
                 <property name="alignment">
                  <set>Qt::AlignCenter</set>
@@ -786,7 +786,7 @@
                  </font>
                 </property>
                 <property name="text">
-                 <string>Endstop Status</string>
+                 <string>Endstop</string>
                 </property>
                 <property name="alignment">
                  <set>Qt::AlignLeading|Qt::AlignLeft|Qt::AlignVCenter</set>
@@ -1358,24 +1358,6 @@
              <height>135</height>
             </size>
            </property>
-           <property name="currentIndex">
-            <number>2</number>
-           </property>
-           <widget class="QWidget" name="tab_7">
-            <attribute name="title">
-             <string>Celestial Objects</string>
-            </attribute>
-           </widget>
-           <widget class="QWidget" name="tab_8">
-            <attribute name="title">
-             <string>Artificial Satellites</string>
-            </attribute>
-           </widget>
-           <widget class="QWidget" name="tab_9">
-            <attribute name="title">
-             <string>Solar System</string>
-            </attribute>
-           </widget>
           </widget>
          </item>
         </layout>

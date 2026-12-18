@@ -16,6 +16,8 @@ from antrack.tracking.reacquisition import (
 
 
 REPOSITIONING_SECTION = "AXIS_REPOSITIONING"
+ELEVATION_DISPLAY_MIN_DEG = -10.0
+ELEVATION_DISPLAY_MAX_DEG = 100.0
 _TURN_TOLERANCE_DEG = 1e-9
 
 
@@ -113,20 +115,26 @@ def axis_motion_envelope(
     az_offset, el_offset = load_position_offsets(settings)
     envelope = MotionEnvelope(
         *azimuth, az_offset_deg=az_offset, el_offset_deg=el_offset,
-        el_min_deg=el_min, el_max_deg=el_max,
+        el_min_deg=el_min, el_max_deg=el_max, el_soft_limits_deg=elevation,
     )
     return envelope, ""
+
+
+def elevation_display_sectors(lower: float, upper: float) -> tuple[tuple[float, float], ...]:
+    """Clip the forbidden regions outside the soft limits to the elevation display."""
+    display_min, display_max = ELEVATION_DISPLAY_MIN_DEG, ELEVATION_DISPLAY_MAX_DEG
+    return tuple(
+        (start, end)
+        for start, end in ((display_min, min(lower, display_max)), (max(upper, display_min), display_max))
+        if start < end
+    )
 
 
 def _axis_preview_limits(envelope: MotionEnvelope) -> PreviewLimits:
     azimuth = ()
     if envelope.az_max_deg - envelope.az_min_deg < 360.0 - _TURN_TOLERANCE_DEG:
         azimuth = ((envelope.az_max_deg % 360.0, envelope.az_min_deg % 360.0),)
-    elevation = tuple(
-        (lower, upper)
-        for lower, upper in ((0.0, envelope.el_min_deg), (envelope.el_max_deg, 90.0))
-        if lower < upper
-    )
+    elevation = elevation_display_sectors(*(envelope.el_soft_limits_deg or (envelope.el_min_deg, envelope.el_max_deg)))
     return PreviewLimits(
         azimuth, elevation, envelope.az_offset_deg, envelope.el_offset_deg,
         az_min_deg=envelope.az_min_deg, az_max_deg=envelope.az_max_deg,

@@ -1,5 +1,15 @@
 # Antrack changelog
 
+## [2.2.10] — 2026-12-18
+
+- Give Target and the favorite tiles the same categories and order. Separate Stars from Radiosources and make Solar System favorites selectable in Target.
+- List all 118,218 local Hipparcos entries in Target, searchable by HIP identifier and available names.
+- Add **Save Current Position…** and **Delete Reference…** to **User References**. Save the antenna's measured position as a named tile, or remove a saved reference and free its slot.
+- Show independent **Endstop** and **Motor** indicators on each axis in the full and compact views. Align the Endstop indicators with their actual AZ and EL columns.
+- Display the lower and upper Axis elevation forbidden sectors in Axis readback and on the −10° to 100° elevation gauge. Show the signed Axis travel separately when the automatic planning envelope is narrower.
+- Keep **Interpolate map** available during acquisition and repeat cycles. Apply the selected view at scan completion, with contrasting fitted profiles and fitted pointing error where available.
+- Distinguish GRID raster cells from elevation-cut samples and show the planned count for each. When a scan stops, count finished points and identify SDR losses separately.
+
 ## [2.2.9] — 2026-12-17
 
 - Apply only the tracking changes approved for the current cycle. Other requests keep their idle boundary. Stop invalidates outstanding cycle approvals and Reload shows differences from the active values.
@@ -107,6 +117,7 @@ Hardware validation remains open for AxisDriver retreat, automatic repositioning
 
 - First phase of the Python application refactor, covering paths, logging and threads.
 
+[2.2.10]: https://github.com/stephanerey/Antrack/compare/2.2.9...2.2.10
 [2.2.9]: https://github.com/stephanerey/Antrack/compare/2.2.8...2.2.9
 [2.2.8]: https://github.com/stephanerey/Antrack/compare/2.2.7...2.2.8
 [2.2.7]: https://github.com/stephanerey/Antrack/compare/2.2.6...2.2.7

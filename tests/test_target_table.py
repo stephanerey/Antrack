@@ -2,12 +2,14 @@ from concurrent.futures import Future
 from types import SimpleNamespace
 
 import pytest
-from PyQt5.QtCore import QObject, Qt, pyqtSignal
+from PyQt5.QtCore import QObject, QSettings, Qt, pyqtSignal
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QTabWidget
 
+from antrack.gui.favorites import FavoriteTargets
 from antrack.gui.target_table import PREVIEW_LIMIT, TargetEntry, TargetTable
 from antrack.gui.tracking_ui import TrackingUiMixin
+from antrack.gui.widgets.multi_track_card import FavoriteTrackStrip, MultiTrackTabsManager
 
 
 class FakeEphemeris(QObject):
@@ -19,6 +21,7 @@ class FakeEphemeris(QObject):
         self.started = []
         self.stopped = []
         self.browsed = []
+        self.star_catalog_calls = 0
         self.context_id = 1
 
     def tle_groups(self, *, cached_only=False):
@@ -35,6 +38,17 @@ class FakeEphemeris(QObject):
 
     def sc_list_spacecrafts(self, group):
         return ["Voyager 1", "JUNO"] if group == "Active" else ["Cassini"]
+
+    def star_catalog_entries(self):
+        self.star_catalog_calls += 1
+        return [("Polaris", "Polaris (HIP 11767)"), ("HIP 118322", "HIP 118322")]
+
+    def rs_groups(self):
+        return ["Calibrators"]
+
+    def rs_list_sources(self, group):
+        assert group == "Calibrators"
+        return ["Cassiopeia A"]
 
     def data_status(self, _object_type, _group):
         return {"source": "Fixture"}
@@ -93,10 +107,55 @@ def test_table_mouse_and_keyboard_request_one_selection_each_without_programmati
     assert [entry.query for entry in requested] == ["Venus", "Venus", "Venus"]
 
 
+def test_catalog_category_order_and_favorites_follow_the_same_tiles(browser, tmp_path):
+    table, service = browser
+    tabs = QTabWidget()
+    tabs.resize(1500, 210)
+    favorites = FavoriteTargets(QSettings(str(tmp_path / "favorites.ini"), QSettings.IniFormat))
+    manager = MultiTrackTabsManager(service, lambda *_: None, tabs)
+    manager.bind_favorites(favorites)
+    table.bind_favorites(favorites)
+    categories = ["Solar System", "Satellites", "Spacecrafts (DSN)", "Stars", "Radiosources"]
+    assert [table.type_combo.itemText(i) for i in range(table.type_combo.count())] == categories
+    assert [tabs.tabText(i) for i in range(tabs.count())] == [*categories, "User References"]
+
+    def toggle(query, checked):
+        row = next(i for i, entry in enumerate(table.model.rows) if entry.query == query)
+        assert table.model.setData(table.model.index(row, 0), checked, Qt.CheckStateRole)
+
+    solar = tabs.widget(0).findChild(FavoriteTrackStrip)
+    assert any(card.target_query == "Sun" for card in solar.cards.values())
+    toggle("Sun", Qt.Unchecked)
+    assert all(card.target_query != "Sun" for card in solar.cards.values())
+
+    table.type_combo.setCurrentText("Stars")
+    table._finish_catalog()
+    table.search.setText("HIP118322")
+    assert [row.query for row in table.model.rows] == ["HIP 118322"]
+    toggle("HIP 118322", Qt.Checked)
+    stars = tabs.widget(3).findChild(FavoriteTrackStrip)
+    expected_stars = ["Sirius", "Polaris", "Betelgeuse", "HIP 118322"]
+    assert [card.target_query for card in stars.cards.values()] == expected_stars
+
+    table.type_combo.setCurrentText("Radiosources")
+    table._finish_catalog()
+    toggle("Cassiopeia A", Qt.Checked)
+    radiosources = tabs.widget(4).findChild(FavoriteTrackStrip)
+    assert [card.target_query for card in radiosources.cards.values()] == ["Cassiopeia A"]
+    assert [card.target_query for card in stars.cards.values()] == expected_stars
+
+    table.type_combo.setCurrentText("Stars")
+    table.refresh_catalog()
+    assert service.star_catalog_calls == 1
+    assert table.entry_for("Star", "11767").query == "Polaris"
+    manager.stop_all()
+    tabs.close()
+
+
 def test_satellite_identity_survives_catalog_rename_and_refresh_without_applying(browser):
     table, _ = browser
     service = table._ephem
-    table.type_combo.setCurrentText("Artificial Satellite")
+    table.type_combo.setCurrentText("Satellites")
     table._finish_catalog()
     requested = []
     table.target_requested.connect(requested.append)
@@ -117,7 +176,7 @@ def test_satellite_identity_survives_catalog_rename_and_refresh_without_applying
 
 def test_viewport_is_bounded_and_never_uses_live_subscriptions(browser, app):
     table, service = browser
-    table.type_combo.setCurrentText("Artificial Satellite")
+    table.type_combo.setCurrentText("Satellites")
     table._finish_catalog()
     app.processEvents()
     table._poll_browse()
@@ -151,7 +210,7 @@ def test_positions_fill_the_viewport_before_a_single_forecast(browser):
 
 def test_selection_filter_and_return_keep_valid_poses_without_resetting_scroll(browser, app):
     table, _ = browser
-    table.type_combo.setCurrentText("Artificial Satellite")
+    table.type_combo.setCurrentText("Satellites")
     table._finish_catalog()
     app.processEvents()
     table.view.scrollToBottom()
@@ -174,7 +233,7 @@ def test_selection_filter_and_return_keep_valid_poses_without_resetting_scroll(b
 
 def test_spacecraft_browsing_uses_local_previews_and_shows_primary_pose(browser):
     table, service = browser
-    table.type_combo.setCurrentText("Spacecraft")
+    table.type_combo.setCurrentText("Spacecrafts (DSN)")
     table._finish_catalog()
     table._poll_browse()
     table._poll_browse()
@@ -198,7 +257,7 @@ def test_visible_spacecraft_requests_refresh_and_shows_download_progress(browser
     service.spacecraft_refresh_status = lambda _name: "queued"
     service.browse_pose = lambda *_args, **_kwargs: {"az": None, "el": None, "data_error": "No local trajectory"}
 
-    table.type_combo.setCurrentText("Spacecraft")
+    table.type_combo.setCurrentText("Spacecrafts (DSN)")
     table._finish_catalog()
     table._poll_browse()
     table._poll_browse()
@@ -301,7 +360,7 @@ def test_favorite_checkbox_does_not_select_or_reorder_targets(browser, app):
             self.changed.emit(kind, query, enabled)
 
     table, _ = browser
-    table.type_combo.setCurrentText("Artificial Satellite")
+    table.type_combo.setCurrentText("Satellites")
     table._finish_catalog()
     app.processEvents()
     selected = set()

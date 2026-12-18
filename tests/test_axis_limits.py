@@ -87,7 +87,7 @@ def test_wrapped_axis_ccw_word_uses_axis_limits_instead_of_local_settings():
     assert source == "axis"
     assert (envelope.az_min_deg, envelope.az_max_deg) == (-9.0, 326.0)
     assert preview.az_forbidden == ((326.0, 351.0),)
-    assert preview.el_forbidden == ((85.0, 90.0),)
+    assert preview.el_forbidden == ((-10.0, 0.0), (85.0, 100.0))
     assert batch["AZ"]["ccw_deg"] == -304.36
 
 
@@ -106,7 +106,7 @@ def test_firmware_geometry_takes_precedence_and_local_override_or_invalid_readba
 
     assert source == "axis"
     assert preview.az_forbidden == ((350.0, 20.0),)
-    assert preview.el_forbidden == ((0.0, 10.0), (80.0, 90.0))
+    assert preview.el_forbidden == ((-10.0, 10.0), (80.0, 100.0))
     assert envelope.az_forbidden == envelope.el_forbidden == ()
 
     disabled = {"limits": batch, "connected": True, "axes": {"EL": {"registers": {104: {"value": 0}}}}}
@@ -164,6 +164,21 @@ def test_signed_elevation_travel_is_intersected_with_safety_span():
     assert not reason
     assert (envelope.el_min_deg, envelope.el_max_deg) == (0.0, 90.0)
     assert (batch["EL"]["ccw_deg"], batch["EL"]["cw_deg"]) == (-5, 95)
+
+
+@pytest.mark.parametrize(("el", "sectors"), [
+    ((-0.2, 75.0), ((-10.0, -0.2), (75.0, 100.0))),
+    ((-20.0, 75.0), ((75.0, 100.0),)),
+    ((4.0, 120.0), ((-10.0, 4.0),)),
+    ((-10.0, 100.0), ()),
+])
+def test_axis_display_sectors_preserve_signed_soft_limits_and_clip_to_gauge(el, sectors):
+    preview, envelope, source = effective_axis_limits({}, _batch(el=el))
+
+    assert source == "axis"
+    assert preview.el_forbidden == sectors
+    assert envelope.el_soft_limits_deg == el
+    assert (preview.el_min_deg, preview.el_max_deg) == (max(0.0, el[0]), min(90.0, el[1]))
 
 
 def test_full_turn_has_no_display_sector_but_constrains_route_to_actual_turn():

@@ -1,4 +1,5 @@
 from pathlib import Path
+from time import monotonic
 from types import SimpleNamespace
 
 import pytest
@@ -15,10 +16,9 @@ from antrack.gui.connection_ui import (
     format_antenna_endpoint_summary,
     format_axis_index_status,
     format_axis_index_tooltip,
-    format_axis_operational_tooltip,
     format_position_offset_indicator,
 )
-from antrack.core.antenna.operational_status import decode_axis_operational_status
+from antrack.gui.ui_styles import green_label_color, lightgrey_label_color, red_label_color
 
 
 def test_accept_antenna_feedback_rejects_samples_queued_before_calibration_change():
@@ -228,22 +228,55 @@ def test_antenna_telemetry_to_dict_includes_index_fields():
     assert payload["index_el"] == 2
 
 
-def test_axis_operational_tooltip_contains_raw_details_and_timestamp():
-    status = decode_axis_operational_status(
-        "AZ",
-        endstop=2,
-        motor_alarm=20,
-        modbus_status=1,
-        updated_monotonic=10.0,
-        updated_timestamp=1_700_000_000.0,
-        now_monotonic=10.5,
-        stale_timeout_s=2.0,
-    )
+def test_axis_panel_displays_independent_endstop_and_motor_indicators(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
 
-    tooltip = format_axis_operational_tooltip(status)
+    class Window(QMainWindow, ConnectionUiMixin):
+        pass
 
-    assert "AZ axis status: ALARM" in tooltip
-    assert "Endstop active (raw code 2)" in tooltip
-    assert "Motor alarm active (raw code 20)" in tooltip
-    assert "Raw endstop: 2" in tooltip
-    assert "Last update:" in tooltip
+    window = Window()
+    loadUi(str(Path(__file__).resolve().parents[1] / "src/antrack/gui/main_3.ui"), window)
+    window.selected_antenna_mode = lambda: "axis_driver"
+    window._reset_reference_latches()
+    window._setup_reference_status_panel()
+    window._refresh_tracking_permission_ui = lambda _permission: None
+    permissions = []
+    window._handle_active_tracking_permission = permissions.append
+    window.status_bar = window.statusBar()
+    window.show()
+    app.processEvents()
+    assert window.label_LocalTime_25.text() == "Endstop"
+    assert window.label_antenna_axis_status_title.text() == "Motor"
+    assert window.label_antenna_endstop_az.x() == window.label_antenna_index_az.x()
+    assert window.label_antenna_endstop_el.x() == window.label_antenna_index_el.x()
+
+    feedback = {
+        "endstop_az": 0, "endstop_el": 1, "motor_alarm_az": 1, "motor_alarm_el": 0,
+        "index_az": 1, "index_el": 1, "modbus_status_az": 1, "modbus_status_el": 1,
+        "status_update_monotonic": monotonic(), "status_update_timestamp": 1_700_000_000.0,
+    }
+    window._refresh_reference_status_panel(feedback)
+    assert window.label_antenna_endstop_az.accessibleDescription() == "Disabled"
+    assert "background-color: #eef6fc" in window.label_antenna_endstop_az.styleSheet()
+    assert window.label_antenna_endstop_el.accessibleDescription() == "Monitoring"
+    assert window.label_antenna_endstop_el.styleSheet() == green_label_color
+    assert window.label_antenna_status_az.styleSheet() == red_label_color
+    assert window.label_antenna_status_el.styleSheet() == green_label_color
+
+    window._refresh_reference_status_panel({**feedback, "endstop_az": 2, "endstop_el": 3, "motor_alarm_az": 0})
+    assert window.label_antenna_endstop_az.styleSheet() == red_label_color
+    assert window.label_antenna_endstop_el.styleSheet() == red_label_color
+    assert "Forced return" in window.label_antenna_endstop_el.toolTip()
+    assert "Last update:" in window.label_antenna_endstop_el.toolTip()
+    assert window.label_antenna_status_az.styleSheet() == green_label_color
+    assert window.label_antenna_endstop_el.text() == ""
+    assert window.label_antenna_index_az.accessibleDescription() == "REF"
+    assert permissions[-1].forced_return_axes == ("EL",)
+    assert not permissions[-1].allowed
+
+    window._refresh_reference_status_panel({**feedback, "status_update_monotonic": monotonic() - 20})
+    assert window.label_antenna_endstop_az.styleSheet() == lightgrey_label_color
+    assert window.label_antenna_status_el.styleSheet() == lightgrey_label_color
+    assert window.label_antenna_status_el.accessibleDescription() == "Unavailable"
+    window.close()

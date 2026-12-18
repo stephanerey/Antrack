@@ -7,6 +7,8 @@ from PyQt5.QtWidgets import QApplication
 from antrack.core.axis.axis_driver_constants import ENDSTOP_REGISTER, MOTION_STATE_REGISTER, RELEASE_REGISTER
 from antrack.gui.axis_parameters_ui import AxisParametersPage
 from antrack.gui.connection_ui import ConnectionUiMixin
+from antrack.gui.widgets.angle_gauge_widget import AngleGauge
+from antrack.tracking.axis_limits import effective_axis_limits
 
 
 def test_axis_parameters_tab_reports_cached_values_and_ignores_replaced_controller():
@@ -59,7 +61,7 @@ def test_axis_parameters_tab_reports_cached_values_and_ignores_replaced_controll
         assert values_for("Effective limits source")[0] == "Axis RS485"
         assert values_for("CW soft limit")[:2] == ("328.50", "82.00")
         assert values_for("CCW soft limit")[:2] == ("-20.00", "4.50")
-        assert values_for("Active forbidden sectors")[:2] == ("328.5…340", "0…4.5, 82…90")
+        assert values_for("Active forbidden sectors")[:2] == ("328.5…340", "-10...4.5, 82...100")
         assert values_for("Mechanical travel for preview")[:2] == ("-20…328.5", "4.5…82")
 
         future = Future()
@@ -77,8 +79,8 @@ def test_axis_parameters_tab_reports_cached_values_and_ignores_replaced_controll
 
 
 @pytest.mark.parametrize(("selection", "source", "active", "travel"), [
-    ("auto", "Axis RS485", ("326…351", "85…90"), ("-9…326", "0…85")),
-    ("local", "Local settings", ("325…352", "-10…0, 85…100"), ("—", "—")),
+    ("auto", "Axis RS485", ("326…351", "-10...-0.2, 75...100"), ("-9…326", "0…75")),
+    ("local", "Local settings", ("325…352", "-10...0, 85...100"), ("—", "—")),
 ])
 def test_axis_parameters_distinguishes_wrapped_readback_from_effective_limits(selection, source, active, travel):
     app = QApplication.instance() or QApplication([])
@@ -86,7 +88,7 @@ def test_axis_parameters_distinguishes_wrapped_readback_from_effective_limits(se
         "connected": True,
         "limits": {
             "AZ": {"cw_deg": 326.0, "ccw_deg": -304.36, "cw_raw": 32600, "ccw_raw": 35100, "endstop_raw": 1},
-            "EL": {"cw_deg": 85.0, "ccw_deg": 0.0, "cw_raw": 8500, "ccw_raw": 0, "endstop_raw": 1},
+            "EL": {"cw_deg": 75.0, "ccw_deg": -0.2, "cw_raw": 7500, "ccw_raw": 65516, "endstop_raw": 1},
             "measured_at": 1_700_000_000.0,
             "age_s": 0.4,
         },
@@ -105,8 +107,12 @@ def test_axis_parameters_distinguishes_wrapped_readback_from_effective_limits(se
             for row in range(page.table.rowCount())
         }
         assert rows["Effective limits source"][:2] == (source, source)
-        assert rows["CW soft limit"][:2] == ("326.00", "85.00")
-        assert rows["CCW soft limit"][:4] == ("351.00", "0.00", "°", "RS485 · FC03 · 109 (wrapped AZ)")
+        assert rows["CW soft limit"][:2] == ("326.00", "75.00")
+        assert rows["CCW soft limit"][:4] == ("351.00", "-0.20", "°", "RS485 · FC03 · 109 (wrapped AZ)")
+        if selection == "auto":
+            assert rows["Axis soft travel"][:2] == ("-9…326", "-0.2…75")
+        else:
+            assert "Axis soft travel" not in rows
         assert rows["Active forbidden sectors"][:2] == active
         assert rows["Local forbidden sectors"][:2] == ("325…352", "-10…0, 85…100")
         assert rows["Mechanical travel for preview"][:2] == travel
@@ -133,3 +139,24 @@ def test_preview_stationary_check_rejects_stale_or_moving_readback():
     assert not stationary(owner)
     el.update(value=100, age_s=0.2)
     assert not stationary(owner)
+
+
+def test_elevation_gauge_clips_axis_sectors_after_applying_pointing_offset():
+    app = QApplication.instance() or QApplication([])
+    gauge = AngleGauge(start_angle_deg=-10, span_angle=110)
+    snapshot = {
+        "limits": {
+            "AZ": {"cw_raw": 30000, "ccw_raw": 3000, "cw_deg": 300.0, "ccw_deg": 30.0, "endstop_raw": 1},
+            "EL": {"cw_raw": 7500, "ccw_raw": 65516, "cw_deg": 75.0, "ccw_deg": -0.2, "endstop_raw": 1},
+            "measured_at": 1_700_000_000.0, "age_s": 0.4,
+        },
+    }
+    settings = {"ANTENNA": {"el_position_offset": 2.0}}
+    limits = effective_axis_limits(settings, snapshot)
+    owner = SimpleNamespace(current_axis_limits=lambda: limits, g2=gauge)
+    try:
+        ConnectionUiMixin._refresh_effective_axis_limits(owner)
+        app.processEvents()
+        assert gauge._forbidden == [(-10.0, 1.8), (77.0, 100.0)]
+    finally:
+        gauge.close()

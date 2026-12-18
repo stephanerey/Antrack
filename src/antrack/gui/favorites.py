@@ -6,13 +6,16 @@ import json
 
 from PyQt5.QtCore import QObject, QSettings, pyqtSignal
 
+from antrack.gui.target_categories import SOLAR_SYSTEM_BODIES, TARGET_CATEGORIES
+from antrack.tracking.hipparcos_catalog import hipparcos_star_id
 from antrack.utils.qt_settings import open_qt_preferences
 
 
 _SETTINGS_KEY = "Target/FavoritesV1"
 _READ_SAVED = object()
-_SUPPORTED_TYPES = frozenset(("Artificial Satellite", "Star", "Radio Source", "Reference", "Spacecraft"))
+_SUPPORTED_TYPES = frozenset(kind for kind, _ in TARGET_CATEGORIES) | {"Reference"}
 _DEFAULTS = {
+    "Solar System": SOLAR_SYSTEM_BODIES,
     "Artificial Satellite": (
         ("25544", "ISS"), ("43013", "NOAA 20"), ("54234", "NOAA 21"),
         ("27848", "CUBESAT"), ("43700", "ES'HAIL 2"),
@@ -20,6 +23,12 @@ _DEFAULTS = {
     "Star": ("Sirius", "Polaris", "Betelgeuse"),
     "Spacecraft": ("Voyager 1", "Voyager 2", "New Horizons", "JUICE", "BepiColombo (MPO + Mio)"),
 }
+
+
+def _query_key(object_type: str, query: str) -> str:
+    if object_type == "Star" and (hip_id := hipparcos_star_id(query)) is not None:
+        return f"hip {hip_id}"
+    return query.strip().casefold()
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,11 +94,15 @@ class FavoriteTargets(QObject):
             records = json.loads(raw) if isinstance(raw, str) else None
         except ValueError:
             records = None
+        seeded = {
+            kind: [[value, value] if isinstance(value, str) else list(value) for value in values]
+            for kind, values in {**_DEFAULTS, **defaults}.items()
+        }
         if not isinstance(records, dict):
-            records = {
-                kind: [[value, value] if isinstance(value, str) else list(value) for value in values]
-                for kind, values in {**_DEFAULTS, **defaults}.items()
-            }
+            records = seeded
+        else:
+            # Profiles from before the Solar System checklist have an implicit full set.
+            records.setdefault("Solar System", seeded["Solar System"])
         targets = {}
         for kind, values in records.items():
             if not self.supports(kind) or not isinstance(values, list):
@@ -98,12 +111,12 @@ class FavoriteTargets(QObject):
             for record in values:
                 if isinstance(record, list) and len(record) == 2 and all(isinstance(field, str) and field for field in record):
                     query, label = record
-                    targets[kind][query.casefold()] = FavoriteTarget(kind, query, label)
+                    targets[kind][_query_key(kind, query)] = FavoriteTarget(kind, query, label)
         return targets
 
     def _find_key(self, object_type: str, query: str, label: str | None) -> str | None:
         group = self._targets.get(object_type, {})
-        key = query.strip().casefold()
+        key = _query_key(object_type, query)
         if key in group:
             return key
         # Match settings saved with a satellite name before its NORAD ID was known.
@@ -125,12 +138,13 @@ class FavoriteTargets(QObject):
         previous = self._find_key(object_type, query, label)
         label = label.strip() if label else ""
         entry = FavoriteTarget(object_type, query, label or query)
+        key = _query_key(object_type, query)
         if enabled:
-            if previous == query.casefold() and group[previous] == entry:
+            if previous == key and group[previous] == entry:
                 return
             if previous is not None:
                 group.pop(previous)
-            group[query.casefold()] = entry
+            group[key] = entry
         elif previous is not None:
             group.pop(previous)
         else:

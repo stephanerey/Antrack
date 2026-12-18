@@ -1,8 +1,11 @@
 from types import SimpleNamespace
+from threading import Lock
 
+import pandas as pd
 import pytest
 from skyfield.api import load, wgs84
 
+from antrack.tracking import ephemeris_service
 from antrack.tracking.ephemeris_service import EphemerisService
 from antrack.tracking.satellites import TLERepository
 
@@ -14,7 +17,48 @@ def _service(observer, *, tle_repo=None, spacecraft_repo=None):
     service._tle_repo = tle_repo
     service._rs_catalog = None
     service._sc_repo = spacecraft_repo
+    service._hip_df = None
+    service._hip_entries = None
+    service._hip_lock = Lock()
+    service._star_cache = {}
     return service
+
+
+def test_stars_use_the_entire_local_catalogue_with_stable_queries(tmp_path, monkeypatch):
+    catalogue = tmp_path / "hip_main.dat"
+    catalogue.write_bytes(b"synthetic local catalogue")
+    monkeypatch.setattr(ephemeris_service, "get_ephemeris_dir", lambda: tmp_path)
+    reads = []
+
+    def read(file):
+        reads.append(file.read())
+        return pd.DataFrame(
+            {"ra_hours": [2.5, 0.1, float("nan")], "dec_degrees": [89.2, 1.2, float("nan")],
+             "epoch_year": [1991.25, 1991.25, 1991.25]}, index=[11767, 1, 118322],
+        )
+
+    monkeypatch.setattr(ephemeris_service.hipparcos, "load_dataframe", read)
+    service = _service(None)
+    rows = service.star_catalog_entries()
+    assert rows == (("Polaris", "Polaris (HIP 11767)"), ("HIP 1", "HIP 1"), ("HIP 118322", "HIP 118322"))
+    assert service.star_catalog_entries() is rows
+    assert service.data_status("Star")["count"] == 3
+    assert reads == [b"synthetic local catalogue"]
+    assert service._resolve_star("Polaris") is service._resolve_star("HIP 11767")
+    assert service._resolve_star("11767").ra.hours == pytest.approx(2.5)
+    assert service._resolve_star("HIP 1").dec.degrees == pytest.approx(1.2)
+    assert service._resolve_star("HIP 118322") is None
+
+
+def test_stars_with_missing_catalogue_do_not_download_or_create_files(tmp_path, monkeypatch):
+    catalogue_dir = tmp_path / "missing"
+    monkeypatch.setattr(ephemeris_service, "get_ephemeris_dir", lambda: catalogue_dir)
+    monkeypatch.setattr(ephemeris_service, "Loader", lambda *_a, **_kw: pytest.fail("network loader was used"))
+    service = _service(None)
+    assert service.star_catalog_entries() == ()
+    assert service._cached_hipparcos(blocking=True) is None
+    assert service._resolve_star("HIP 11767") is None
+    assert not catalogue_dir.exists()
 
 
 def test_satellite_catalog_and_pose_work_from_the_local_file_without_refresh(tmp_path, monkeypatch):

@@ -12,10 +12,10 @@ from PyQt5.QtWidgets import QComboBox, QFrame, QGridLayout, QLabel, QMessageBox,
 from antrack.core.antenna.config import load_antenna_connection_config
 from antrack.core.antenna.types import AntennaConnectionMode
 from antrack.core.antenna.operational_status import (
+    AxisEndstopState,
     AxisIndexState,
     AxisOperationalState,
     TrackingPermission,
-    decode_axis_endstop_state,
     decode_axis_index_state,
     decode_axis_operational_status,
     evaluate_tracking_permission,
@@ -34,7 +34,7 @@ from antrack.gui.ui_styles import (
     standard_label_color,
 )
 from antrack.tracking.tracking import Tracker
-from antrack.tracking.axis_limits import effective_axis_limits, repositioning_options
+from antrack.tracking.axis_limits import effective_axis_limits, elevation_display_sectors, repositioning_options
 from antrack.utils.settings_loader import SettingsConflictError, update_and_persist_setting
 
 
@@ -42,6 +42,14 @@ _AXIS_DRIVER_REFERENCE_WARNING = "Antenna not referenced - pass AZ/EL index befo
 _INDEX_PASSING_BLUE = "color: white; background-color: #2F80ED;"
 _TOP_BANNER_GROUP_HEIGHT = 82
 _ANTENNA_LINK_FIELD_WIDTH = 150
+_ENDSTOP_INDICATORS = {
+    AxisEndstopState.OFF: ("Disabled", "color: #eef6fc; background-color: #eef6fc;"),
+    AxisEndstopState.MONITORING: ("Monitoring", green_label_color),
+    AxisEndstopState.REACHED: ("Reached", red_label_color),
+    AxisEndstopState.FORCED_RETURN: ("Forced return", red_label_color),
+}
+_MOTOR_INDICATORS = {0: ("Clear", green_label_color), 1: ("Alarm active", red_label_color)}
+_UNAVAILABLE_INDICATOR = ("Unavailable", lightgrey_label_color)
 
 
 def format_position_offset_indicator(settings) -> str:
@@ -142,29 +150,6 @@ def _axis_index_style(display_state: str) -> str:
     if display_state == "UNKNOWN":
         return lightgrey_label_color
     return lightgrey_label_color
-
-
-def _axis_operational_style(state: AxisOperationalState) -> str:
-    if state == AxisOperationalState.OK:
-        return green_label_color
-    if state == AxisOperationalState.ALARM:
-        return red_label_color
-    if state == AxisOperationalState.RECOVERING:
-        return orange_label_color
-    return lightgrey_label_color
-
-
-def format_axis_operational_tooltip(status) -> str:
-    lines = [f"{status.axis} axis status: {status.state.value}"]
-    if status.state == AxisOperationalState.UNKNOWN:
-        lines.append("No valid fresh status received.")
-    else:
-        lines.extend(status.active_flags)
-        lines.append(f"Raw endstop: {status.raw_endstop}")
-        lines.append(f"Raw motor alarm: {status.raw_motor_alarm}")
-    if isinstance(status.updated_timestamp, (int, float)):
-        lines.append(f"Last update: {datetime.fromtimestamp(status.updated_timestamp).strftime('%H:%M:%S.%f')[:-3]}")
-    return "\n".join(lines)
 
 
 class ConnectionUiMixin:
@@ -314,7 +299,7 @@ class ConnectionUiMixin:
             self.label_antenna_index_az.setGeometry(123, 143, 14, 14)
             self.label_antenna_index_el.setGeometry(193, 143, 14, 14)
 
-        self.label_antenna_axis_status_title = QLabel("Status", group)
+        self.label_antenna_axis_status_title = QLabel("Motor", group)
         self.label_antenna_axis_status_title.setGeometry(10, 162, 91, 20)
         self.label_antenna_axis_status_title.setFrameShape(QFrame.NoFrame)
         self.label_antenna_axis_status_title.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
@@ -324,6 +309,8 @@ class ConnectionUiMixin:
         self.label_antenna_status_el.setGeometry(193, 165, 14, 14)
 
         for widget in (
+            self.label_antenna_endstop_az,
+            self.label_antenna_endstop_el,
             self.label_antenna_index_az,
             self.label_antenna_index_el,
             self.label_antenna_status_az,
@@ -336,6 +323,10 @@ class ConnectionUiMixin:
             widget.setText("")
             widget.setToolTip("")
             widget.setAccessibleDescription("")
+        self.label_antenna_endstop_az.setAccessibleName("AZ Endstop")
+        self.label_antenna_endstop_el.setAccessibleName("EL Endstop")
+        self.label_antenna_status_az.setAccessibleName("AZ Motor")
+        self.label_antenna_status_el.setAccessibleName("EL Motor")
 
         if hasattr(self, "verticalLayoutWidget_2"):
             self.verticalLayoutWidget_2.setGeometry(10, 190, 221, 331)
@@ -448,7 +439,9 @@ class ConnectionUiMixin:
         if source == "axis":
             az_ranges = tuple(((low + limits.az_offset) % 360.0, (high + limits.az_offset) % 360.0)
                               for low, high in az_ranges)
-            el_ranges = tuple((low + limits.el_offset, high + limits.el_offset) for low, high in el_ranges)
+            if envelope is not None and envelope.el_soft_limits_deg is not None:
+                lower, upper = envelope.el_soft_limits_deg
+                el_ranges = elevation_display_sectors(lower + limits.el_offset, upper + limits.el_offset)
         gauge_az_ranges = tuple(piece for low, high in az_ranges
                                 for piece in (((low, high),) if low <= high else ((low, 360.0), (0.0, high))))
         for name, ranges in (("g1", gauge_az_ranges), ("g2", el_ranges)):
@@ -666,15 +659,8 @@ class ConnectionUiMixin:
                     widget.setAccessibleDescription(AxisIndexState.UNKNOWN.value)
                     widget.setToolTip("Axis index: UNKNOWN\nNo valid fresh status received.")
 
-        for status, widget_name in (
-            (az_status, "label_antenna_status_az"),
-            (el_status, "label_antenna_status_el"),
-        ):
-            widget = getattr(self, widget_name, None)
-            if widget is not None:
-                widget.setStyleSheet(_axis_operational_style(status.state))
-                widget.setToolTip(format_axis_operational_tooltip(status))
-                widget.setAccessibleDescription(status.state.value)
+        for status in (az_status, el_status):
+            self._refresh_axis_indicators(status)
             signature = (status.state.value, status.active_flags)
             previous = self._axis_operational_signatures.get(status.axis)
             if previous is not None and signature != previous:
@@ -690,6 +676,25 @@ class ConnectionUiMixin:
         refresh_jog = getattr(self, "_refresh_manual_jog_buttons", None)
         if callable(refresh_jog):
             refresh_jog()
+
+    def _refresh_axis_indicators(self, status) -> None:
+        fields = (
+            ("endstop", "Endstop", status.raw_endstop, _ENDSTOP_INDICATORS.get(status.endstop_state)),
+            ("status", "Motor", status.raw_motor_alarm, _MOTOR_INDICATORS.get(status.raw_motor_alarm)),
+        )
+        for field, title, raw, state in fields:
+            widget = getattr(self, f"label_antenna_{field}_{status.axis.lower()}", None)
+            if widget is None:
+                continue
+            description, style = state if status.is_fresh and state is not None else _UNAVAILABLE_INDICATOR
+            tooltip = f"{status.axis} {title}: {description}"
+            if status.is_fresh and raw is not None:
+                tooltip += f"\nRaw code: {raw}"
+            if status.is_fresh and status.updated_timestamp is not None:
+                tooltip += f"\nLast update: {datetime.fromtimestamp(status.updated_timestamp):%H:%M:%S}"
+            widget.setStyleSheet(style)
+            widget.setToolTip(tooltip)
+            widget.setAccessibleDescription(description)
 
     def _refresh_tracking_permission_ui(self, permission: TrackingPermission | None = None):
         current_permission = permission or self.tracking_permission()
@@ -1216,10 +1221,6 @@ class ConnectionUiMixin:
                 self.label_antenna_az_setrate.setText("--")
             if hasattr(self, "label_antenna_el_setrate"):
                 self.label_antenna_el_setrate.setText("--")
-            if hasattr(self, "label_antenna_endstop_az"):
-                self.label_antenna_endstop_az.setText("-")
-            if hasattr(self, "label_antenna_endstop_el"):
-                self.label_antenna_endstop_el.setText("-")
             if hasattr(self, "label_antenna_az_set_deg"):
                 self.label_antenna_az_set_deg.setText("---.--°")
             if hasattr(self, "label_antenna_el_set_deg"):
@@ -1366,11 +1367,6 @@ class ConnectionUiMixin:
                 rate = data.get(key)
                 label.setText(f"{rate:.0f}" if isinstance(rate, (int, float)) and isfinite(rate) else "—")
 
-            end_az = data.get("endstop_az")
-            end_el = data.get("endstop_el")
-            for label, value in ((self.label_antenna_endstop_az, end_az), (self.label_antenna_endstop_el, end_el)):
-                label.setText(str(value) if value is not None else "-")
-                label.setToolTip(decode_axis_endstop_state(value).value)
             self._refresh_reference_status_panel(data)
 
             try:

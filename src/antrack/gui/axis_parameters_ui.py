@@ -65,8 +65,8 @@ def _format_value(label: str, axis: str, info: dict, value) -> str:
     return str(value)
 
 
-def _limit_text(ranges) -> str:
-    return ", ".join(f"{start:g}…{end:g}" for start, end in ranges) or "—"
+def _limit_text(ranges, *, separator="…") -> str:
+    return ", ".join(f"{start:g}{separator}{end:g}" for start, end in ranges) or "—"
 
 
 class AxisParametersPage(QWidget):
@@ -177,17 +177,23 @@ class AxisParametersPage(QWidget):
             self.status.setText(f"{status} {readback_reason}")
         if envelope is None:
             travel_az, travel_el, travel_age = self._configured_travel(options), "—", "—"
+            soft_limits = None
         else:
             travel_az = f"{envelope.az_min_deg:g}…{envelope.az_max_deg:g}"
             travel_el = f"{envelope.el_min_deg:g}…{envelope.el_max_deg:g}"
             travel_age = _age(batch)
+            soft_limits = envelope.el_soft_limits_deg
         rows = [
             ("Effective limits source", active_text, active_text, "", "Automatic selection" if requested != "local" else "Settings", "—"),
-            ("Active forbidden sectors", _limit_text(active_limits.az_forbidden), _limit_text(active_limits.el_forbidden), "°", active_text,
+            ("Active forbidden sectors", _limit_text(active_limits.az_forbidden),
+             _limit_text(active_limits.el_forbidden, separator="..."), "°", active_text,
              _age(batch) if envelope is not None else "—"),
             ("Local forbidden sectors", _limit_text(local_limits.az_forbidden), _limit_text(local_limits.el_forbidden), "°", "Settings file", "—"),
             ("Mechanical travel for preview", travel_az, travel_el, "°", active_text, travel_age),
         ]
+        if soft_limits is not None and soft_limits != (envelope.el_min_deg, envelope.el_max_deg):
+            rows.insert(-1, ("Axis soft travel", travel_az, _limit_text((soft_limits,)),
+                             "°", active_text, travel_age))
         for label, field, register in (
             ("CW soft limit", "cw_deg", CW_LIMIT_REGISTER),
             ("CCW soft limit", "ccw_deg", CCW_LIMIT_REGISTER),

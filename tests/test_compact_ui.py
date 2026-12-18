@@ -4,7 +4,7 @@ from PyQt5.QtWidgets import QApplication, QLabel, QMainWindow, QPushButton, QToo
 
 from antrack.gui.compact_ui import CompactView
 from antrack.gui.main_ui import MainUi
-from antrack.gui.ui_styles import orange_label_color
+from antrack.gui.ui_styles import green_label_color, lightgrey_label_color, orange_label_color, red_label_color
 from antrack.gui.widgets.angle_gauge_widget import AngleGauge
 
 
@@ -34,13 +34,19 @@ def test_compact_mirrors_axes_and_target_and_restores_full_view(application):
     window.sdr_run_toggle_button.setGeometry(859, 24, 42, 42)
     status = QLabel("Connected")
     axis_labels = (
-        tuple(QLabel(text) for text in ("STOP", "150", "2.75 °/s", "1", "", "")),
-        tuple(QLabel(text) for text in ("UP", "70", "0.40 °/s", "2", "", "")),
+        tuple(QLabel(text) for text in ("STOP", "150", "2.75 °/s", "", "", "")),
+        tuple(QLabel(text) for text in ("UP", "70", "0.40 °/s", "", "", "")),
     )
+    axis_labels[0][3].setAccessibleDescription("Monitoring")
+    axis_labels[0][3].setStyleSheet(green_label_color)
     axis_labels[0][4].setAccessibleDescription("REF")
-    axis_labels[0][5].setAccessibleDescription("OK")
+    axis_labels[0][5].setAccessibleDescription("Clear")
+    axis_labels[0][5].setStyleSheet(green_label_color)
+    axis_labels[1][3].setAccessibleDescription("Reached")
+    axis_labels[1][3].setStyleSheet(red_label_color)
     axis_labels[1][4].setAccessibleDescription("PASSING")
-    axis_labels[1][5].setAccessibleDescription("ALARM")
+    axis_labels[1][5].setAccessibleDescription("Alarm active")
+    axis_labels[1][5].setStyleSheet(red_label_color)
     axis_labels[1][5].setToolTip("Live drive alarm detail")
     target_name = "A long selected spacecraft name wider than the compact title space"
     target = QLabel(target_name)
@@ -89,20 +95,26 @@ def test_compact_mirrors_axes_and_target_and_restores_full_view(application):
     assert reading("AZ", "RateSet") == "150"
     assert reading("AZ", "RateActual") == "2.75"
     assert "2.75 °/s" in window.findChild(QLabel, "compactAZRateActual").toolTip()
-    assert reading("AZ", "EndstopStatus") == "1"
+    az_endstop = window.findChild(QLabel, "compactAZEndstop")
+    assert az_endstop.text() == "" and az_endstop.accessibleDescription() == "Monitoring"
+    assert az_endstop.styleSheet() == green_label_color
     assert reading("AZ", "Index") == "REF"
-    assert reading("AZ", "Status") == "OK"
+    az_motor = window.findChild(QLabel, "compactAZMotor")
+    assert az_motor.text() == "" and az_motor.accessibleDescription() == "Clear"
+    assert az_motor.styleSheet() == green_label_color
     assert reading("EL", "MotionStatus") == "UP"
     assert reading("EL", "RateSet") == "70"
     assert reading("EL", "RateActual") == "0.40"
-    assert reading("EL", "EndstopStatus") == "2"
+    el_endstop = window.findChild(QLabel, "compactELEndstop")
+    assert el_endstop.text() == "" and el_endstop.accessibleDescription() == "Reached"
+    assert el_endstop.styleSheet() == red_label_color
     el_index = window.findChild(QLabel, "compactELIndex")
     assert el_index.text().startswith("PASS")
     assert el_index.accessibleDescription() == "PASSING"
     assert "PASSING" in el_index.toolTip()
-    el_status = window.findChild(QLabel, "compactELStatus")
-    assert el_status.text().startswith("ALA")
-    assert el_status.accessibleDescription() == "ALARM"
+    el_motor = window.findChild(QLabel, "compactELMotor")
+    assert el_motor.text() == "" and el_motor.accessibleDescription() == "Alarm active"
+    assert el_motor.styleSheet() == red_label_color
     header_target = window.findChild(QLabel, "compactTarget")
     assert header_target.text() != target_name
     assert target_name in header_target.toolTip()
@@ -114,15 +126,16 @@ def test_compact_mirrors_axes_and_target_and_restores_full_view(application):
     assert header_target.text().startswith("Vo")
     assert header_target.accessibleDescription() == "Voyager 1"
     assert "Voyager 1" in header_target.toolTip()
-    assert "Live antenna" in el_status.toolTip() and "Live drive alarm detail" in el_status.toolTip()
-    assert el_status.accessibleDescription() == "ALARM"
+    assert "Live antenna" in el_motor.toolTip() and "Live drive alarm detail" in el_motor.toolTip()
+    assert el_motor.accessibleDescription() == "Alarm active"
     window.findChild(QPushButton, "compactEmergencyStop").click()
     assert stop_requests == [True]
 
     state["connected"] = False
     compact._refresh_status()
-    assert all(label.text() == "—" for _, _, _, label in compact._axis_readings)
-    assert "Live drive alarm detail" not in el_status.toolTip()
+    assert all(label.text() == "—" for _, field, _, label in compact._axis_readings if field not in {"Endstop", "Motor"})
+    assert el_motor.accessibleDescription() == "Unavailable" and el_motor.styleSheet() == lightgrey_label_color
+    assert "Live drive alarm detail" not in el_motor.toolTip()
     assert header_target.accessibleDescription() == "Voyager 1"
 
     target.setText("Sirius")

@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from PyQt5.QtCore import QObject, QSettings, pyqtSignal
-from PyQt5.QtWidgets import QApplication, QScrollBar, QTabWidget, QWidget
+from PyQt5.QtWidgets import QApplication, QScrollBar, QTabWidget, QToolButton, QWidget
 
 from antrack.gui.favorites import FavoriteTargets
 from antrack.gui.widgets.multi_track_card import (
@@ -89,14 +89,14 @@ def test_spacecraft_cards_page_saved_targets_and_keep_full_titles(application, t
     tabs.close()
 
 
-def test_solar_cards_page_without_horizontal_scroll_on_wide_or_narrow_tabs(application):
+def test_solar_cards_page_without_horizontal_scroll_on_wide_or_narrow_tabs(application, tmp_path):
     tabs = QTabWidget()
     page = QWidget()
     tabs.addTab(page, "Solar System")
     manager = MultiTrackTabsManager(CardEphemeris(), lambda *_: None, tabs)
     names = ("Sun", "Moon", "Mercury", "Venus", "Mars", "Jupiter", "Saturn", "Uranus", "Neptune", "Pluto")
-    for name in names:
-        manager.add_target("Solar System", "Solar System", name, own_ephemeris=False)
+    favorites = FavoriteTargets(QSettings(str(tmp_path / "favorites.ini"), QSettings.IniFormat))
+    manager.bind_favorites(favorites)
     strip = page.findChild(MultiTrackStrip)
 
     def visible_names():
@@ -196,10 +196,11 @@ def test_reference_menu_adds_configured_favorite_without_selecting_it(applicatio
     ephem = CardEphemeris()
     tabs = QTabWidget()
     selected = []
+    deletion_requests = []
     manager = MultiTrackTabsManager(ephem, lambda *target: selected.append(target), tabs)
     favorites = FavoriteTargets(QSettings(str(tmp_path / "favorites.ini"), QSettings.IniFormat))
     references = [{"name": "Check", "description": "Calibration", "azimuth": 170.0, "elevation": 25.0}]
-    manager.bind_favorites(favorites, fixed_references=references)
+    manager.bind_favorites(favorites, fixed_references=references, delete_reference=lambda: deletion_requests.append(True))
 
     page = tabs.findChild(QWidget, "tab_references")
     strip = page.findChild(FavoriteTrackStrip)
@@ -215,6 +216,12 @@ def test_reference_menu_adds_configured_favorite_without_selecting_it(applicatio
     action.trigger()
     assert not strip.cards
     assert not favorites.contains("Reference", "Check")
+    delete = strip.findChild(QToolButton, "deleteUserReference")
+    assert delete.isEnabled()
+    delete.click()
+    assert deletion_requests == [True]
+    manager.update_references({})
+    assert not delete.isEnabled()
     tabs.close()
 
 
@@ -223,10 +230,9 @@ def test_visible_cards_use_one_cache_job_without_overwriting_primary(application
     tabs = QTabWidget()
     tabs.addTab(QWidget(), "Solar System")
     manager = MultiTrackTabsManager(ephem, lambda *_: None, tabs)
-    sun = manager.add_target("Solar System", "Solar System", "Sun", own_ephemeris=False)
     favorites = FavoriteTargets(
         QSettings(str(tmp_path / "favorites.ini"), QSettings.IniFormat),
-        defaults={"Spacecraft": ["Voyager 1"]},
+        defaults={"Solar System": ["Sun"], "Spacecraft": ["Voyager 1"]},
     )
     submissions = []
 
@@ -241,6 +247,7 @@ def test_visible_cards_use_one_cache_job_without_overwriting_primary(application
     tabs.resize(800, 220)
     tabs.show()
     application.processEvents()
+    sun = next(iter(tabs.currentWidget().findChild(FavoriteTrackStrip).cards.values()))
     manager._browse_tick()
     manager._browse_tick()
     assert [job[:3] for job in submissions] == [("Solar System", "Sun", False)]
@@ -275,7 +282,6 @@ def test_visible_spacecraft_favorites_warm_trajectories_even_with_pose_worker_bu
     tabs = QTabWidget()
     tabs.addTab(QWidget(), "Solar System")
     manager = MultiTrackTabsManager(ephem, lambda *_: None, tabs)
-    manager.add_target("Solar System", "Solar System", "Sun", own_ephemeris=False)
     favorite_names = ["Voyager 1", "Voyager 2"] + [f"Mission {index}" for index in range(10)]
     favorites = FavoriteTargets(
         QSettings(str(tmp_path / "favorites.ini"), QSettings.IniFormat),

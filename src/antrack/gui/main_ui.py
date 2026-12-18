@@ -7,7 +7,7 @@ from pathlib import Path
 
 from PyQt5.QtCore import QEvent, Qt, QTimer
 from PyQt5.uic import loadUi
-from PyQt5.QtWidgets import QHBoxLayout, QMainWindow, QMessageBox, QStatusBar, QToolButton, QWidget
+from PyQt5.QtWidgets import QHBoxLayout, QMainWindow, QMessageBox, QStatusBar, QToolButton
 
 from antrack.app_info import APP_NAME, display_version
 from antrack.core.telemetry import TelemetryJournal
@@ -20,6 +20,7 @@ from antrack.gui.favorites import FavoriteTargets
 from antrack.gui.instruments.sdr_ui import SdrUiMixin
 from antrack.gui.noise_measurement_ui import NoiseMeasurementUiMixin
 from antrack.gui.replay_ui import ReplayTargetPanel, ReplayView
+from antrack.gui.reference_actions import delete_user_reference, save_current_reference
 from antrack.gui.motion_diagnostics_ui import MotionDiagnosticsPage
 from antrack.gui.solar_system_ui import SolarSystemPage
 from antrack.gui.scan_ui import ScanUiMixin
@@ -32,6 +33,7 @@ from antrack.gui.tracking_ui import TrackingUiMixin
 from antrack.gui.ephemeris_qt import EphemerisQtAdapter
 from antrack.gui.widgets.angle_gauge_widget import AngleGauge
 from antrack.gui.widgets.multi_track_card import MultiTrackTabsManager, load_fixed_references
+from antrack.tracking.axis_limits import ELEVATION_DISPLAY_MAX_DEG, ELEVATION_DISPLAY_MIN_DEG
 from antrack.tracking.ephemeris_service import EphemerisService, load_planets
 from antrack.tracking.satellites import DEFAULT_TLE_DOWNLOAD_TIMEOUT_S, DEFAULT_TLE_REFRESH_HOURS
 from antrack.tracking.horizon import HorizonFormatError, load_artificial_horizon
@@ -124,8 +126,8 @@ class MainUi(
             error_label_y_ratio=0.32,
         )
         self.g2 = AngleGauge(
-            start_angle_deg=-5,
-            span_angle=100,
+            start_angle_deg=ELEVATION_DISPLAY_MIN_DEG,
+            span_angle=ELEVATION_DISPLAY_MAX_DEG - ELEVATION_DISPLAY_MIN_DEG,
             minor_step_deg=10,
             major_step_deg=30,
             forbidden_ranges=el_forbidden,
@@ -298,10 +300,6 @@ class MainUi(
         self.ephem = EphemerisQtAdapter(base_ephem)
         self.ephem.pose_updated.connect(self._on_pose_updated)
 
-        references_page = QWidget(self.tabWidget_3)
-        references_page.setObjectName("tab_references")
-        self.tabWidget_3.addTab(references_page, "References")
-
         self.multi_cards = MultiTrackTabsManager(
             ephem=self.ephem,
             on_pick=self._on_multi_pick,
@@ -312,9 +310,6 @@ class MainUi(
             el_forbidden_ranges=el_forbidden,
         )
 
-        for body in ("Sun", "Moon", "Mercury", "Venus", "Mars", "Jupiter", "Saturn", "Uranus", "Neptune", "Pluto"):
-            self.multi_cards.add_target(tab="Solar System", obj_type="Solar System", name=body, own_ephemeris=False)
-
         fixed_references = load_fixed_references(self.settings, max_references=9)
         self._fixed_references_by_name = {
             reference["name"].casefold(): reference for reference in fixed_references
@@ -324,7 +319,10 @@ class MainUi(
             defaults={"Reference": [ref["name"] for ref in fixed_references]}, parent=self,
         )
         self.favorites.save_failed.connect(lambda message: self.status_bar.showMessage(f"Unable to save favorites · {message}", 7000))
-        self.multi_cards.bind_favorites(self.favorites, fixed_references=fixed_references, submit_task=self.thread_manager.submit_task)
+        self.multi_cards.bind_favorites(
+            self.favorites, fixed_references=fixed_references, submit_task=self.thread_manager.submit_task,
+            save_reference=lambda: save_current_reference(self), delete_reference=lambda: delete_user_reference(self),
+        )
         if hasattr(self, "target_table"):
             self.target_table.bind_favorites(self.favorites)
 

@@ -8,6 +8,7 @@ from PyQt5.QtCore import QByteArray, QRect, QSignalBlocker, QSize, Qt, QTimer
 from PyQt5.QtWidgets import (
     QAction,
     QBoxLayout,
+    QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
@@ -19,17 +20,18 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from antrack.gui.ui_styles import orange_label_color
+from antrack.gui.ui_styles import lightgrey_label_color, orange_label_color
 
 
 _AXIS_COLUMNS = (
     ("Motion", "Motion Status"),
     ("Rate Set", "Rate Set"),
     ("Actual °/s", "Rate Actual"),
-    ("Endstop", "Endstop Status"),
+    ("Endstop", "Endstop"),
     ("Index", "Index"),
-    ("Status", "Status"),
+    ("Motor", "Motor"),
 )
+_AXIS_INDICATORS = {"Endstop", "Motor"}
 _UNAVAILABLE = {"", "-", "--", "—", "unknown", "unavailable"}
 
 
@@ -43,14 +45,15 @@ class _ElidedLabel(QLabel):
         self.setAlignment(alignment)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
 
-    def set_reading(self, text: str, tooltip: str) -> None:
+    def set_reading(self, text: str, tooltip: str, *, description: str | None = None) -> None:
         if self._full_text != text:
             self._full_text = text
             self._update_text()
         if self.toolTip() != tooltip:
             self.setToolTip(tooltip)
-        if self.accessibleDescription() != text:
-            self.setAccessibleDescription(text)
+        description = text if description is None else description
+        if self.accessibleDescription() != description:
+            self.setAccessibleDescription(description)
 
     def _update_text(self) -> None:
         available = max(0, self.contentsRect().width() - 2 * self.margin())
@@ -197,7 +200,13 @@ class CompactView:
                 reading.setObjectName(f"compact{axis}{full.replace(' ', '')}")
                 reading.setAccessibleName(f"{axis} {full}")
                 self._axis_readings.append((axis, full, source, reading))
-                grid.addWidget(reading, row, column)
+                if full in _AXIS_INDICATORS:
+                    reading.setFixedSize(14, 14)
+                    reading.setFrameShape(QFrame.Box)
+                    reading.setLineWidth(1)
+                    grid.addWidget(reading, row, column, Qt.AlignCenter)
+                else:
+                    grid.addWidget(reading, row, column)
         return grid
 
     @property
@@ -241,8 +250,12 @@ class CompactView:
             if tooltip:
                 detail += f"\n{tooltip}"
             tooltip_html = "<br>".join(escape(line) for line in detail.splitlines())
-            mirror.set_reading(display, f"<p>{tooltip_html}</p>")
-            style = source.styleSheet() if available else ""
+            if field in _AXIS_INDICATORS:
+                mirror.set_reading("", f"<p>{tooltip_html}</p>", description=value if available else "Unavailable")
+                style = source.styleSheet() if available else lightgrey_label_color
+            else:
+                mirror.set_reading(display, f"<p>{tooltip_html}</p>")
+                style = source.styleSheet() if available else ""
             if mirror.styleSheet() != style:
                 mirror.setStyleSheet(style)
         self._stop_button.setEnabled(self._emergency_stop.isEnabled())

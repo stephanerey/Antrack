@@ -26,6 +26,8 @@ from PyQt5.QtWidgets import (
 from antrack.gui.event_countdown import format_next_event_countdown, next_event_tooltip
 from antrack.gui.spacecraft_visibility import occultation_tooltip
 from antrack.gui.favorites import FavoriteTarget, FavoriteTargets
+from antrack.gui.target_categories import TARGET_CATEGORIES, USER_REFERENCES_LABEL
+from antrack.tracking.hipparcos_catalog import hipparcos_star_id
 from antrack.tracking.motion_constraints import point_in_azimuth_ranges, point_in_linear_ranges
 
 # Preserve these names for callers comparing the semantic card states.
@@ -38,12 +40,12 @@ CARD_WIDTH = 150
 CARDS_PER_PAGE = 9
 _SPACECRAFT_WARMUP_INTERVAL_S = 5.0
 _SPACECRAFT_FAVORITE_PRIORITY = 10
-_FAVORITE_TABS = {
-    "Artificial Satellites": ("Artificial Satellite",),
-    "Celestial Objects": ("Star", "Radio Source"),
-    "Spacecraft": ("Spacecraft",),
-    "References": ("Reference",),
-}
+_FAVORITE_TABS = (*TARGET_CATEGORIES, ("Reference", USER_REFERENCES_LABEL))
+
+
+def _target_card_key(object_type: str, query: str) -> str:
+    hip = hipparcos_star_id(query) if object_type == "Star" else None
+    return f"mt:{object_type}:{hip if hip is not None else query}".casefold()
 
 
 def _card_style(background: str) -> str:
@@ -582,7 +584,7 @@ class MultiTrackStrip(QWidget):
     def add_target(
         self, obj_type: str, name: str, key: str = None, *, own_ephemeris: bool = True, query: str | None = None,
     ):
-        key = key or f"mt:{obj_type}:{query or name}".casefold()
+        key = key or _target_card_key(obj_type, query or name)
         if key in self.cards:
             return self.cards[key]
 
@@ -637,11 +639,15 @@ class MultiTrackStrip(QWidget):
 class FavoriteTrackStrip(MultiTrackStrip):
     """Display one page of saved targets without starting ephemeris subscriptions."""
 
-    def __init__(self, ephem, on_pick, favorites, parent=None, *, references=None, **card_options):
+    def __init__(
+        self, ephem, on_pick, favorites, parent=None, *, references=None,
+        save_reference=None, delete_reference=None, **card_options,
+    ):
         super().__init__(ephem, on_pick, parent=parent, **card_options)
         self._entries = ()
         self._references = references
         self._reference_actions = {}
+        self._delete_reference_button = None
         self._empty = QLabel("No favorites. Use the Favorite column in Target.", self)
         self.row.addWidget(self._empty)
         self.row.setContentsMargins(2, 2, 2, 2)
@@ -653,6 +659,20 @@ class FavoriteTrackStrip(MultiTrackStrip):
             button.setMenu(menu)
             self._favorite_picker = button
             self._controls.layout().insertWidget(0, button)
+            if delete_reference is not None:
+                delete = QToolButton(self._controls)
+                delete.setObjectName("deleteUserReference")
+                delete.setText("Delete Reference…")
+                delete.setToolTip("Remove a saved reference, including one hidden from favorites.")
+                delete.clicked.connect(delete_reference)
+                self._controls.layout().insertWidget(0, delete)
+                self._delete_reference_button = delete
+            if save_reference is not None:
+                save = QToolButton(self._controls)
+                save.setText("Save Current Position…")
+                save.setToolTip("Save the live antenna position as a fixed reference.")
+                save.clicked.connect(save_reference)
+                self._controls.layout().insertWidget(0, save)
             self.update_references(references, favorites)
 
     def update_references(self, references, favorites) -> None:
@@ -668,6 +688,8 @@ class FavoriteTrackStrip(MultiTrackStrip):
             action.toggled.connect(lambda enabled, name=name: favorites.set_favorite("Reference", name, enabled))
             self._reference_actions[name.casefold()] = action
         self._favorite_picker.setVisible(bool(references))
+        if self._delete_reference_button is not None:
+            self._delete_reference_button.setEnabled(bool(references))
         self._entries = ()
         self.set_entries(favorites.entries("Reference"))
 
@@ -780,33 +802,39 @@ class MultiTrackTabsManager:
         strip = self._ensure_strip(page)
         return strip.add_target(obj_type=obj_type, name=name, key=key, own_ephemeris=own_ephemeris)
 
-    def bind_favorites(self, favorites: FavoriteTargets, *, fixed_references=(), submit_task=None) -> None:
+    def bind_favorites(
+        self, favorites: FavoriteTargets, *, fixed_references=(), submit_task=None,
+        save_reference=None, delete_reference=None,
+    ) -> None:
         """Populate the favorite tabs and schedule local previews in a separate worker."""
         if self._favorites is not None:
             return
         self._favorites = favorites
         self._submit_browse = submit_task
         references = {reference["name"].casefold(): reference for reference in fixed_references}
-        for title, kinds in _FAVORITE_TABS.items():
+        for object_type, title in _FAVORITE_TABS:
             page = self._page_for(title)
             if page is None:
                 page = QWidget(self.tab_widget)
-                page.setObjectName(f"tab_{title.casefold().replace(' ', '_')}")
+                name = "references" if object_type == "Reference" else object_type.casefold().replace(" ", "_")
+                page.setObjectName(f"tab_{name}")
                 self.tab_widget.addTab(page, title)
             strip = FavoriteTrackStrip(
                 self.ephem,
                 self.on_pick,
                 favorites,
                 parent=page,
-                references=references if title == "References" else None,
+                references=references if object_type == "Reference" else None,
+                save_reference=save_reference if object_type == "Reference" else None,
+                delete_reference=delete_reference if object_type == "Reference" else None,
                 time_formatter=self._time_formatter,
                 time_tooltip_formatter=self._time_tooltip_formatter,
                 az_forbidden_ranges=self._az_forbidden_ranges,
                 el_forbidden_ranges=self._el_forbidden_ranges,
             )
-            self._favorite_strips[kinds] = strip
+            self._favorite_strips[object_type] = strip
             self._mount_strip(page, strip)
-            self._refresh_favorite_strip(kinds, strip)
+            self._refresh_favorite_strip(object_type, strip)
             self._fit_fixed_tab_height(page, strip)
         favorites.changed.connect(self._on_favorites_changed)
         self.ephem.pose_updated.connect(self._on_primary_pose)
@@ -814,11 +842,11 @@ class MultiTrackTabsManager:
         if submit_task is not None:
             self._browse_timer.start()
 
-    def _refresh_favorite_strip(self, kinds: tuple[str, ...], strip: FavoriteTrackStrip) -> None:
-        strip.set_entries(tuple(entry for kind in kinds for entry in self._favorites.entries(kind)))
+    def _refresh_favorite_strip(self, object_type: str, strip: FavoriteTrackStrip) -> None:
+        strip.set_entries(self._favorites.entries(object_type))
 
     def update_references(self, references):
-        strip = self._favorite_strips.get(("Reference",))
+        strip = self._favorite_strips.get("Reference")
         if strip is not None:
             strip.update_references(references, self._favorites)
 
@@ -835,7 +863,7 @@ class MultiTrackTabsManager:
         self._on_page_changed()
 
     def _on_strip_page_changed(self, strip: MultiTrackStrip) -> None:
-        if strip is self._favorite_strips.get(("Reference",)):
+        if strip is self._favorite_strips.get("Reference"):
             card_height = self._ephemeris_card_height()
             if card_height is not None:
                 for card in strip.cards.values():
@@ -844,11 +872,10 @@ class MultiTrackTabsManager:
             self._on_page_changed()
 
     def _on_favorites_changed(self, object_type: str, _query: str, _enabled: bool) -> None:
-        for kinds, strip in self._favorite_strips.items():
-            if object_type in kinds:
-                self._refresh_favorite_strip(kinds, strip)
-                self._show_primary_pose()
-                break
+        strip = self._favorite_strips.get(object_type)
+        if strip is not None:
+            self._refresh_favorite_strip(object_type, strip)
+            self._show_primary_pose()
 
     def _card_for_primary(self) -> MultiTrackCard | None:
         if not self._primary_pose:
@@ -857,7 +884,7 @@ class MultiTrackTabsManager:
         name = self._primary_pose.get("name")
         if not isinstance(name, str):
             return None
-        key = f"mt:{object_type}:{name}".casefold()
+        key = _target_card_key(object_type, name)
         for strip in self._strips_by_page.values():
             card = strip.cards.get(key)
             if isinstance(card, MultiTrackCard):

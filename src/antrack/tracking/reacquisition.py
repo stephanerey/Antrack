@@ -19,7 +19,7 @@ _SimulationPhase = Literal["positioning", "settling", "waiting", "tracking"]
 
 @dataclass(frozen=True, slots=True)
 class MotionEnvelope:
-    """Calibrated mechanical AZ travel, sectors and sky-to-mechanical offsets in degrees."""
+    """Safe motion bounds and sky-to-mechanical offsets, with optional raw EL soft limits."""
 
     az_min_deg: float | None = None
     az_max_deg: float | None = None
@@ -29,6 +29,7 @@ class MotionEnvelope:
     el_offset_deg: float = 0.0
     el_min_deg: float = 0.0
     el_max_deg: float = 90.0
+    el_soft_limits_deg: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True, slots=True)

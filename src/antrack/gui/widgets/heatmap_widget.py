@@ -234,8 +234,9 @@ class HeatmapWidget(QWidget):
 
     def set_sample_cells(
         self, points: list[tuple[float, float]], values: list[float], *,
-        size: float = 18.0, levels: tuple[float, float] | None = None,
+        size: float = 18.0, levels: tuple[float, float] | None = None, elevation_cut: bool = False,
     ) -> None:
+        self.sample_cells.setToolTip("Measured elevation-cut samples" if elevation_cut else "")
         if not points or not values or len(points) != len(values):
             self.sample_cells.clear()
             return
@@ -251,7 +252,8 @@ class HeatmapWidget(QWidget):
                 {
                     "pos": (float(x), float(y)),
                     "brush": pg.mkBrush(red, green, blue, 220),
-                    "pen": pg.mkPen(240, 240, 240, 60),
+                    "pen": pg.mkPen(12, 22, 36, width=1.5) if elevation_cut else pg.mkPen(240, 240, 240, 60),
+                    "symbol": "o" if elevation_cut else "s",
                     "size": float(size),
                 }
             )

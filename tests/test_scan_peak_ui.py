@@ -1,4 +1,5 @@
 import logging
+from types import SimpleNamespace
 
 import numpy as np
 from PyQt5.QtCore import QPoint, Qt
@@ -201,6 +202,70 @@ def test_repeat_wait_switches_profiles_and_error_history_with_a_lost_grid_cell(m
     app.processEvents()
 
 
+def test_interpolation_can_be_selected_during_acquisition_and_applies_at_completion(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    view = _ScanView()
+    view.axis_client = None
+    view.tracker = SimpleNamespace(is_running=lambda: True)
+    config = {"strategy": "grid", "center_az_deg": 120.0, "center_el_deg": 36.0,
+              "center_mode": "current_position", "span_deg": 2.0, "step_deg": 0.5,
+              "settle_s": 0.2, "integration_s": 1.0,
+              "_scan_iq_settings": SimpleNamespace(center_frequency_hz=1296e6, band_offset_hz=0.0,
+                                                   bandwidth_hz=50e3, integration_s=1.0)}
+    monkeypatch.setattr(view, "_build_scan_config", lambda: config)
+    monkeypatch.setattr(view, "_prepare_scan_session", lambda _config: True)
+    monkeypatch.setattr(view.scan_session, "start", lambda _config: view._on_scan_state_changed("running"))
+    view.scan_repeat_interval_spin.setValue(3600.0)
+    checkbox = view.scan_interpolate_checkbox
+    widget = view.scan_heatmap_widget
+    samples = [
+        {"az": az, "el": el, "theoretical_az": 120.0, "theoretical_el": 36.0, "phase": "main",
+         "value": -30.0 - 8 * (az - 120.1) ** 2 - 7 * (el - 36.2) ** 2}
+        for az in np.arange(119.0, 121.1, 0.5) for el in np.arange(35.0, 37.1, 0.5)
+    ]
+
+    def complete_scan():
+        for sample in samples:
+            view._on_scan_point_measured(sample)
+        assert widget.image.image is None
+        assert len(widget._grid_cell_items) == len(samples)
+        assert view.scan_horizontal_fit_curve.xData is None
+        assert view.scan_vertical_fit_curve.yData is None
+        view._on_scan_completed({"strategy": "grid", "samples": samples, "heatmap": build_raster_heatmap(samples),
+                                 "peak_estimate": estimate_grid_peak(samples)})
+        view._on_scan_state_changed("completed")
+        assert view._scan_repeat_pending
+        assert checkbox.isChecked() and widget.image.image is not None
+        assert len(view.scan_horizontal_fit_curve.xData) == 65
+        assert len(view.scan_vertical_fit_curve.yData) == 65
+        assert view.scan_horizontal_fit_curve.opts["pen"].color() != view.scan_horizontal_curve.opts["pen"].color()
+        assert np.isclose(view.scan_az_error_curve.yData[-1], 0.1)
+        assert np.isclose(view.scan_el_error_curve.yData[-1], 0.2)
+
+    assert checkbox.isEnabled()
+    view.start_scan_session()
+    assert checkbox.isEnabled()
+    checkbox.click()
+    complete_scan()
+    view._start_scan_sequence(repeating=True)
+    assert checkbox.isEnabled() and checkbox.isChecked()
+    assert widget.image.image is None and view.scan_horizontal_fit_curve.xData is None
+    assert view.scan_az_error_curve.yData.tolist() == [0.0]
+    checkbox.click()
+    assert not checkbox.isChecked()
+    checkbox.click()
+    complete_scan()
+    view._stop_scan_session()
+    assert checkbox.isEnabled() and checkbox.isChecked()
+    assert widget.image.image is not None
+    checkbox.click()
+    assert widget.image.image is None and view.scan_horizontal_fit_curve.xData is None
+    assert view.scan_az_error_curve.yData.tolist() == [0.0, 0.0]
+    view.close()
+    app.processEvents()
+
+
 def test_completed_scan_with_only_lost_points_keeps_missing_cells_and_has_no_peak(monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     app = QApplication.instance() or QApplication([])
@@ -210,6 +275,7 @@ def test_completed_scan_with_only_lost_points_keeps_missing_cells_and_has_no_pea
     lost = {"az": 120.0, "el": 35.0, "phase": "main", "status": "lost", "value": None}
     view._scan_plan_points = [lost]
     view._scan_lost_points = [lost]
+    view.scan_interpolate_checkbox.setChecked(True)
     view._on_scan_completed({"strategy": "grid", "samples": [], "lost_points": [lost], "best_point": None,
                              "peak_estimate": None, "heatmap": build_raster_heatmap([lost])})
     view._on_scan_state_changed("completed")
@@ -218,7 +284,8 @@ def test_completed_scan_with_only_lost_points_keeps_missing_cells_and_has_no_pea
     assert view.scan_post_interpolated_peak_value.text() == "-"
     assert len(view.scan_heatmap_widget._lost_cell_items) == 1
     assert view._scan_error_history == []
-    assert not view.scan_interpolate_checkbox.isEnabled()
+    assert view.scan_interpolate_checkbox.isEnabled() and view.scan_interpolate_checkbox.isChecked()
+    assert view.scan_heatmap_widget.image.image is None
     view.close()
     app.processEvents()
 
@@ -234,3 +301,35 @@ def test_cross_profiles_keep_axis_samples_and_report_fit_fallback():
     assert ScanUiMixin._scan_fit_summary({"fit_quality": {"status": "fallback", "reason": "boundary"}}) == (
         "Measured sample · boundary", "Boundary",
     )
+
+
+def test_stopped_five_by_five_grid_counts_finished_points_and_identifies_the_el_cut():
+    from antrack.tracking.scan_grid import generate_grid_elevation_refinement, generate_grid_points
+
+    app = QApplication.instance() or QApplication([])
+    view = _ScanView()
+    try:
+        raster = generate_grid_points(120.0, 36.0, 2.0, 2.0, 0.5)
+        cut = generate_grid_elevation_refinement(
+            120.0, 36.0, 2.0, 0.5, peak_az_offset_deg=0.0, peak_el_offset_deg=0.0,
+        )
+        assert (len(raster), len(cut)) == (25, 3)
+        view._scan_active_config = {"strategy": "grid", "span_deg": 2.0, "step_deg": 0.5}
+        view._scan_plan_points = [*raster, *cut]
+        view._scan_samples = [dict(point, value=-35.0) for point in [*raster, *cut[:2]]]
+        view._on_scan_progress_updated({"current": 28, "total": 28, "stage": "measure", "point": cut[-1]})
+        view._on_scan_state_changed("stopped")
+        assert view.scan_progress_label.text() == "27/28"
+        assert view.scan_eta_label.text() == "Points: 27 / 28 (25 grid + 3 EL cut)"
+        assert len(view.scan_heatmap_widget._grid_cell_items) == 25
+        samples = view.scan_heatmap_widget.sample_cells
+        assert samples.toolTip() == "Measured elevation-cut samples"
+        assert [point.symbol() for point in samples.points()] == ["o", "o"]
+
+        view._on_scan_progress_updated({"current": 28, "total": 28, "stage": "measure", "point": cut[-1]})
+        view._scan_lost_points = [dict(cut[-1], value=None, status="lost")]
+        view._on_scan_state_changed("stopped")
+        assert view.scan_eta_label.text() == "Points: 28 / 28 (25 grid + 3 EL cut) | Lost: 1"
+    finally:
+        view.close()
+        app.processEvents()

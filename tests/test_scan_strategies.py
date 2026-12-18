@@ -299,7 +299,7 @@ def test_manual_scan_save_uses_autosave_sample_schema_without_overwrite(tmp_path
         ScanUiMixin._write_completed_scan_csv(result, path, scan_id=4)
 
 
-def test_repeat_wait_and_pre_measure_stages_do_not_refresh_previous_heatmap():
+def test_scan_progress_refreshes_the_current_heatmap_before_acquisition():
     refresh_calls = []
 
     class LabelStub:
@@ -307,7 +307,6 @@ def test_repeat_wait_and_pre_measure_stages_do_not_refresh_previous_heatmap():
             self.text = text
 
     ui = SimpleNamespace(
-        _scan_visual_reset_pending=True,
         _scan_active_center_mode="fixed",
         _scan_paused=False,
         _refresh_scan_path_visuals=lambda: refresh_calls.append(True),
@@ -321,7 +320,7 @@ def test_repeat_wait_and_pre_measure_stages_do_not_refresh_previous_heatmap():
         {"current": 1, "total": 9, "stage": "move", "point": {"az": 10.0, "el": 20.0}},
     )
 
-    assert refresh_calls == []
+    assert refresh_calls == [True]
     assert ui._scan_current_stage == "move"
 
 
@@ -332,7 +331,6 @@ def test_scan_callbacks_journal_the_point_and_state_without_changing_the_export(
     ui.telemetry = SimpleNamespace(publish=lambda *event, **timing: events.append((event, timing)))
     ui._scan_telemetry_id = "active-scan"
     ui._scan_current_stage = "queued"
-    ui._scan_visual_reset_pending = False
     ui._scan_samples = []
     ui._scan_progress_total = 1
     ui._scan_active_config = {"metric": "snr_relative"}
@@ -407,7 +405,6 @@ def test_failed_scan_keeps_reason_visible_and_does_not_start_next_countdown(stra
     ui._scan_paused = False
     ui._scan_samples = []
     ui._scan_active_center_mode = "tracking_relative"
-    ui._scan_visual_reset_pending = False
     ui._scan_repeat_active = True
     ui._scan_repeat_pending = False
     ui._scan_repeat_countdown_timer = QTimer()

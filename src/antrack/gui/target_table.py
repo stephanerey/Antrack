@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from math import isfinite
+from math import ceil, isfinite
 from time import monotonic
 
 from PyQt5.QtCore import QAbstractTableModel, QModelIndex, QSignalBlocker, QTimer, Qt, pyqtSignal
@@ -17,6 +17,8 @@ from PyQt5.QtWidgets import (
 
 from antrack.gui.event_countdown import format_next_event_countdown, next_event_tooltip
 from antrack.gui.spacecraft_visibility import occultation_tooltip
+from antrack.gui.target_categories import SOLAR_SYSTEM_BODIES, TARGET_CATEGORIES
+from antrack.tracking.hipparcos_catalog import hipparcos_star_id
 
 
 PREVIEW_LIMIT = 8
@@ -24,9 +26,6 @@ BROWSE_CACHE_LIMIT = 256
 POSE_REFRESH_S = 2.0
 PASS_REFRESH_S = 90.0
 PASS_INTERVAL_S = 0.75
-TARGET_TYPES = ("Solar System", "Star", "Artificial Satellite", "Radio Source", "Spacecraft")
-SOLAR_SYSTEM = ("Mercury", "Venus", "Mars", "Jupiter", "Saturn", "Uranus", "Neptune", "Pluto", "Moon", "Sun")
-SAMPLE_STARS = ("Polaris", "Sirius", "Betelgeuse")
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,10 +34,12 @@ class TargetEntry:
     query: str
     name: str
     availability: str = "Catalog"
+    identity: tuple[str, str] = field(init=False, repr=False, compare=False)
 
-    @property
-    def identity(self) -> tuple[str, str]:
-        return self.object_type, self.query.casefold()
+    def __post_init__(self):
+        hip = hipparcos_star_id(self.query) if self.object_type == "Star" else None
+        key = str(hip) if hip is not None else self.query.casefold()
+        object.__setattr__(self, "identity", (self.object_type, key))
 
 
 def _catalog_rows(service, object_type: str, group: str):
@@ -63,11 +64,15 @@ def _catalog_rows(service, object_type: str, group: str):
     else:
         groups = []
         group = ""
-        names = SOLAR_SYSTEM if object_type == "Solar System" else SAMPLE_STARS
-        entries = [TargetEntry(object_type, name, name) for name in names]
-    by_identity = {entry.identity: entry for entry in entries}
+        if object_type == "Star":
+            entries = [TargetEntry(object_type, query, name) for query, name in service.star_catalog_entries()]
+        else:
+            entries = [TargetEntry(object_type, name, name) for name in SOLAR_SYSTEM_BODIES]
+    if object_type != "Star":
+        entries = list({entry.identity: entry for entry in entries}.values())
+    entries.sort(key=lambda entry: entry.name.casefold())
     status = service.data_status(object_type, None if object_type == "Spacecraft" else group or None)
-    return groups, group, list(by_identity.values()), status
+    return groups, group, entries, status
 
 
 def _angle(value):
@@ -288,6 +293,7 @@ class TargetTable(QWidget):
         self._catalog_job = None
         self._catalog_request = None
         self._catalog_version = None
+        self._star_catalog = None
         self._all_rows: list[TargetEntry] = []
         self._active: TargetEntry | None = None
         self._motion_active = False
@@ -302,7 +308,8 @@ class TargetTable(QWidget):
 
         self.type_combo = QComboBox(self)
         self.type_combo.setAccessibleName("Target type")
-        self.type_combo.addItems(TARGET_TYPES)
+        for object_type, label in TARGET_CATEGORIES:
+            self.type_combo.addItem(label, object_type)
         self.group_combo = QComboBox(self)
         self.group_combo.setAccessibleName("Catalog group")
         self.group_combo.hide()
@@ -381,7 +388,12 @@ class TargetTable(QWidget):
     def refresh_catalog(self):
         if self._ephem is None or self._catalog_job is not None:
             return
-        self._catalog_request = self.type_combo.currentText(), self.group_combo.currentText()
+        object_type = self.type_combo.currentData()
+        if object_type == "Star" and self._star_catalog is not None:
+            if self._all_rows is not self._star_catalog[2]:
+                self._show_catalog(*self._star_catalog)
+            return
+        self._catalog_request = object_type, self.group_combo.currentText()
         try:
             service = getattr(self._ephem, "service", self._ephem)
             self._catalog_job = self._submit_task(_catalog_rows, service, *self._catalog_request)
@@ -394,14 +406,19 @@ class TargetTable(QWidget):
             return
         job, self._catalog_job = self._catalog_job, None
         self._catalog_poll.stop()
-        if self._catalog_request != (self.type_combo.currentText(), self.group_combo.currentText()):
+        if self._catalog_request != (self.type_combo.currentData(), self.group_combo.currentText()):
             self.refresh_catalog()
             return
         try:
-            groups, current, rows, status = job.result()
+            catalog = job.result()
         except Exception:
             self.catalog_label.setText("Catalog unavailable.")
             return
+        if self._catalog_request[0] == "Star" and catalog[2]:
+            self._star_catalog = catalog
+        self._show_catalog(*catalog)
+
+    def _show_catalog(self, groups, current, rows, status):
         with QSignalBlocker(self.group_combo):
             self.group_combo.clear()
             self.group_combo.addItems(groups)
@@ -445,7 +462,6 @@ class TargetTable(QWidget):
 
     def _sorted_rows(self, rows):
         descending = self._sort_order == Qt.DescendingOrder
-        rows = sorted(rows, key=lambda entry: entry.name.casefold())
         if self._sort_column == 1:
             return list(reversed(rows)) if descending else rows
         now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
@@ -477,12 +493,16 @@ class TargetTable(QWidget):
         top_entry = self.model.rows[row_at_top] if 0 <= row_at_top < len(self.model.rows) else None
         search = self.search.text().strip()
         query = search.casefold()
-        rows = [
-            row for row in self._all_rows
-            if not query or query in row.name.casefold() or query in row.query.casefold()
+        object_type = self.type_combo.currentData()
+        if object_type == "Star" and query.startswith("hip"):
+            query = "hip " + query[3:].strip()
+        rows = self._all_rows if not query else [
+            row for row in self._all_rows if query in row.name.casefold() or query in row.query.casefold()
         ]
-        object_type = self.type_combo.currentText()
-        if not rows and query and object_type in ("Star", "Artificial Satellite", "Radio Source"):
+        can_resolve_unlisted = object_type in ("Artificial Satellite", "Radio Source") or (
+            object_type == "Star" and not self._all_rows
+        )
+        if not rows and query and can_resolve_unlisted:
             rows = [TargetEntry(object_type, search, search, "Search")]
         rows = self._sorted_rows(rows)
         changed = self.model.rows != rows
@@ -515,11 +535,15 @@ class TargetTable(QWidget):
         return self.model.rows[index.row()] if index.isValid() else None
 
     def entry_for(self, object_type, query):
+        candidate = TargetEntry(object_type, query, query)
+        index = self.model.positions.get(candidate.identity)
+        if index is not None:
+            return self.model.rows[index]
         normalized = query.casefold()
         for row in self._all_rows:
             if row.object_type == object_type and normalized in (row.query.casefold(), row.name.casefold()):
                 return row
-        return TargetEntry(object_type, query, query)
+        return candidate
 
     def set_active(self, entry):
         if self._active == entry:
@@ -543,9 +567,11 @@ class TargetTable(QWidget):
         first = self.view.rowAt(0)
         if first < 0:
             return []
-        last = self.view.rowAt(self.view.viewport().height() - 1)
-        count = last + 1 if last >= 0 else len(self.model.rows)
-        return self.model.rows[first:count]
+        height = self.view.viewport().height()
+        last = self.view.rowAt(height - 1)
+        if last < 0:
+            last = first + ceil(height / self.view.verticalHeader().defaultSectionSize())
+        return self.model.rows[first:last + 1]
 
     def set_motion_active(self, active: bool):
         if self._motion_active == active:
@@ -607,7 +633,7 @@ class TargetTable(QWidget):
             visible.insert(0, selected)
 
         queue_refresh = getattr(service, "queue_spacecraft_refresh", None)
-        if callable(queue_refresh) and self.type_combo.currentText() == "Spacecraft":
+        if callable(queue_refresh) and self.type_combo.currentData() == "Spacecraft":
             names = [entry.query for entry in visible if entry.availability != "Archived"]
             if names:
                 queue_refresh(names)
@@ -671,6 +697,7 @@ class TargetTable(QWidget):
 
     def close_browser(self):
         self._catalog_poll.stop()
+        self._star_catalog = None
         self._discard_browse()
         self._browse_work = None
         if self._catalog_job is not None:

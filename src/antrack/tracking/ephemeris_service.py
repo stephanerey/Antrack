@@ -1,5 +1,4 @@
 import math
-import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -15,6 +14,7 @@ from skyfield.iokit import load_file
 from skyfield.positionlib import ICRF
 
 from antrack.tracking.doppler import doppler_payload, projected_range_rate
+from antrack.tracking.hipparcos_catalog import HIPPARCOS_FILENAME, hipparcos_entries, hipparcos_star_id
 from antrack.tracking.horizon import ArtificialHorizon
 from antrack.tracking.horizons_doppler import HORIZONS_DOPPLER_TERMS_SOURCE, HorizonsDopplerCache
 from antrack.tracking.horizons_occultation import OccultationTrajectoryCache
@@ -135,10 +135,11 @@ class EphemerisService:
         self._next_data_refresh_check = 0.0
 
         self._hip_df = None
+        self._hip_entries: tuple[tuple[str, str], ...] | None = None
         self._hip_lock = threading.Lock()
 
         # caches objets résolus
-        self._star_cache: Dict[str, Star] = {}
+        self._star_cache: Dict[int, Star] = {}
         self._radio_cache: Dict[str, Star] = {}
         self._spacecraft_cache: Dict[str, Star] = {}
         self._last_spacecraft_refresh_probe: tuple[str, float] | None = None
@@ -629,11 +630,11 @@ class EphemerisService:
             )
         if obj_type == "Star":
             return self._local_file_status(
-                get_ephemeris_dir() / "hip_main.dat",
+                get_ephemeris_dir() / HIPPARCOS_FILENAME,
                 source="ESA Hipparcos catalogue",
                 source_url="https://www.cosmos.esa.int/web/hipparcos/catalogues",
-                refresh_label="catalogue statique; recherche par identifiant HIP",
-                count=118218,
+                refresh_label="Local catalogue · searchable by HIP identifier",
+                count=None if self._hip_df is None else len(self._hip_df),
             )
         if obj_type == "Artificial Satellite" and self._tle_repo:
             return self._tle_repo.data_status(group)
@@ -650,25 +651,17 @@ class EphemerisService:
             "count": None,
         }
 
-    # ---------- Boucle worker ----------
-    def _ensure_hipparcos_loaded(self):
-        if self._hip_df is not None:
-            return
+    def star_catalog_entries(self) -> tuple[tuple[str, str], ...]:
+        """Return the available local Hipparcos rows as (query, display name) pairs."""
+        if self._hip_entries is not None:
+            return self._hip_entries
+        frame = self._cached_hipparcos(blocking=True)
+        if frame is None:
+            return ()
         with self._hip_lock:
-            if self._hip_df is not None:
-                return
-            ephem_dir = get_ephemeris_dir()
-            ephem_dir.mkdir(parents=True, exist_ok=True)
-            loader = Loader(str(ephem_dir))
-            try:
-                with loader.open(hipparcos.URL) as handle:
-                    self._hip_df = hipparcos.load_dataframe(handle)
-                if self.logger:
-                    self.logger.info("[Ephemeris] Hipparcos catalog loaded")
-            except Exception as exc:
-                if self.logger:
-                    self.logger.error(f"[Ephemeris] Hipparcos load failed: {exc}")
-                self._hip_df = None
+            if self._hip_entries is None:
+                self._hip_entries = hipparcos_entries(frame.index)
+            return self._hip_entries
 
     def _snapshot_active_targets(self) -> Dict[str, Dict]:
         with self._state_lock:
@@ -746,7 +739,7 @@ class EphemerisService:
                         self._last_spacecraft_refresh_probe = (name, now)
 
             if obj_type == "Star" and self._hip_df is None:
-                self._ensure_hipparcos_loaded()
+                self._cached_hipparcos(blocking=True)
 
             if t_now is None:
                 t_now = self.observer.timescale.now()
@@ -889,27 +882,20 @@ class EphemerisService:
         return None
 
     def _resolve_star(self, name: str) -> Optional[Star]:
-        if not name:
+        hip_id = hipparcos_star_id(name)
+        if hip_id is None or self._hip_df is None:
             return None
-        if name in self._star_cache:
-            return self._star_cache[name]
-        hip_map = {"polaris": 11767, "sirius": 32349, "betelgeuse": 27989}
-        normalized = str(name).strip().casefold()
-        hip_id = hip_map.get(normalized)
-        if hip_id is None:
-            match = re.fullmatch(r"(?:hip\s*)?(\d+)", normalized, flags=re.IGNORECASE)
-            if match:
-                hip_id = int(match.group(1))
-        if hip_id is None:
-            return None
-        if self._hip_df is None:
-            return None
+        if hip_id in self._star_cache:
+            return self._star_cache[hip_id]
         try:
-            star = Star.from_dataframe(self._hip_df.loc[hip_id])
-            self._star_cache[name] = star
-            return star
-        except Exception:
+            row = self._hip_df.loc[hip_id]
+            if not (math.isfinite(row.ra_hours) and math.isfinite(row.dec_degrees)):
+                return None
+            star = Star.from_dataframe(row)
+        except (KeyError, TypeError, ValueError):
             return None
+        self._star_cache[hip_id] = star
+        return star
 
     def _resolve_sat(self, want: str):
         if not self._tle_repo or not want:
@@ -945,13 +931,13 @@ class EphemerisService:
             "clearance_deg": clearance,
         }
 
-    def _cached_hipparcos(self):
-        if self._hip_df is not None or not self._hip_lock.acquire(blocking=False):
+    def _cached_hipparcos(self, *, blocking: bool = False):
+        if self._hip_df is not None or not self._hip_lock.acquire(blocking=blocking):
             return self._hip_df
         try:
             if self._hip_df is None:
                 try:
-                    with (get_ephemeris_dir() / "hip_main.dat").open("rb") as handle:
+                    with (get_ephemeris_dir() / HIPPARCOS_FILENAME).open("rb") as handle:
                         self._hip_df = hipparcos.load_dataframe(handle)
                 except (OSError, ValueError):
                     pass
