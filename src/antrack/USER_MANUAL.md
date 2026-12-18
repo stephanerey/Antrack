@@ -1,4 +1,4 @@
-# Antrack 2.2.11 User Manual
+# Antrack 2.2.12 User Manual
 
 Antrack predicts where an astronomical target is, points an antenna through a compatible controller, and records the pointing and RF measurements. You can browse targets, preview passes, inspect saved sessions, and try the SDR displays with the antenna disconnected.
 
@@ -220,6 +220,7 @@ When scanning, the gauges display **Set** (target or scan centre), **Actual** (a
 
 - **Auto fit** estimates the GRID peak from an interior local quadratic fit and the elevation cut. Cross uses the two one-dimensional cuts. Review **Post Process** for quality, the elevation cut azimuth, and any reason the result falls back to the best measured point. Select **Best measured sample** to use a recorded point directly.
 - Toggle **Interpolate map** at any time. During a scan, the map and profiles show acquired data. At completion, the checked option fills supported raster cells by bilinear interpolation. White rings identify acquired samples and the cyan diamond identifies the estimated peak. When a fit is available, contrasting dashed curves show its sections through the peak. The automatic GRID estimate uses a local two-dimensional quadratic fit and can refine elevation using the measured elevation cut. CROSS uses one-dimensional quadratic fits.
+- During GRID refinement, the elevation profile keeps the raster measurements until a cut at a different azimuth has enough measured points to draw a segment. Refinement samples at the same azimuth can extend the measured profile. A stopped scan keeps its measured results visible and explains that interpolation requires completion.
 - **Post Process** shows the strongest measured sample and the interpolated peak separately. With **Interpolate map** checked, **Theoretical Error** uses fitted peaks where available. Clear the checkbox to use measured peaks. The chosen mode carries over to the next scan in Repeat.
 - **Save scan** exports the measured data as CSV. After a completed tracking-relative Sun scan, **Save Solar Result…** exports the fitted peak, measurement and acquisition evidence as JSON. This records calibration evidence for later use. The 3D pointing correction remains deferred.
 

@@ -1,5 +1,10 @@
 # Antrack changelog
 
+## [2.2.12] — 2026-12-18
+
+- Preserve the measured elevation profile during GRID refinement and after an interrupted scan. Include refinement samples at the same azimuth and keep the grid profile until an off-grid cut has a measured segment.
+- Explain when a stopped scan cannot show interpolation. Completed scans apply the selected map and fitted profiles automatically, including between Repeat runs.
+
 ## [2.2.11] — 2026-12-18
 
 - Show **Endstop**, **Index**, and **Motor** as aligned status lights for both axes in **Compact View**, with the same colors and live states as **Full View**. Keep the short column headings readable and expose the state on hover.
@@ -121,6 +126,7 @@ Hardware validation remains open for AxisDriver retreat, automatic repositioning
 
 - First phase of the Python application refactor, covering paths, logging and threads.
 
+[2.2.12]: https://github.com/stephanerey/Antrack/compare/2.2.11...2.2.12
 [2.2.11]: https://github.com/stephanerey/Antrack/compare/2.2.10...2.2.11
 [2.2.10]: https://github.com/stephanerey/Antrack/compare/2.2.9...2.2.10
 [2.2.9]: https://github.com/stephanerey/Antrack/compare/2.2.8...2.2.9

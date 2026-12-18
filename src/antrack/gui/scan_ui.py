@@ -1934,6 +1934,8 @@ EL +1  o--o--o--o--o
         result = self._scan_current_result or {}
         tooltip = _SCAN_INTERPOLATION_TOOLTIP
         if not self._scan_shows_interpolation():
+            if self._scan_current_stage == "stopped":
+                tooltip = "This scan stopped before completion. Interpolation requires a completed scan."
             self.scan_interpolate_checkbox.setToolTip(tooltip)
             return
         heatmap = result.get("heatmap")
@@ -2089,17 +2091,30 @@ EL +1  o--o--o--o--o
         if strategy == "cross":
             samples = [sample for sample in samples if sample.get("phase") == f"cross_{axis}"]
         elif strategy == "grid":
-            el_cut = [sample for sample in samples if sample.get("phase") == "grid_el"] if axis == "el" else []
-            samples = el_cut or [sample for sample in samples if sample.get("phase") != "grid_el"]
-            if samples and not el_cut:
-                perpendicular = "el" if axis == "az" else "az"
-                cut_key = f"relative_{perpendicular}_deg" if relative else perpendicular
-                best = max((sample for sample in samples if isinstance(sample.get("value"), (int, float))
-                            and math.isfinite(sample["value"])), key=lambda sample: sample["value"], default=None)
-                if best is None:
-                    return [], []
-                cut = best.get(cut_key)
-                samples = [sample for sample in samples if sample.get(cut_key) == cut]
+            perpendicular = "el" if axis == "az" else "az"
+            cut_key = f"relative_{perpendicular}_deg" if relative else perpendicular
+            raster = [sample for sample in samples if sample.get("phase") != "grid_el"]
+            best = max((sample for sample in raster if isinstance(sample.get("value"), (int, float))
+                        and math.isfinite(sample["value"])), key=lambda sample: sample["value"], default=None)
+            cut = best.get(cut_key) if best is not None else None
+            raster_profile = [sample for sample in raster if sample.get(cut_key) == cut] if best is not None else []
+            if axis == "el":
+                refinement = [sample for sample in samples if sample.get("phase") == "grid_el"]
+                if refinement:
+                    refinement_az = refinement[0].get(cut_key)
+                    if cut is not None and refinement_az is not None and abs(refinement_az - cut) < 1e-6:
+                        return ScanUiMixin._bin_scan_profile([*raster_profile, *refinement], axis_key)
+                    refined_xs, refined_ys = ScanUiMixin._bin_scan_profile(refinement, axis_key)
+                    # An off-grid cut needs a measured segment before it replaces the raster profile.
+                    if not raster_profile or any(
+                        math.isfinite(left) and math.isfinite(right) for left, right in zip(refined_ys, refined_ys[1:])
+                    ):
+                        return refined_xs, refined_ys
+            samples = raster_profile
+        return ScanUiMixin._bin_scan_profile(samples, axis_key)
+
+    @staticmethod
+    def _bin_scan_profile(samples: list[dict], axis_key: str) -> tuple[list[float], list[float]]:
         buckets: dict[float, float] = {}
         for sample in samples:
             coord = sample.get(axis_key)
@@ -2511,7 +2526,11 @@ EL +1  o--o--o--o--o
         if state == "stopped" and self._scan_current_stage not in {"idle", "stopped", "completed", "error"}:
             self._scan_current_stage = "stopped"
             self._set_scan_phase_label("stopped")
-            self._show_scan_outcome("Scan stopped.")
+            message = "Scan stopped."
+            if self.scan_interpolate_checkbox.isChecked():
+                message += " Interpolation requires a completed scan."
+            self._show_scan_outcome(message)
+            self._update_scan_interpolation()
             self._show_interrupted_scan_progress()
         elif state == "stopped" and self._scan_current_stage == "completed":
             self._set_scan_phase_label("completed")

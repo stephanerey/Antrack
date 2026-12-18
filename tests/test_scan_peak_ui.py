@@ -138,6 +138,10 @@ def test_grid_profiles_use_one_raster_row_and_the_measured_el_cut():
 
     assert ScanUiMixin._project_scan_profile(samples, "az", relative=True) == ([-1.0, 0.5], [-2.0, -7.0])
     assert ScanUiMixin._project_scan_profile(samples, "el", relative=True) == ([-0.25, 0.1, 0.25], [-19.0, -16.0, -18.0])
+    for incomplete_cut in (refinement[:1], [refinement[0], {**refinement[1], "value": None}, refinement[2]]):
+        assert ScanUiMixin._project_scan_profile([*raster, *incomplete_cut], "el", relative=True) == (
+            [-0.5, 0.5], [-10.0, -2.0],
+        )
 
 
 def test_repeat_wait_switches_profiles_and_error_history_with_a_lost_grid_cell(monkeypatch):
@@ -303,7 +307,7 @@ def test_cross_profiles_keep_axis_samples_and_report_fit_fallback():
     )
 
 
-def test_stopped_five_by_five_grid_counts_finished_points_and_identifies_the_el_cut():
+def test_stopped_five_by_five_grid_keeps_the_measured_el_profile_and_explains_interpolation():
     from antrack.tracking.scan_grid import generate_grid_elevation_refinement, generate_grid_points
 
     app = QApplication.instance() or QApplication([])
@@ -315,17 +319,29 @@ def test_stopped_five_by_five_grid_counts_finished_points_and_identifies_the_el_
         )
         assert (len(raster), len(cut)) == (25, 3)
         view._scan_active_config = {"strategy": "grid", "span_deg": 2.0, "step_deg": 0.5}
+        view._scan_active_center_mode = "tracking_relative"
         view._scan_plan_points = [*raster, *cut]
-        view._scan_samples = [dict(point, value=-35.0) for point in [*raster, *cut[:2]]]
-        view._on_scan_progress_updated({"current": 28, "total": 28, "stage": "measure", "point": cut[-1]})
+        for point in raster:
+            value = -35.0 - 12.0 * (point["relative_az_deg"] ** 2 + point["relative_el_deg"] ** 2)
+            view._on_scan_point_measured(dict(point, value=value))
+        view._on_scan_progress_updated({"current": 26, "total": 28, "stage": "measure", "point": cut[0]})
+        view.scan_interpolate_checkbox.setChecked(True)
+        view._on_scan_point_measured(dict(cut[0], value=-35.75))
+        view._on_scan_progress_updated({"current": 27, "total": 28, "stage": "measure", "point": cut[1]})
         view._on_scan_state_changed("stopped")
-        assert view.scan_progress_label.text() == "27/28"
-        assert view.scan_eta_label.text() == "Points: 27 / 28 (25 grid + 3 EL cut)"
+        assert view.scan_progress_label.text() == "26/28"
+        assert view.scan_eta_label.text() == "Points: 26 / 28 (25 grid + 3 EL cut)"
+        assert "Interpolation requires a completed scan" in view.scan_outcome_label.text()
+        assert view.scan_interpolate_checkbox.isChecked()
+        assert view.scan_heatmap_widget.image.image is None
+        np.testing.assert_array_equal(view.scan_vertical_curve.yData, [-1, -0.5, -0.25, 0, 0.5, 1])
+        assert view.scan_post_measured_el_width_value.text() == "1.000°"
         assert len(view.scan_heatmap_widget._grid_cell_items) == 25
         samples = view.scan_heatmap_widget.sample_cells
         assert samples.toolTip() == "Measured elevation-cut samples"
-        assert [point.symbol() for point in samples.points()] == ["o", "o"]
+        assert [point.symbol() for point in samples.points()] == ["o"]
 
+        view._on_scan_point_measured(dict(cut[1], value=-35.0))
         view._on_scan_progress_updated({"current": 28, "total": 28, "stage": "measure", "point": cut[-1]})
         view._scan_lost_points = [dict(cut[-1], value=None, status="lost")]
         view._on_scan_state_changed("stopped")
