@@ -1,5 +1,12 @@
 # Antrack changelog
 
+## [2.3.0] — 2026-12-29
+
+- Add, edit, duplicate and delete personal targets in all five catalogues. Filter with **User defined** and update coordinates without recreating a favorite.
+- Save a fixed Az/El direction or follow a fixed RA/Dec direction as Earth rotates. Both forms accept sexagesimal or decimal coordinates.
+- Follow moving targets using a JPL Horizons ID, a NORAD ID from a configured TLE group, or a dated CSV file from disk or HTTPS. Set a UTC deadline to stop using temporary positions.
+- Add **Kamoʻoalewa (469219)** and **Tianwen-2 (via Kamoʻoalewa)**. The probe entry uses the asteroid's pointing and Doppler as an approximation until 1 April 2027 at 00:00 UTC.
+
 ## [2.2.12] — 2026-12-18
 
 - Preserve the measured elevation profile during GRID refinement and after an interrupted scan. Include refinement samples at the same azimuth and keep the grid profile until an off-grid cut has a measured segment.

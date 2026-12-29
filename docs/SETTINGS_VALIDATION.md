@@ -38,4 +38,11 @@ The [2.2.8 audit report](ANTRACK_228_AUDIT_VALIDATION.md) records the tracking b
 4. Start a simulated tracking or repeated-scan session using the relevant test doubles. Edit timing, geometry and tolerances, then check **Active** and **Saved**. End the sequence and verify the final revision is applied once. Compare the active temporary profile after relaunch.
 5. For a Windows installer check, use the isolated validation installer and `packaging/validate_installer.ps1`. The validation uses its own registration, profile and desktop shortcut. It tests a new profile, legacy import, upgrade and uninstall.
 
+## Custom object acceptance
+
+1. With the antenna disconnected, create a fixed RA/Dec object, save it as a favorite and note the calculated Az/El.
+2. Select **User defined**, right-click the object and choose **Edit object…**. Change the RA, use **Preview**, then **Save and select**. Verify that the setpoint changes, motion stays idle and the same favorite remains selected.
+3. Reopen the temporary profile. Confirm the new coordinates. Duplicate the entry as fixed Az/El and verify that editing or deleting the copy leaves the original intact.
+4. With a simulated controller only, set a near-term UTC deadline. Verify that expiry clears the setpoint, stops tracking and leaves no usable Doppler estimate. Check that the independent Kamoʻoalewa entry remains available after the Tianwen-2 deadline.
+
 Station acceptance still includes real AxisDriver movement and interlocks, mechanical limits, driver-specific Soapy readbacks, the actual audio devices and any LAN or hardware clock configuration used on site.

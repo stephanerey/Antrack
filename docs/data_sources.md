@@ -1,9 +1,8 @@
 # Ephemeris and target data sources
 
-Antrack distinguishes static reference data from time-dependent data. The Target tab
-shows the local acquisition date, its age in days, and the configured refresh mode.
-Remote sources are checked hourly in a background task; each source then applies its
-own refresh interval, and a failed download leaves the previous cache untouched.
+The Target tab shows the catalogue update date when available. Selected Target
+identifies the position source. Each source applies its own refresh interval.
+Cached trajectory samples remain usable only within their coverage.
 
 | Target type | Local data | Upstream source | Refresh behavior |
 | --- | --- | --- | --- |
@@ -13,6 +12,22 @@ own refresh interval, and a failed download leaves the previous cache untouched.
 | Radio Source / Pulsars_atnf | `src/data/radiosources/Pulsars_atnf.csv` | CSIRO ATNF Pulsar Catalogue | Automatic, every 7 days by default |
 | Radio Source / Calibrators | `src/data/radiosources/Calibrators.csv` | Curated list, checked against NRAO references | Static and manually validated |
 | Spacecraft | `src/data/spacecrafts/horizons_cache/` | NASA/JPL Horizons API | Target catalogue every 24 hours; selected trajectory every 6 hours |
+| User defined | [Personal catalogue](SETTINGS_PROFILE.md#personal-targets) | Coordinates, JPL Horizons, TLE group or CSV | Depends on the position source |
+
+## Personal targets
+
+The five categories share a single editor. The category sets the display
+location. The source determines how Antrack computes Az/El.
+
+- **Fixed Az/El** keeps the antenna pointed in a local direction. **Fixed RA/Dec** tracks a celestial direction in ICRS. For a moving object, [edit the coordinates](../src/antrack/USER_MANUAL.md#update-a-saved-position) or select a trajectory source.
+- **NORAD** uses the latest matching TLE in the configured satellite groups.
+- **JPL Horizons** accepts a numeric ID. To specify a numbered asteroid, append a semicolon, as in `469219;`. Antrack uses the station table when available and corrects geocentric samples for the station position using the range.
+- **CSV** takes apparent directions for the observing site in ICRF axes. Antrack interpolates between UTC samples on the shorter great-circle arc. It checks active local files for changes and refreshes active HTTPS tables hourly by default. See the [CSV format](../src/antrack/USER_MANUAL.md#supply-a-csv-ephemeris).
+
+For **Tianwen-2 (via Kamoʻoalewa)**, both pointing and Doppler use the trajectory
+of asteroid 469219. The approximation expires on 1 April 2027 at 00:00 UTC
+in anticipation of the [planned departure in April](https://www.cnsa.gov.cn/n6758823/n6758838/c10820602/content.html).
+The asteroid remains a separate target in **Solar System**.
 
 ## Why static catalogues are not periodically downloaded
 
@@ -26,9 +41,8 @@ The small calibrator list is also intentionally curated. It mixes standard radio
 calibrators and well-known extended sources, so replacing it automatically with a
 larger upstream catalogue would change its meaning.
 
-The Hipparcos catalogue contains 118,218 numeric entries and is not expanded into a
-very large drop-down. The Star selector accepts an identifier such as `HIP 11767` in
-addition to the common-name shortcuts.
+The Stars table lists 118,218 Hipparcos entries. Search by an identifier such
+as `HIP 11767` or by a known common name.
 
 ## Spacecraft and Horizons
 
@@ -38,11 +52,10 @@ merges the curated `spacecrafts.txt` list with the complete Horizons spacecraft
 catalogue. Its optional `Horizons_ID` column maps familiar local display names to a
 stable JPL target ID and prevents duplicates. Newly published Horizons targets thus
 appear automatically, while local-only targets remain available. Antrack then
-retrieves a 48-hour geocentric RA/DEC table for the selected spacecraft at five-minute
-spacing and interpolates between samples. A local RA/DEC value is retained as a
-fallback when Horizons is unavailable or when an entry is intentionally static (for
-example the approximate Curiosity landing site).
-The cached table is retained when the network is unavailable.
+retrieves roughly four days of geocentric directions and ranges for the selected
+spacecraft at five-minute spacing and interpolates between samples. Dated
+Horizons targets require coverage at the requested time. A local entry without
+a Horizons ID can supply fixed catalogue coordinates.
 
 The Target tab separates spacecraft into `Active` and `Archived`. Curated local
 targets start as active. A successful current Horizons query promotes another target
@@ -57,17 +70,7 @@ revised on that date.
 
 ## Configuration
 
-Refresh intervals are configured in `settings.txt`:
-
-```ini
-[TLE]
-REFRESH_HOURS = 6.0
-DOWNLOAD_TIMEOUT_S = 8.0
-
-[EPHEMERIS_DATA]
-ATNF_REFRESH_DAYS = 7.0
-CATALOG_DOWNLOAD_TIMEOUT_S = 60.0
-HORIZONS_CATALOG_REFRESH_HOURS = 24.0
-HORIZONS_TRACK_REFRESH_HOURS = 6.0
-HORIZONS_DOWNLOAD_TIMEOUT_S = 20.0
-```
+Configure refresh intervals in **Tools → Settings → Ephemeris**. Antrack
+saves the values in the [active JSON profile](SETTINGS_PROFILE.md).
+The per-object automatic update option controls requests for Horizons and
+CSV sources. Other targets can refresh the same shared data.

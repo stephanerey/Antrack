@@ -1,8 +1,17 @@
 # Antrack · État courant
 
-Mis à jour le 14 décembre 2026. Version Antrack 2.2.4.
+Mis à jour le 29 décembre 2026. Version Antrack 2.3.0.
 
 Le [manuel utilisateur](../src/antrack/USER_MANUAL.md) est accessible depuis Help → User Manual. Le [changelog](../CHANGELOG.md) regroupe les changements de la version. La recette sur Windows vierge et la qualification des périphériques restent ouvertes.
+
+## Cibles personnelles en 2.3.0
+
+- Dans **Target**, le bouton **+ Add object…** est disponible dans les cinq catégories. Pour corriger des coordonnées, cocher **User defined**, faire un clic droit sur la ligne puis choisir **Edit object…**. Le favori reste associé à la cible.
+- Une direction Az/El reste fixe à la station. Le suivi RA/Dec compense la rotation terrestre. Pour les objets mobiles, le choix de la source permet d’utiliser Horizons, un identifiant NORAD des groupes configurés ou une série CSV locale ou HTTPS.
+- **Tianwen-2 (via Kamoʻoalewa)** utilise la position et le Doppler de l’astéroïde 469219. Cette approximation expire le 1er avril 2027 à 00 h UTC. L’astéroïde reste disponible séparément sous **Solar System**.
+- Le [manuel illustré](../src/antrack/USER_MANUAL.md#update-a-saved-position) décrit la modification et le [guide des profils](SETTINGS_PROFILE.md#personal-targets) précise les fichiers à sauvegarder.
+
+Les notes ci-dessous reprennent les étapes précédentes. Le [journal des versions](../CHANGELOG.md) couvre aussi les versions 2.2.5 à 2.2.12.
 
 ## Correctifs de la 2.2.4
 

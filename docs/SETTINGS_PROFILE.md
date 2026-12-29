@@ -104,6 +104,12 @@ Open **Settings → Ephemeris → Satellites & TLE** to check the groups used in
 
 TLE groups have individual refresh deadlines based on the age of their cache. Changing the TLE interval recalculates those deadlines. Updating the ATNF or Horizons options keeps the existing TLE groups and their deadlines, including any remaining cache validity. The regular catalogue check downloads groups when they are due. An explicit forced refresh checks every selected group. A failed download keeps the usable local cache available.
 
+### Personal targets
+
+Use **Target → + Add object…** to create an entry. Antrack stores definitions beside the active profile. The default `settings.json` uses `custom_objects.json` and a profile such as `portable.json` uses `portable.custom_objects.json`. These files keep identifiers stable when an object is renamed. Favorites in the settings profile refer to those identifiers.
+
+Back up the profile and its companion file together. Back up referenced local CSVs separately. If a CSV moves, use **User defined → Edit object…** to select the new path. Downloaded CSV tables are cached in `custom_objects.cache` or `portable.custom_objects.cache` beside the profile. Recheck the observing site and coverage after copying a profile to a different station.
+
 ## Migration and recovery
 
 On first launch with no JSON profile, Antrack looks for the historical `settings.txt` or the development fallback `src/antrack/settings.cfg`. It also imports the established profile's legacy favorites and Noise Monitor preferences. The original INI and preference store are kept. The migrated file preserves the effective results of resolvable INI interpolation and inheritance. The original comments and interpolation expressions are available in the saved INI copy. Antrack checks critical effective settings during migration and reports any change that would make the conversion unsafe.

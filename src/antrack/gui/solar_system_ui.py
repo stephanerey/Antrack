@@ -220,7 +220,13 @@ class SolarSystemPage(QWidget):
     def _rebuild_list(self):
         mode = self.mode.currentData()
         if mode == "favorites":
-            self._selected = _unique_names(favorite.query for favorite in self._favorites.entries("Spacecraft"))
+            targets = getattr(self._ephemeris, "custom_targets", None)
+            labels = targets.map_labels(self._epoch) if targets else {}
+            self._selected = _unique_names(
+                labels.get(favorite.query, favorite.query)
+                for favorite in self._favorites.entries("Spacecraft")
+                if not favorite.query.startswith("user:") or favorite.query in labels
+            )
             names = self._selected
         elif mode == "manual":
             names = self._catalog_names
@@ -406,7 +412,9 @@ class SolarSystemPage(QWidget):
         self._launch_next()
 
     def _catalog(self):
-        active = _unique_names((*self._list_spacecraft("Active"), *_VOYAGERS))
+        targets = getattr(self._ephemeris, "custom_targets", None)
+        names = targets.map_labels(self._epoch).values() if targets else ()
+        active = _unique_names((*self._list_spacecraft("Active"), *names, *_VOYAGERS))
         return active, _unique_names((*self._list_spacecraft(None), *active))
 
     def _launch_next(self):

@@ -106,6 +106,7 @@ class HorizonsSpacecraftClient:
             if str(name).strip() and str(target_id).strip()
         }
         self._targets: Dict[str, Tuple[str, str]] = {}
+        self._user_targets: dict[str, str] = {}
         self._tracks: dict[str, _DatedTrajectory] = {}
         self._track_failures: Dict[str, Tuple[float, str, float]] = {}
         self._forecast_retry: dict[tuple[str, int], float] = {}
@@ -331,10 +332,36 @@ class HorizonsSpacecraftClient:
     def target_id(self, name: str) -> Optional[str]:
         key = str(name or "").strip().casefold()
         with self._lock:
+            if key in self._user_targets:
+                return self._user_targets[key]
             record = self._targets.get(key)
         if record:
             return record[1]
         return self._target_aliases.get(key)
+
+    def set_user_targets(self, aliases: dict[str, str]) -> None:
+        """Replace only the profile's aliases. The remote catalog remains untouched."""
+        with self._lock:
+            self._user_targets = {query.casefold(): target for query, target in aliases.items()}
+
+    def check_target(self, target_id: str) -> str:
+        """Resolve a numeric identifier and verify current coverage before saving."""
+        start = _utc_now().replace(second=0, microsecond=0)
+        result = self._request({
+            "format": "json", "COMMAND": target_id, "OBJ_DATA": "NO", "MAKE_EPHEM": "YES",
+            "EPHEM_TYPE": "OBSERVER", "CENTER": "500@399", "QUANTITIES": "1",
+            "START_TIME": start.strftime("%Y-%m-%d %H:%M"),
+            "STOP_TIME": (start + timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M"),
+            "STEP_SIZE": "5 m", "CSV_FORMAT": "YES", "ANG_FORMAT": "DEG", "CAL_FORMAT": "JD",
+        })
+        match = re.search(r"Target body name:\s*([^\r\n{]+)", result)
+        if not match or len(self._parse_track_result(result).angles) < 2:
+            raise ValueError("No current Horizons trajectory for this ID. For an asteroid, use e.g. 469219;")
+        return match.group(1).strip()
+
+    def refresh_target(self, target_id: str) -> None:
+        """Manual update from the editor, including objects not yet registered."""
+        self._download_track(target_id, _utc_now())
 
     def _track_path(self, target_id: str) -> Path:
         safe_id = re.sub(r"[^0-9-]+", "_", str(target_id))
@@ -467,6 +494,20 @@ class HorizonsSpacecraftClient:
             if (rows := self._read_trajectory(self._forecast_path(target_id, step)).angles)
         ]
 
+    def ranged_tracks(self, name: str, *, forecast=False):
+        """Geocentric directions and matching ranges for observer parallax."""
+        target_id = self.target_id(name)
+        if target_id is None:
+            return
+        if forecast:
+            for step in _FORECAST_STEPS:
+                track = self._read_trajectory(self._forecast_path(target_id, step))
+                if track.ranges_au:
+                    yield track.angles, track.ranges_au
+        track = self._load_track_cache(target_id)
+        if track.ranges_au:
+            yield track.angles, track.ranges_au
+
     def ensure_forecast(self, name: str, start: datetime, stop: datetime) -> bool:
         """Fetch an explicit forecast away from the tracking worker and its high-rate cache."""
         target_id = self.target_id(name)
@@ -479,11 +520,14 @@ class HorizonsSpacecraftClient:
             raise ValueError("The Horizons forecast must span between zero and 367 days")
         step = 5 if span <= timedelta(days=8) else 15 if span <= timedelta(days=31) else 60
         first, last = _datetime_to_jd(start), _datetime_to_jd(stop)
-        suitable = (
-            self._read_trajectory(self._forecast_path(target_id, resolution)).angles
-            for resolution in _FORECAST_STEPS if resolution <= step
-        )
-        for rows in (self.cached_track(name), *suitable):
+        ranged = name.startswith("user:")
+        suitable = [self._load_track_cache(target_id)]
+        suitable.extend(self._read_trajectory(self._forecast_path(target_id, resolution))
+                        for resolution in _FORECAST_STEPS if resolution <= step)
+        for track in suitable:
+            if ranged and not track.ranges_au:
+                continue
+            rows = track.angles
             if rows and rows[0][0] <= first and rows[-1][0] >= last:
                 return True
 
@@ -497,10 +541,15 @@ class HorizonsSpacecraftClient:
             padded_stop = stop + timedelta(hours=12)
             samples = math.ceil((padded_stop - start_minute).total_seconds() / (60 * step))
             stop_minute = start_minute + timedelta(minutes=samples * step)
-            rows = self._request_trajectory(target_id, start_minute, stop_minute, step)
-            self._atomic_write_rows(
-                self._forecast_path(target_id, step), ["JD_UTC", "RA_deg", "DEC_deg"], rows,
-            )
+            header = ["JD_UTC", "RA_deg", "DEC_deg"]
+            if ranged:
+                track = self._request_observer_trajectory(target_id, start_minute, stop_minute, step, include_range=True)
+                rows = track.angles
+                header.append("Delta_AU")
+                stored = [(*row, delta) for row, delta in zip(rows, track.ranges_au, strict=True)]
+            else:
+                rows = stored = self._request_trajectory(target_id, start_minute, stop_minute, step)
+            self._atomic_write_rows(self._forecast_path(target_id, step), header, stored)
             if rows[0][0] <= first and rows[-1][0] >= last:
                 return True
             with self._lock:

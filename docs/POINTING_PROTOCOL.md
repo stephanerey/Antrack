@@ -79,11 +79,17 @@ Use `target.doppler.factor` as `f_received / f_emitted`. Multiply your
 transmit frequency by this number. Antrack computes the first-order geometric
 one-way factor `1 - radial_velocity_km_s / 299792.458`, with positive velocity
 for a receding target. The Doppler object carries `source`, `sample_utc`,
-`quality` (`modeled`, `interpolated` or `unavailable`) and `reason` so
+`quality` (`modeled`, `interpolated`, `approximate` or `unavailable`) and `reason` so
 the client can decide when to apply a correction. For spacecraft, Horizons uses
 the station-relative apparent range rate from observer quantity 20. The flyby
 and ordinary station caches interpolate a 10-second ephemeris window.
 [JPL Horizons observer quantities](https://ssd.jpl.nasa.gov/horizons/manual.html#output-quantities-observer-table)
+
+With `quality = approximate`, the velocity belongs to the reference object.
+For Tianwen-2, this is asteroid 469219. A receiver can use the factor to
+start a search and should allow for relative motion between the two bodies.
+Fixed directions and RA/Dec CSV tables lack range rates. Treat a null factor
+as unavailable and discard a previous correction when a position expires.
 
 The optional `planet` and `spacecraft` terms provide radial velocities and
 their corresponding diagnostic factors along the same station-to-probe

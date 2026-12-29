@@ -12,6 +12,7 @@ from PyQt5.QtWidgets import QHBoxLayout, QMainWindow, QMessageBox, QStatusBar, Q
 from antrack.app_info import APP_NAME, display_version
 from antrack.core.telemetry import TelemetryJournal
 from antrack.gui.application_settings_integration import ApplicationSettingsMixin
+from antrack.gui.custom_object_actions import install_custom_objects
 from antrack.gui.calibration_ui import CalibrationUiMixin
 from antrack.gui.compact_ui import CompactView
 from antrack.gui.connection_ui import ConnectionUiMixin
@@ -297,6 +298,7 @@ class MainUi(
             horizons_track_refresh_hours=horizons_track_refresh_hours,
             horizons_download_timeout_s=horizons_download_timeout_s,
         )
+        install_custom_objects(self, base_ephem)
         self.ephem = EphemerisQtAdapter(base_ephem)
         self.ephem.pose_updated.connect(self._on_pose_updated)
 

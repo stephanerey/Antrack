@@ -1,8 +1,10 @@
-# Antrack 2.2.12 User Manual
+# Antrack 2.3.0 User Manual
 
 Antrack predicts where an astronomical target is, points an antenna through a compatible controller, and records the pointing and RF measurements. You can browse targets, preview passes, inspect saved sessions, and try the SDR displays with the antenna disconnected.
 
 Open **Help → User Manual** in Antrack to read this guide offline. [Antrack user manual on GitHub](https://github.com/stephanerey/Antrack/blob/main/src/antrack/USER_MANUAL.md)
+
+**New in 2.3.0** · [Add a custom object](#add-a-custom-object) · [Locate Tianwen-2](#locate-tianwen-2-near-kamoʻoalewa) · [Supply a CSV ephemeris](#supply-a-csv-ephemeris)
 
 ## Contents
 
@@ -21,7 +23,7 @@ Open **Help → User Manual** in Antrack to read this guide offline. [Antrack us
 
 ## 1. Install and start Antrack
 
-1. Close any running copy of Antrack. Run the Windows x64 `Setup.exe` and accept the per-user installation. The installer includes Python, Qt, initial astronomy data and a private Soapy runtime. [Download Setup.exe](https://github.com/stephanerey/Antrack/releases/latest/download/Setup.exe)
+1. Close any running copy of Antrack. Download and run the [Windows x64 installer](https://github.com/stephanerey/Antrack/releases/latest/download/Setup.exe) and accept the per-user installation. It includes Python, Qt, initial astronomy data and a private Soapy runtime. The [2.3.0 release](https://github.com/stephanerey/Antrack/releases/tag/2.3.0) includes the installer and SHA-256 checksum for this manual's version.
 2. Open **Antrack** from the Start menu or the desktop shortcut. Setup selects the desktop shortcut by default. The default program directory is `%LOCALAPPDATA%\Programs\Antrack`.
 3. Open **Tools → Settings → Observer → Observing site** and enter your site's latitude, longitude and altitude. Latitude is positive north, longitude positive east and altitude is in metres. Apply while the antenna and scan are idle.
 4. To try the app without an antenna, select **Moon** or **Sun** in **Target** and open **Pass Preview**. Then select **Simulation** in **SDR → IQ input** and press the top-bar SDR **Start** button to try the spectrum and Noise Monitor.
@@ -60,10 +62,10 @@ In **ANTENNA**, review park coordinates, offsets, forbidden ranges, speeds and p
 
 ## 3. Select a target and read the pointing display
 
-1. In **Target**, choose a catalogue, then choose its subgroup if offered. The catalogues include artificial satellites, celestial objects, the solar system, spacecraft and configured references.
+1. In **Target**, choose **Solar System**, **Satellites**, **Spacecrafts (DSN)**, **Stars** or **Radiosources**, then choose a subgroup if offered.
 2. Type a name or identifier in the filter to narrow the list. Click a row or press Enter on it. The selection becomes the active object and updates **Selected Target** and the gauges. The selection itself sends no movement command.
 3. Click **Object**, **Visibility** or **Next AOS** to sort. Click the same column again to reverse the sort. Status labels identify visibility, a missing ephemeris and spacecraft occultation when available.
-4. Use the star checkbox to add or remove a favorite without changing the active object. **Solar System**, **Satellites**, **Spacecrafts (DSN)**, **Stars**, and **Radiosources** use the same order in Target and in the bottom tabs. Solar System objects are checked by default. **Stars** lists the local Hipparcos catalogue, searchable by HIP number or the available common names. Entries without coordinates show no pointing data. Use the page controls when favorites span multiple pages.
+4. Use the star checkbox to add or remove a favorite without changing the active object. The bottom tabs follow the same catalogue order. The Sun, Moon and planets are checked by default. **Stars** lists the local Hipparcos catalogue, searchable by HIP number or the available common names. Entries without coordinates show no pointing data. Use the page controls when favorites span multiple pages.
 
 To save a fixed pointing position, connect the antenna, open **User References** at the bottom, and select **Save Current Position…**. Confirm the name after checking the measured azimuth and elevation. The tile appears as soon as Antrack saves it to the profile. **Choose favorites** controls which saved references appear. **Delete Reference…** lists all saved references, including hidden ones. Select a name and confirm the deletion to free its slot. To edit a saved position, use **Settings → Antenna Controller → Reference positions**.
 
@@ -78,6 +80,32 @@ The table is browsing the spacecraft catalogue while the Moon remains the active
 Choose **Compact View** in the top bar or **View** menu to show side-by-side gauges, the selected target, connection and tracking state, and each axis's motion and rates. **Endstop**, **Index**, and **Motor** use the same colored indicators as in Full View. Hover over a light for its state. **Emergency Stop** remains accessible there. **Full View** restores the main layout.
 
 ![Compact View showing the selected target, antenna status, and side-by-side azimuth and elevation gauges](manual_images/compact-view.png)
+
+### Add a custom object
+
+Stop motion and scanning. In **Target**, choose a catalogue and click **+ Add object…**. Enter a name and choose the position source. The category determines where the object appears. The source determines how Antrack calculates its position.
+
+- **Fixed azimuth / elevation** keeps a local pointing direction. Enter decimal degrees or `ddd:mm:ss.s` for AZ and `±dd:mm:ss.s` for EL. **Use current antenna position** copies a live measurement.
+- **Fixed right ascension / declination (ICRS)** follows the sky as Earth rotates. Enter RA in hours (`13:17:25.0` or decimal hours) and Dec in degrees (`−00:30:00.0` or decimal degrees). A moving object's own motion requires updated coordinates.
+- **JPL Horizons** updates the trajectory by numeric ID. Use **Find target** to verify the identity and current coverage. For asteroids, include the trailing semicolon, as in `469219;`. If you are using one body's trajectory to point at another, check **Approximate another object's position with this target**.
+- **Satellite (TLE / NORAD)** uses the latest available elements from a configured TLE group. Enter the NORAD number and click **Find satellite**.
+- **CSV ephemeris** follows a [time series for your station](#supply-a-csv-ephemeris).
+
+For either fixed source, click **Preview** to check the current Az/El at your observing site. For example, try RA `13:17:25.0` and Dec `+27:53:57.7` with the antenna disconnected. These example coordinates illustrate the format only.
+
+For Horizons or CSV, clear **Request automatic ephemeris updates** to use the local cache. Use **Find target** or **Check table** to refresh it manually. Another target can update the same shared data. NORAD uses the configured TLE group refresh schedule.
+
+Set **Valid until (UTC)** for a temporary position. Review **Add to favorites**, then click **Save and select**. This sends no motion command. Check **Position source** in **Selected Target**, the site and the predicted angles before starting motion. If the position expires or coverage is lost, Antrack clears the setpoint and stops tracking. Verify the updated position before restarting.
+
+### Update a saved position
+
+1. Stop tracking and scanning. In **Target**, choose the object's category and check **User defined**.
+2. Right-click its row and choose **Edit object…**. Replace the RA and Dec, then click **Preview**. For a moving object, check the date of the new coordinates and update **Valid until (UTC)** if needed.
+3. Click **Save and select**. Antrack keeps the same object and its favorite. Check the new angles in **Selected Target** before pressing **Start Tracking**.
+
+![Editing a saved RA/Dec direction with an example UTC deadline](manual_images/coordinates.png)
+
+You can change the source in the same editor, for example from fixed RA/Dec to a Horizons ID. Choose **Duplicate object…** to keep both positions. **Delete object…** also removes the favorite. Built-in entries can be duplicated into your personal catalogue.
 
 ## 4. Preview passes and configure the site horizon
 
@@ -142,6 +170,26 @@ Open the **Spacecraft** catalogue. The app retrieves missing current trajectorie
 
 Antrack uses JPL Horizons for supported observer ephemerides and can use local SPICE kernels with suitable coverage. Horizons occultation samples have minute-scale transition brackets. AOS and LOS refer to the site horizon. Occultation ingress and egress are separate events.
 
+### Locate Tianwen-2 near Kamoʻoalewa
+
+1. In **Target**, clear **User defined** to include built-in objects. Choose **Spacecrafts (DSN) → Active**, search for `Tianwen` and select **Tianwen-2 (via Kamoʻoalewa)**.
+2. Wait for a current trajectory. In **Selected Target**, check that **Position source** shows **Approximate** and the Horizons identifier `469219;`. Verify that the probe is still near the asteroid before using this pointing.
+3. Use **Approx. Doppler** as an initial tuning estimate. Both pointing and Doppler come from the asteroid's trajectory. The probe's relative motion can shift its signal.
+
+The approximation expires on **1 April 2027 at 00:00 UTC**. The asteroid itself remains available under **Solar System**. Search for `469219` or `2016 HO3`.
+
+### Supply a CSV ephemeris
+
+Choose a local file or a trusted public HTTPS URL and click **Check table**. Use apparent topocentric directions for the active station expressed on ICRF axes. Changing sites requires a matching table. This example illustrates the format only.
+
+```csv
+UTC,RA_hms,DEC_dms
+2030-01-01T12:00:00Z,13:17:25.0,+27:53:57.7
+2030-01-01T12:05:00Z,13:17:25.5,+27:54:03.8
+```
+
+Use UTF-8, up to 4 MiB and 2–50,000 samples in strictly increasing UTC order. End each UTC timestamp with `Z` or `+00:00`. Antrack interpolates between samples only. Check spacing and coverage before tracking. When automatic updates are enabled, Antrack checks local files for changes and refreshes HTTPS tables hourly while in use. A failed refresh preserves the last valid table within its original coverage. Use a URL that serves the CSV directly without redirects. Keep credentials and private tokens out of URLs.
+
 ### Configure a high-cadence flyby
 
 1. Open **Tools → Settings → Ephemeris → Flyby Precision**.
@@ -160,6 +208,8 @@ For an orbiter, **Observer – Planet** and **Spacecraft – Planet** show the c
 Use **Spacecraft** to show favorites, all active probes or a manual selection. Select a probe to see its trajectory and point at a marker for distances and an estimated Doppler factor from the center of Earth. **Heliocentric** shows the planets and the probe's orbit around the Sun or the available flight path. In **Planet-centered**, choose a probe and a **Center** to inspect an orbit or the trajectory near a flyby. The caption shows the UTC coverage of the data.
 
 Clear **Live** to choose a UTC date and time. The slider moves within the selected UTC day. Release it to redraw the map. Use **Live** to return to the current time. The map displays available ephemerides for the selected date.
+
+Custom objects in **Solar System** or **Spacecrafts (DSN)** can appear on the map when their Horizons source is valid and automatic updates are enabled. The symbol **≈** marks an approximate trajectory. A fixed direction alone has no distance for the map to plot.
 
 ## 7. Connect the SDR and use Noise Monitor
 
@@ -270,12 +320,15 @@ The project includes a Python reference client. From a source checkout, run `py 
 
 - `%LOCALAPPDATA%\Programs\Antrack` holds the installed program at its default location.
 - `%LOCALAPPDATA%\Antrack\config\settings.json` is the installed profile by default. **Tools → Settings → General → Startup & behavior** shows the resolved path. An explicit `--settings` path takes precedence over `ANTRACK_CONFIG_PATH`.
+- Back up `custom_objects.json` alongside `settings.json`. A named profile such as `station.json` uses `station.custom_objects.json`. Keep any local CSV files separately. The catalogue stores absolute paths, so edit the object after moving a file.
 - `%LOCALAPPDATA%\Antrack\data` holds the local astronomy seeds and downloaded caches. Preserve this directory when moving to another machine if you need existing coverage, particularly for offline use.
 - `%LOCALAPPDATA%\Antrack\logs\antrack.log` is the application log. Use **Help → Display logs…** to inspect it. `%LOCALAPPDATA%\Antrack\logs\sessions` contains the JSONL journals. The logs directory also holds the local clock history.
 - A source run uses repository `config/settings.json`, `src/data` and `src/logs`. Use **Help → About** to verify which application version is running.
 
 ### Common symptoms
 
+- **A custom object is missing.** Check the active profile and category, clear the search box and select **User defined**. For a spacecraft choose **Active**. Clear **User defined** to see built-in entries again.
+- **A custom object shows no data.** Check the UTC expiry, the coverage of the selected source and the observer settings. Use **Find target**, **Find satellite** or **Check table** in the editor to verify the source. For a local CSV, check the file path.
 - **No pointing feedback.** Confirm the mode, endpoint, power and physical link. In AxisDriver, check the COM port, baud rate and both addresses. Compare the firmware, position age, index and alarm in **Axis Parameters**. If the link is unreliable, use **RS485 Monitor** and verify that no other program is using the port.
 - **Track or scan is blocked.** Inspect connection, target validity, reference, motor alarm, forbidden ranges and travel. **Pass Preview → Before Tracking** explains preview holds. For scans, check for live SDR samples, fresh position data and an active tracker for **Tracking relative**. If a replay is open, close it and return to the live view before issuing movement commands.
 - **Pass list stops before the requested date.** Read the UTC coverage shown under the plots. Check current ephemerides, network access, the chosen date range and the site profile. If you recently applied an artificial horizon, check whether Settings is waiting for motion or scanning to stop.

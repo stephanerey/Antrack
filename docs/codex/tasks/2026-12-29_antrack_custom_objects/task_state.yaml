@@ -1,0 +1,15 @@
+objective: "Antrack 2.3.0 — objets personnalisés dans les cinq catalogues et pointage de Tianwen-2"
+scope: "Sources Antrack, tests et documentation. Aucun déploiement ni commande à l'antenne."
+status: verified
+decisions:
+  - "Identifiant stable par objet et fichier JSON distinct par profil."
+  - "L'éphéméride de 469219 sert d'approximation à Tianwen-2 jusqu'au 1er avril 2027 à 00 h UTC."
+  - "Coordonnées fixes, Horizons, TLE configurés et CSV locaux ou HTTPS. Aucun pointage hors validité."
+navigation: docs/codex/CODEBASE_MAP.md
+tests: tests/test_custom_*.py
+evidence:
+  - "Python 3.12.8 et pytest. 963 tests réussis hors écran et le test des métriques Windows réussi en Qt natif."
+  - "Fenêtre Qt Windows avec antenne simulée et profil temporaire. Création, sélection, favoris, suppression et relecture."
+  - "JPL Horizons en direct pour 469219. Comparaison ponctuelle du calcul de parallaxe à la table de station à 45° N et 0° E le 2 mars 2015 à 12 h UTC, sur le noyau de test Skyfield."
+limits: "Aucune réception RF ni validation de mouvement sur matériel physique. HTTPS CSV testé avec serveur simulé."
+next: "Réexaminer la position réelle de Tianwen-2 avant toute extension de la date de validité."

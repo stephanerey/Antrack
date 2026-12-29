@@ -13,6 +13,7 @@ from skyfield.data import hipparcos
 from skyfield.iokit import load_file
 from skyfield.positionlib import ICRF
 
+from antrack.tracking.custom_tracking import lookup, observer_vector
 from antrack.tracking.doppler import doppler_payload, projected_range_rate
 from antrack.tracking.hipparcos_catalog import HIPPARCOS_FILENAME, hipparcos_entries, hipparcos_star_id
 from antrack.tracking.horizon import ArtificialHorizon
@@ -317,6 +318,8 @@ class EphemerisService:
 
     def stop_object(self, key: str):
         with self._state_lock:
+            if key == "primary":
+                self._last_spacecraft_refresh_probe = None
             self._workers.pop(key, None)
             self._targets.pop(key, None)
             self._next_run_at.pop(key, None)
@@ -409,17 +412,22 @@ class EphemerisService:
 
         return SolarSystemEphemeris(
             self.planets, getattr(self.observer, "timescale", None), self._sc_repo,
+            custom_targets=getattr(self, "custom_targets", None),
         )
 
     def queue_spacecraft_refresh(self, names, *, priority: int = 0) -> None:
         repo = self._sc_repo
         if repo is not None:
-            names = tuple(names)
+            now = datetime.now(timezone.utc)
+            names = tuple(name for name in names if not (obj := lookup(self, name)) or (
+                obj.source == "horizons" and obj.automatic_update and not obj.expired(now)
+            ))
+            if not names:
+                return
             repo.horizons.queue_tracks(names, self._spacecraft_refresh_executor.submit, priority=priority)
             occultation = getattr(self, "_occultation_cache", None)
             precision = getattr(self, "_precision_cache", None)
             if occultation is not None or precision is not None:
-                now = datetime.now(timezone.utc)
                 submit = self._spacecraft_geometry_executor.submit
                 for name in names:
                     if precision is not None:
@@ -726,29 +734,37 @@ class EphemerisService:
             revision = sel["revision"]
             obj_type = sel.get('obj_type') or ""
             name = sel.get('name') or ""
+            custom = lookup(self, name)
+            spacecraft = custom.source == "horizons" if custom else obj_type == "Spacecraft"
             spacecraft_refresh_due = False
             with self._state_lock:
                 if not self.is_current_target(key, revision):
                     return
                 cache = self._pass_cache[key]
-                if key == "primary" and obj_type == "Spacecraft":
+                if key == "primary" and spacecraft:
                     previous = self._last_spacecraft_refresh_probe
                     now = time.monotonic()
                     spacecraft_refresh_due = previous is None or previous[0] != name or now - previous[1] >= 60.0
                     if spacecraft_refresh_due:
                         self._last_spacecraft_refresh_probe = (name, now)
 
-            if obj_type == "Star" and self._hip_df is None:
+            if obj_type == "Star" and not custom and self._hip_df is None:
                 self._cached_hipparcos(blocking=True)
 
             if t_now is None:
                 t_now = self.observer.timescale.now()
                 calculated_monotonic = time.monotonic()
 
+            if custom and custom.expired(t_now.utc_datetime()):
+                spacecraft = spacecraft_refresh_due = False
+            if custom and not custom.automatic_update:
+                spacecraft_refresh_due = False
+            if custom and custom.source == "csv":
+                self.custom_targets.warm(self, custom)
             if spacecraft_refresh_due:
                 self.queue_spacecraft_refresh([name], priority=100)
             payload = self._compute_payload(obj_type, name, t_now)
-            if key == "primary" and obj_type == "Spacecraft" and hasattr(t_now, "utc_datetime"):
+            if key == "primary" and spacecraft and hasattr(t_now, "utc_datetime"):
                 if (payload.get("doppler") or {}).get("factor") is None:
                     payload["doppler"] = self._spacecraft_doppler(name, t_now, t_now.utc_datetime())
             site_cache = getattr(self, "_live_range_rate_cache", None)
@@ -756,7 +772,7 @@ class EphemerisService:
             if spacecraft_refresh_due and site_cache is not None and doppler_source in (None, _HORIZONS_LIVE_RATE_SOURCE):
                 site_cache.queue_refresh(name, t_now.utc_datetime(), self._spacecraft_geometry_executor.submit)
             doppler_cache = getattr(self, "_horizons_doppler_cache", None)
-            if (key == "primary" and doppler_cache is not None
+            if (key == "primary" and doppler_cache is not None and (not custom or custom.automatic_update)
                     and doppler_source in (_HORIZONS_LIVE_RATE_SOURCE, _HORIZONS_FLYBY_RATE_SOURCE)):
                 range_cache = self._precision_cache if doppler_source == _HORIZONS_FLYBY_RATE_SOURCE else site_cache
                 sample = range_cache.sample_at(name, t_now.utc_datetime()) if range_cache is not None else None
@@ -764,12 +780,16 @@ class EphemerisService:
                     doppler_cache.queue_refresh(
                         name, float(t_now.tdb), sample.distance_au, self._spacecraft_geometry_executor.submit,
                     )
+            if custom and custom.approximate and (payload.get("doppler") or {}).get("factor") is not None:
+                payload["doppler"].update(quality="approximate", source=f"Approximate · {custom.target_id}")
             payload['name'] = name
             el = payload.get('el')
 
             now_tt = float(t_now.tt)
             precision = getattr(self, "_precision_cache", None)
-            geometry = precision.coverage(name) if precision is not None and obj_type == "Spacecraft" else None
+            geometry = precision.coverage(name) if precision is not None and spacecraft else None
+            if custom and custom.source == "csv":
+                geometry = id(self.custom_targets.csv.get(custom))
             if cache.get("geometry") != geometry:
                 cache = {"last_tt": 0.0, "refresh_after_tt": 0.0, "payload": {}, "geometry": geometry}
             if defer_pass and el is not None and math.isfinite(el):
@@ -783,10 +803,10 @@ class EphemerisService:
                 if calculated_monotonic is not None:
                     emitted_payload["calculated_monotonic"] = calculated_monotonic
             emitted_payload.update(self.visibility_at(payload.get('az'), el))
-            if obj_type == "Spacecraft" and utc_datetime is not None:
+            if spacecraft and utc_datetime is not None:
                 emitted_payload.update(self._occultation_payload(name, t_now))
             emitted_payload['el_now_deg'] = el
-            if float(cache.get('last_tt') or 0.0) > 0.0:
+            if float(cache.get('last_tt') or 0.0) > 0.0 and not (custom and payload.get("data_error")):
                 emitted_payload.update(self._pass_payload_for_emit(cache.get('payload') or {}))
 
             if obj_type == "Artificial Satellite":
@@ -821,6 +841,14 @@ class EphemerisService:
         except Exception as e:
             if self.logger:
                 self.logger.error(f"[Ephemeris] loop error (key={key}): {e}")
+            # A source failure must also reach the motion interlock. An old
+            # direction is unsafe once a moving object's position is unknown.
+            if sel and (sel.get("name") or "").startswith("user:") and self.is_current_target(key, sel["revision"]):
+                self.pose_updated.emit(key, {
+                    "_target_revision": sel["revision"], "name": sel["name"], "object_type": sel["obj_type"],
+                    "az": None, "el": None, "data_error": "Custom position calculation failed",
+                    "custom_source": "unavailable", "ephemeris_source": "Unavailable",
+                })
 
     def _poll_primary_pass(self, revision, cache, obj_type, name, now_tt, geometry=None):
         """Forecast on the pool while the live loop continues publishing poses."""
@@ -965,28 +993,42 @@ class EphemerisService:
         precision = getattr(self, "_precision_cache", None)
         precise_samples = precision.samples_at(name, utc_dates) if precision is not None else None
         precise_indices = [index for index, sample in enumerate(precise_samples or ()) if sample is not None]
-        if getattr(self, "_require_topocentric_spacecraft", False):
+        custom = lookup(self, name)
+        if custom and custom.source == "horizons":
+            tracks = repo.horizons.ranged_tracks(name, forecast=forecast)
+        elif getattr(self, "_require_topocentric_spacecraft", False):
             tracks = []
         else:
-            tracks = repo.horizons.cached_forecasts(name) if forecast else []
-            tracks = [*tracks, repo.horizons.cached_track(name)]
-        for track in tracks:
+            forecasts = repo.horizons.cached_forecasts(name) if forecast else []
+            tracks = [(track, None) for track in (*forecasts, repo.horizons.cached_track(name))]
+        for track, ranges in tracks:
             rows = np.asarray(track, dtype=float)
             if rows.ndim != 2 or rows.shape[1] != 3:
                 continue
-            rows = rows[np.isfinite(rows).all(axis=1)]
+            good = np.isfinite(rows).all(axis=1)
+            rows = rows[good]
             if not len(rows):
                 continue
             ra = np.interp(jd, rows[:, 0], np.unwrap(np.deg2rad(rows[:, 1])), left=np.nan, right=np.nan)
             dec = np.interp(jd, rows[:, 0], np.deg2rad(rows[:, 2]), left=np.nan, right=np.nan)
             valid = np.isfinite(ra) & np.isfinite(dec)
+            if ranges is not None:
+                distance = np.interp(jd, rows[:, 0], np.asarray(ranges, dtype=float)[good])
+                valid &= np.isfinite(distance) & (distance > 0)
             ra, dec = ra[valid], dec[valid]
             vectors[:, valid] = np.cos(dec) * np.cos(ra), np.cos(dec) * np.sin(ra), np.sin(dec)
+            if ranges is not None:
+                vectors[:, valid] *= distance[valid]
+
+        if custom and custom.source == "horizons":
+            valid = np.isfinite(vectors).all(axis=0)
+            if valid.any():
+                vectors[:, valid] = observer_vector(self, epochs[valid], vectors[:, valid])
 
         uncovered = np.flatnonzero(~np.isfinite(vectors).all(axis=0))
         if precise_indices:
             uncovered = np.setdiff1d(uncovered, precise_indices, assume_unique=True)
-        if len(uncovered):
+        if len(uncovered) and not custom:
             site_positions = getattr(repo, "cached_spice_site_positions", None)
             if site_positions is not None and self._has_local_spice():
                 location = topocentric.at(epochs[uncovered]).position.km.T
@@ -1020,7 +1062,10 @@ class EphemerisService:
 
     def browse_pose(self, obj_type: str, name: str, *, include_pass: bool = False) -> dict:
         """Read local pointing data on a browse worker without using live subscriptions."""
-        browser = self.for_pass_preview(obj_type)
+        custom = lookup(self, name)
+        if custom:
+            self.custom_targets.warm(self, custom)
+        browser = self.for_pass_preview("Custom" if custom else obj_type)
         return browser.pointing(obj_type, name, include_pass=include_pass)
 
     def for_pass_preview(self, object_type: str):
@@ -1045,6 +1090,7 @@ class EphemerisService:
         browser._require_topocentric_spacecraft = True
         browser._occultation_cache = None
         browser._precision_cache = None
+        browser._live_range_rate_cache = None
         return browser
 
     def _resolve_catalog_star(self, name: str, resolver, cache: Dict[str, Star], label: str) -> Optional[Star]:
@@ -1191,6 +1237,10 @@ class EphemerisService:
     def _compute_payload(self, obj_type: str, name: str, t) -> dict:
         if not getattr(self.observer, "configured", True):
             return {"az": None, "el": None, "el_now_deg": None, "data_error": "Site not configured"}
+        if custom := lookup(self, name):
+            return self.custom_targets.pose(self, custom, t)
+        if name.startswith("user:"):
+            return {"az": None, "el": None, "data_error": "Custom object unavailable"}
         az = el = dist_km = dist_au = None
         ra_hms = dec_dms = None
         data_error = None
@@ -1311,6 +1361,9 @@ class EphemerisService:
         try:
             ts = self.observer.timescale
             horizon = getattr(self, "horizon_profile", None)
+            custom = lookup(self, name)
+            if custom:
+                obj_type = {"norad": "Artificial Satellite", "horizons": "Spacecraft"}.get(custom.source, "Custom")
 
             if obj_type == "Artificial Satellite":
                 hours_fwd, step_s, lookback_s = 24.0, 10.0, 3600.0
@@ -1325,7 +1378,14 @@ class EphemerisService:
             tt = np.atleast_1d(np.asarray(times.tt, dtype=float))
             now_tt = float(t_now.tt)
             flyby_epochs = self.spacecraft_precision_epochs(name, tt[0], tt[-1]) if obj_type == "Spacecraft" and tt.size else ()
-            if len(flyby_epochs) or (obj_type == "Spacecraft" and hasattr(self._sc_repo, "cached_spice_site_positions")):
+            if custom:
+                if custom.source == "csv" and (table := self.custom_targets.csv.get(custom)):
+                    knots = ts.from_datetimes(table.epochs).tt
+                    tt = np.union1d(tt, knots[(knots >= tt[0]) & (knots <= tt[-1])])
+                tt = np.unique(np.concatenate((tt, flyby_epochs, [now_tt])))
+                times = ts.tt_jd(tt)
+                azimuths, alt_deg = self.custom_targets.series(self, custom, times)
+            elif len(flyby_epochs) or (obj_type == "Spacecraft" and hasattr(self._sc_repo, "cached_spice_site_positions")):
                 tt = np.unique(np.concatenate((tt, flyby_epochs, [now_tt])))
                 times = ts.tt_jd(tt)
                 azimuths, alt_deg = self.cached_spacecraft_az_el(name, times, pass_search=True)
@@ -1477,6 +1537,8 @@ class EphemerisService:
             return times
 
     def _altitude_series(self, obj_type: str, name: str, times):
+        if custom := lookup(self, name):
+            return self.custom_targets.series(self, custom, times)[1]
         times = self._ensure_vector_time(times)
         n = int(np.size(getattr(times, 'tt', [])))
         vantage = self._vantage()
@@ -1583,6 +1645,8 @@ class EphemerisService:
         return self._normalize_series(out, n_expected)
 
     def _altitude_now(self, obj_type: str, name: str, t):
+        if custom := lookup(self, name):
+            return self.custom_targets.pose(self, custom, t)["el"]
         try:
             if obj_type == "Artificial Satellite":
                 sat = self._resolve_sat(name)
@@ -1624,6 +1688,8 @@ class EphemerisService:
         Séries vectorisées AZ/EL (en degrés). Retourne (az_list, el_list) de même longueur que times.
         Utilise les mêmes résolutions que _altitude_series. Fallback scalaire si besoin.
         """
+        if custom := lookup(self, name):
+            return self.custom_targets.series(self, custom, times)
         times = self._ensure_vector_time(times)
         n = int(np.size(getattr(times, 'tt', [])))
         vantage = self._vantage()
@@ -1917,6 +1983,8 @@ class _CachedBrowseEphemeris(EphemerisService):
         self._tle_repo = live._tle_repo
         self._rs_catalog = live._rs_catalog
         self._sc_repo = live._sc_repo
+        self.custom_targets = getattr(live, "custom_targets", None)
+        self._live_range_rate_cache = getattr(live, "_live_range_rate_cache", None)
         self._occultation_cache = getattr(live, "_occultation_cache", None)
         self._precision_cache = getattr(live, "_precision_cache", None)
         self._hip_df = live._cached_hipparcos() if object_type == "Star" else None
@@ -1927,17 +1995,17 @@ class _CachedBrowseEphemeris(EphemerisService):
         return self.cached_satellite(name)
 
     def _altitude_series(self, obj_type, name, times):
-        if obj_type == "Spacecraft":
+        if obj_type == "Spacecraft" and not lookup(self, name):
             return self.cached_spacecraft_az_el(name, times)[1]
         return super()._altitude_series(obj_type, name, times)
 
     def _altitude_now(self, obj_type, name, t):
-        if obj_type == "Spacecraft":
+        if obj_type == "Spacecraft" and not lookup(self, name):
             return self.cached_spacecraft_az_el(name, t)[1][0]
         return super()._altitude_now(obj_type, name, t)
 
     def _az_el_series(self, obj_type, name, times):
-        if obj_type == "Spacecraft":
+        if obj_type == "Spacecraft" and not lookup(self, name):
             return self.cached_spacecraft_az_el(name, times)
         return super()._az_el_series(obj_type, name, times)
 
@@ -1946,7 +2014,12 @@ class _CachedBrowseEphemeris(EphemerisService):
         if self.observer.topocentric is None or self.observer.timescale is None:
             return {**result, "data_error": "No observer location"}
         now = self.observer.timescale.now()
-        if obj_type == "Spacecraft":
+        if lookup(self, name):
+            result.update(self._compute_payload(obj_type, name, now))
+            if result.get("data_error"):
+                return result
+            az, el = result["az"], result["el"]
+        elif obj_type == "Spacecraft":
             result.update(self._occultation_payload(name, now))
             precise = self._precise_spacecraft_payload(name, now)
             result.update(precise)

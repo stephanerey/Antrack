@@ -14,6 +14,12 @@ horizon, antenna limits and custom entries and keeps the original INI file.
 For a new profile, Antrack uses the bundled JSON defaults. Find the active path
 and **Open settings folder** in **Tools → Settings → General → Startup & behavior**.
 
+For version 2.3.0 and later, back up `config\custom_objects.json` alongside
+`config\settings.json`. Local CSV sources remain at the paths selected by the
+user. Copy those files separately if moving to a new station. See the
+[profile guide](../docs/SETTINGS_PROFILE.md#personal-targets) for named profiles
+and HTTPS caches.
+
 ## Import an earlier installation
 
 Close Antrack and run the importer against a copy of the previous Antrack

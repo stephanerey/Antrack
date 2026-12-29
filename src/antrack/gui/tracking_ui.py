@@ -787,6 +787,7 @@ class TrackingUiMixin:
 
         if not hasattr(self, "label_tracked_object"):
             self.label_tracked_object = QLabel("-", group)
+        self.label_tracked_object.setTextFormat(Qt.PlainText)
         self._apply_selected_target_header_style()
 
         for attr in (
@@ -979,6 +980,19 @@ class TrackingUiMixin:
             data_error = payload.get("data_error")
 
             if data_error:
+                if payload.get("custom_source") or getattr(active, "source", ""):
+                    # A lost/expired custom trajectory must never leave the old
+                    # setpoint available to the controller or to a later Start.
+                    tracker = getattr(self, "tracker", None)
+                    if getattr(self, "_tracking_start_request", None) is not None or (
+                        tracker is not None and tracker.is_running()
+                    ):
+                        self._stop_tracking_loop_from_ui()
+                    self.tracked_object.az_set = self.tracked_object.el_set = None
+                    self.tracked_object.az_theoretical_deg = self.tracked_object.el_theoretical_deg = None
+                    if data_error != getattr(self, "_last_target_data_error", None):
+                        self._clear_selected_target_details()
+                    self._refresh_tracking_permission_ui()
                 if data_error != getattr(self, "_last_target_data_error", None):
                     self._last_target_data_error = data_error
                     self.status_bar.showMessage(f"Ephemeris unavailable: {data_error}", 15000)
@@ -1025,8 +1039,8 @@ class TrackingUiMixin:
             if isinstance(dec_dms, tuple):
                 degree, minute, second = dec_dms
                 sign = -1 if degree < 0 else 1
-                self.tracked_object.dec_set.decimal_degrees = (
-                    (abs(degree) + minute / 60.0 + second / 3600.0) * sign
+                self.tracked_object.dec_set.decimal_degrees = payload.get(
+                    "dec_degrees", (abs(degree) + minute / 60.0 + second / 3600.0) * sign
                 )
 
             payload = dict(payload)
@@ -1059,12 +1073,27 @@ class TrackingUiMixin:
 
     def _update_spacecraft_details(self, payload: dict) -> None:
         rows = getattr(self, "_spacecraft_detail_rows", ())
-        spacecraft = payload.get("object_type") == "Spacecraft"
+        custom = payload.get("custom_source")
+        spacecraft = payload.get("object_type") == "Spacecraft" and not custom
         if hasattr(self, "target_visibility_title"):
             self.target_visibility_title.setText("Above horizon" if spacecraft else "Visible")
         for title, value in rows:
             title.setVisible(spacecraft)
             value.setVisible(spacecraft)
+        if rows and custom:
+            title, value = rows[-1]
+            title.show()
+            value.show()
+            title.setText("Position source")
+            value.setText(payload.get("ephemeris_source", "—"))
+            expires = payload.get("expires_utc")
+            value.setToolTip("\n".join(filter(None, (
+                payload.get("source_description"), f"Valid until {expires}" if expires else "",
+                payload.get("source_warning"), payload.get("data_error"),
+            ))))
+            return
+        if rows:
+            rows[-1][0].setText("Trajectory")
         if not rows or not spacecraft:
             return
 
@@ -1095,9 +1124,12 @@ class TrackingUiMixin:
 
     def _update_doppler_details(self, payload: dict) -> None:
         doppler = payload.get("doppler") or {}
-        spacecraft = payload.get("object_type") == "Spacecraft"
+        spacecraft = payload.get("object_type") == "Spacecraft" and not payload.get("custom_source")
         if hasattr(self, "target_doppler_title"):
-            self.target_doppler_title.setText("Observer – Spacecraft" if spacecraft else "Doppler factor")
+            self.target_doppler_title.setText(
+                "Approx. Doppler" if payload.get("approximate") else
+                "Observer – Spacecraft" if spacecraft else "Doppler factor"
+            )
         for title, value in getattr(self, "_spacecraft_doppler_rows", ()):
             title.setVisible(spacecraft)
             value.setVisible(spacecraft)
@@ -1196,7 +1228,8 @@ class TrackingUiMixin:
                 self.target_ra_label.setText(f"{int(hour)}h {int(minute)}m {second:04.1f}s")
             if isinstance(dec_dms, tuple) and hasattr(self, "target_dec_label"):
                 degree, minute, second = dec_dms
-                self.target_dec_label.setText(f"{int(degree)}° {int(minute)}' {second:04.1f}\"")
+                sign = "-" if degree == 0 and payload.get("dec_degrees", 0) < 0 else ""
+                self.target_dec_label.setText(f"{sign}{int(degree)}° {int(minute)}' {second:04.1f}\"")
             if hasattr(self, "target_dist_au_label"):
                 self.target_dist_au_label.setText(f"{dist_au:.3f}" if dist_au is not None else "-")
                 self.target_dist_au_label.setToolTip(distance_reference if dist_au is not None else "")
@@ -1207,7 +1240,8 @@ class TrackingUiMixin:
                 self.label_antenna_ra_set.setStyleSheet("")
             if isinstance(dec_dms, tuple) and hasattr(self, "label_antenna_dec_set"):
                 degree, minute, second = dec_dms
-                self.label_antenna_dec_set.setText(f"{int(degree)}° {int(minute)}' {second:04.1f}\"")
+                sign = "-" if degree == 0 and payload.get("dec_degrees", 0) < 0 else ""
+                self.label_antenna_dec_set.setText(f"{sign}{int(degree)}° {int(minute)}' {second:04.1f}\"")
                 self.label_antenna_dec_set.setStyleSheet("")
             if hasattr(self, "label_object_distance_au"):
                 self.label_object_distance_au.setText(f"{dist_au:.3f}" if dist_au is not None else "-")

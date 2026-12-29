@@ -8,6 +8,8 @@ Antrack is a Python desktop application for antenna tracking, pointing, and radi
 
 [User manual](src/antrack/USER_MANUAL.md) · [Changelog](CHANGELOG.md) · [GitHub releases](https://github.com/stephanerey/Antrack/releases)
 
+**New in [Antrack 2.3.0](https://github.com/stephanerey/Antrack/releases/tag/2.3.0)** · Save your own targets in all five catalogues. Enter Az/El or RA/Dec, connect to an ephemeris source or import a [dated CSV](src/antrack/USER_MANUAL.md#supply-a-csv-ephemeris).
+
 The application is built around:
 - `PyQt5` for the user interface
 - `qasync` for Qt/async integration
@@ -16,7 +18,7 @@ The application is built around:
 
 ## Main Features
 
-- Track solar-system objects, stars, radio sources, and satellites
+- Track solar-system objects, spacecraft, stars, radio sources and satellites
 - Control antenna azimuth and elevation
 - Run fixed positioning and relative scan sequences
 - Measure radio band power or SNR through the SDR backend
@@ -117,13 +119,26 @@ Enter on it to select the target and update the gauges. Use **Start Tracking**
 to start antenna movement and **Stop Tracking** to stop it. Sort by **Object**,
 **Visibility** or **Next AOS**. The star
 checkbox saves a bottom-row favorite without changing the active target. The
-**References** tab has a **Choose favorites** menu for configured positions.
+**User References** tab has a **Choose favorites** menu for configured positions.
 Spacecraft browsing uses dated Horizons data or local SPICE kernels. Visible
 spacecraft and favorites can queue a missing trajectory in the background.
 Horizons requests run one at a time, and the table shows when a trajectory is
 being fetched or remains unavailable. **Selected Target** identifies the
 trajectory source. Its distance tooltip indicates whether the range is measured
 from the observer site or from the center of Earth.
+
+In **Target**, choose a catalogue and click **+ Add object…**. Fixed Az/El
+holds a direction relative to the station. Fixed RA/Dec follows the sky as
+Earth rotates. For a moving object, choose JPL Horizons, a NORAD ID from a
+configured TLE group or a dated CSV file from disk or a public HTTPS URL.
+**User defined** filters the list to your own entries. Right-click a custom
+row to edit, duplicate or delete it. The [user manual](src/antrack/USER_MANUAL.md#add-a-custom-object)
+explains coordinate formats, automatic updates and coverage limits.
+
+To look for **Tianwen-2**, choose **Spacecrafts (DSN) → Active** and select
+**Tianwen-2 (via Kamoʻoalewa)**. Antrack uses asteroid 469219 to estimate
+pointing and Doppler while the probe is nearby. The approximation expires on
+1 April 2027 at 00:00 UTC. The asteroid itself remains in **Solar System**.
 
 For supported orbiters, **Selected Target**, the spacecraft cards and **Before Tracking**
 show occultation by the primary body when data are available. JPL Horizons samples
@@ -318,6 +333,10 @@ copies the values of the existing profile into JSON and keeps the legacy files.
 The [default profile](packaging/settings.default.json) shows the supported JSON format.
 See [Profiles, migration and recovery](docs/SETTINGS_PROFILE.md) for explicit paths, manual edits and backups.
 
+Back up `custom_objects.json` alongside `settings.json`. A named profile such as
+`station.json` uses `station.custom_objects.json`. Keep copies of any local
+CSV ephemerides too, since the catalogue stores their absolute paths.
+
 Open **Tools → Settings** to edit the profile, including favorites and Noise Monitor preferences.
 **Apply** validates and saves all edited pages together. The editor shows the saved and active
 values for settings that need a safe tracking cycle, idle hardware or a fresh connection.
@@ -374,7 +393,7 @@ Key settings:
 - `PLOT_REFRESH_FPS` caps spectrum display updates
 - `MAX_FFT_SIZE` limits the effective FFT size (default cap: `2048`)
 
-See [docs/cpu_optimized.md](/E:/PLDesign/Antrack/docs/cpu_optimized.md) for the full tuning guide and manual validation steps.
+See the [CPU tuning guide](docs/cpu_optimized.md) for configuration and manual validation steps.
 
 ## Data Files
 
@@ -387,9 +406,9 @@ These files should not be overwritten casually on a production setup.
 
 ## Typical First Start Checklist
 
-1. Clone the repository and install dependencies.
-2. Review the profile in **Tools → Settings** for the target PC and hardware setup.
-3. Start the application.
+1. Run the [Windows installer](#windows-installer) or follow the [development installation](#development-installation) steps.
+2. Start Antrack and review the observing site and hardware in **Tools → Settings**.
+3. Select an object in **Target** and check the predicted angles before connecting.
 4. Connect to the Axis controller.
 5. Verify live antenna telemetry.
 6. Start the SDR if needed.

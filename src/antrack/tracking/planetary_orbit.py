@@ -197,7 +197,8 @@ def _flyby_trail(near: tuple[_State, ...], current: _State) -> tuple[_State, ...
 class PlanetaryOrbitEphemeris:
     """Read center-relative vectors through the shared Horizons transport."""
 
-    def __init__(self, horizons, timescale=None) -> None:
+    def __init__(self, horizons, timescale=None, *, custom_targets=None) -> None:
+        self._custom_targets = custom_targets
         self._horizons = horizons
         self._timescale = timescale if timescale is not None else load.timescale(builtin=True)
         self._states: dict[Path, tuple[_State, ...]] = {}
@@ -205,6 +206,8 @@ class PlanetaryOrbitEphemeris:
     def primary_for(self, name: str) -> OccultingBody | None:
         if self._horizons is None:
             return None
+        if self._custom_targets is not None:
+            name = self._custom_targets.map_query(name, datetime.now(UTC))
         return primary_occulting_body(self._horizons.target_id(name))
 
     def orbit_track(self, name: str, when: datetime, center_id: str | None = None) -> PlanetaryOrbit:
@@ -213,7 +216,8 @@ class PlanetaryOrbitEphemeris:
         jd = self._timescale.from_datetime(when).tdb
         if self._horizons is None:
             raise ValueError("The spacecraft catalogue is unavailable.")
-        target_id = self._horizons.target_id(name)
+        query = self._custom_targets.map_query(name, when) if self._custom_targets else name
+        target_id = self._horizons.target_id(query)
         if target_id is None:
             raise ValueError("This spacecraft has no JPL Horizons target ID.")
         body = PLANETARY_CENTERS.get(center_id) if center_id is not None else primary_occulting_body(target_id)

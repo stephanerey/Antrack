@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import CancelledError
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from functools import partial
 from math import ceil, isfinite
 from threading import Event
@@ -20,6 +20,7 @@ from PyQt5.QtWidgets import (
 
 from antrack.core.antenna.operational_status import status_stale_timeout
 from antrack.gui.widgets.calibration import CalibrationPlots
+from antrack.tracking.custom_tracking import lookup
 from antrack.tracking.axis_limits import axis_motion_envelope, load_repositioning_setup, resolve_mechanical_azimuth
 from antrack.tracking.pass_predictions import (
     FORECAST_DAYS, SECONDS_PER_DAY, PassForecast, PassWindow, build_window_track, forecast_passes,
@@ -480,7 +481,8 @@ class CalibrationUiMixin:
             raise CancelledError()
         service = self.ephem if inputs is None else inputs.service
         site = None if inputs is None else inputs.site
-        spacecraft = target[0] == "Spacecraft"
+        custom = lookup(service, target[1])
+        spacecraft = custom.source == "horizons" if custom else target[0] == "Spacecraft"
         if site is not None:
             service = service.for_preview_observer(
                 target[0], longitude_deg=site.longitude, latitude_deg=site.latitude, elevation_m=site.elevation,
@@ -490,9 +492,13 @@ class CalibrationUiMixin:
         forecast = None
         rows = ()
         if window is None:
-            if spacecraft and site is None:
+            if spacecraft and site is None and (not custom or (
+                custom.automatic_update and not custom.expired(now.utc_datetime())
+            )):
                 start = now.utc_datetime()
                 end = start + timedelta(days=days)
+                if custom and custom.expires_utc:
+                    end = min(end, datetime.fromisoformat(custom.expires_utc))
                 # This worker is the only preview path that requests dated ephemerides.
                 service.ensure_spacecraft_forecast(target[1], start, end)
         if site is None and (freeze := getattr(service, "for_pass_preview", None)) is not None:
@@ -503,7 +509,7 @@ class CalibrationUiMixin:
             window = next(iter(forecast.windows), None)
         if cancelled.is_set():
             raise CancelledError()
-        if window is not None and spacecraft and site is None:
+        if window is not None and spacecraft and site is None and (not custom or custom.automatic_update):
             ensure = getattr(service, "ensure_occultation_forecast", None)
             if ensure is not None:
                 start = timescale.tt_jd(window.first_tt).utc_datetime()

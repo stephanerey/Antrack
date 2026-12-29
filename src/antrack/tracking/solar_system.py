@@ -135,11 +135,14 @@ class SolarSystemEphemeris:
     Run methods on a single map worker. They do not interact with the tracker.
     """
 
-    def __init__(self, planets, timescale, spacecraft_repo) -> None:
+    def __init__(self, planets, timescale, spacecraft_repo, *, custom_targets=None) -> None:
+        self.custom_targets = custom_targets
         self._planets = planets
         self._timescale = timescale if timescale is not None else load.timescale(builtin=True)
         self._horizons = spacecraft_repo.horizons if spacecraft_repo is not None else None
-        self.planetary_orbits = PlanetaryOrbitEphemeris(self._horizons, self._timescale)
+        self.planetary_orbits = PlanetaryOrbitEphemeris(
+            self._horizons, self._timescale, custom_targets=custom_targets,
+        )
         self._history = SpacecraftHistory(self._horizons, self._timescale)
         self._states: dict[str, tuple[_State, ...]] = {}
         self._retry: dict[str, tuple[float, str]] = {}
@@ -163,7 +166,7 @@ class SolarSystemEphemeris:
         """Fetch a position and recent trajectory with an estimated Earth-center Doppler."""
         when = when.astimezone(UTC) if when.utcoffset() is not None else when.replace(tzinfo=UTC)
         epoch = self._timescale.from_datetime(when)
-        target_id = self._target_id(name)
+        target_id = self._target_id(name, when)
 
         states = self._states.get(target_id)
         if states is None:
@@ -190,7 +193,7 @@ class SolarSystemEphemeris:
 
     def spacecraft_trajectory(self, name: str, when: datetime) -> SolarTrajectory:
         """Use an ellipse for a Sun-bound state or return the available flight path."""
-        target_id = self._target_id(name)
+        target_id = self._target_id(name, when)
         try:
             current = self.spacecraft_track(name, when)
         except (OSError, ValueError):
@@ -208,11 +211,13 @@ class SolarSystemEphemeris:
         return SolarTrajectory(current, history.points_au, "history",
                                history.start_utc, history.end_utc, history.launch_utc)
 
-    def _target_id(self, name: str) -> str:
+    def _target_id(self, name: str, when: datetime) -> str:
         if self._horizons is None:
             raise ValueError("The spacecraft catalogue is unavailable.")
+        if self.custom_targets is not None:
+            name = self.custom_targets.map_query(name, when)
         target_id = self._horizons.target_id(name)
-        if not target_id or not re.fullmatch(r"[+-]?\d+", target_id):
+        if not target_id or not re.fullmatch(r"[+-]?\d+|\d+;", target_id):
             raise ValueError("No numeric Horizons target ID is available.")
         return target_id
 

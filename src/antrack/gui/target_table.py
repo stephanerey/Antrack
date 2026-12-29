@@ -11,13 +11,15 @@ from time import monotonic
 from PyQt5.QtCore import QAbstractTableModel, QModelIndex, QSignalBlocker, QTimer, Qt, pyqtSignal
 from PyQt5.QtGui import QBrush, QColor, QPalette
 from PyQt5.QtWidgets import (
-    QAbstractItemView, QComboBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QTableView,
+    QAbstractItemView, QCheckBox, QComboBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu,
+    QPushButton, QTableView,
     QStyle, QStyledItemDelegate, QStyleOptionViewItem, QVBoxLayout, QWidget,
 )
 
 from antrack.gui.event_countdown import format_next_event_countdown, next_event_tooltip
 from antrack.gui.spacecraft_visibility import occultation_tooltip
 from antrack.gui.target_categories import SOLAR_SYSTEM_BODIES, TARGET_CATEGORIES
+from antrack.tracking.custom_tracking import BUILTINS, lookup, source_label
 from antrack.tracking.hipparcos_catalog import hipparcos_star_id
 
 
@@ -34,12 +36,18 @@ class TargetEntry:
     query: str
     name: str
     availability: str = "Catalog"
+    source: str = ""
     identity: tuple[str, str] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
         hip = hipparcos_star_id(self.query) if self.object_type == "Star" else None
         key = str(hip) if hip is not None else self.query.casefold()
         object.__setattr__(self, "identity", (self.object_type, key))
+
+
+def custom_entry(obj):
+    kind = "Catalog" if obj.query in BUILTINS else "User defined"
+    return TargetEntry(obj.category, obj.query, obj.name, kind, source_label(obj))
 
 
 def _catalog_rows(service, object_type: str, group: str):
@@ -68,6 +76,9 @@ def _catalog_rows(service, object_type: str, group: str):
             entries = [TargetEntry(object_type, query, name) for query, name in service.star_catalog_entries()]
         else:
             entries = [TargetEntry(object_type, name, name) for name in SOLAR_SYSTEM_BODIES]
+    targets = getattr(service, "custom_targets", None)
+    if targets is not None and not (object_type == "Spacecraft" and group == "Archived"):
+        entries.extend(custom_entry(obj) for obj in targets.all() if obj.category == object_type)
     if object_type != "Star":
         entries = list({entry.identity: entry for entry in entries}.values())
     entries.sort(key=lambda entry: entry.name.casefold())
@@ -91,7 +102,9 @@ def _browse_rows(service, entries, include_pass):
             pose = service.browse_pose(entry.object_type, entry.query, include_pass=include_pass)
         except Exception:
             pose = {"az": None, "el": None, "visible_now": None, "data_error": "Cached ephemeris unavailable"}
-        if entry.object_type == "Spacecraft" and pose.get("data_error"):
+        if (entry.object_type == "Spacecraft" and pose.get("data_error")
+                and pose.get("custom_source") in (None, "horizons")
+                and pose.get("ephemeris_source") != "Expired ephemeris"):
             refresh_status = getattr(service, "spacecraft_refresh_status", None)
             if callable(refresh_status):
                 state = refresh_status(entry.query)
@@ -186,6 +199,10 @@ class _TargetModel(QAbstractTableModel):
             )
         if role == Qt.ToolTipRole:
             if column == 1:
+                if entry.source:
+                    return f"{entry.name} · {entry.source}" + (
+                        "\nRight-click to edit, duplicate or delete." if entry.availability == "User defined" else ""
+                    )
                 if entry.object_type == "Artificial Satellite" and entry.query.isdecimal():
                     return f"{entry.name} · NORAD {entry.query}"
                 return entry.name
@@ -207,7 +224,8 @@ class _TargetModel(QAbstractTableModel):
         if role != Qt.DisplayRole:
             return None
         if column == 1:
-            return f"{entry.name} · Active" if entry.identity == self.active else entry.name
+            title = ("✎ " if entry.availability == "User defined" else "") + entry.name
+            return f"{title} · Active" if entry.identity == self.active else title
         if column in (2, 3):
             return _angle(pose.get("az" if column == 2 else "el"))
         if column == 4:
@@ -285,6 +303,7 @@ class TargetTable(QWidget):
     """A target browser whose preview subscriptions never issue motor commands."""
 
     target_requested = pyqtSignal(object)
+    custom_requested = pyqtSignal(str, object)
 
     def __init__(self, *, submit_task, format_time, parent=None):
         super().__init__(parent)
@@ -315,7 +334,12 @@ class TargetTable(QWidget):
         self.group_combo.hide()
         self.search = QLineEdit(self)
         self.search.setPlaceholderText("Find a name or identifier")
+        self.add_object = QPushButton("+ Add object…", self)
+        self.add_object.clicked.connect(lambda: self.custom_requested.emit("add", None))
+        self.user_only = QCheckBox("User defined", self)
+        self.user_only.toggled.connect(self._apply_filter)
         self.active_label = QLabel("No active target", self)
+        self.active_label.setTextFormat(Qt.PlainText)
         self.catalog_label = QLabel(self)
         self.catalog_label.setWordWrap(True)
         self.view = _TargetView(self)
@@ -343,9 +367,13 @@ class TargetTable(QWidget):
         filters.addWidget(self.type_combo)
         filters.addWidget(self.group_combo)
         filters.addWidget(self.search, 1)
+        filters.addWidget(self.add_object)
+        active = QHBoxLayout()
+        active.addWidget(self.active_label, 1)
+        active.addWidget(self.user_only)
         layout = QVBoxLayout(self)
         layout.addLayout(filters)
-        layout.addWidget(self.active_label)
+        layout.addLayout(active)
         layout.addWidget(self.view, 1)
         layout.addWidget(self.catalog_label)
 
@@ -360,10 +388,45 @@ class TargetTable(QWidget):
         self.search.textChanged.connect(self._apply_filter)
         self.search.returnPressed.connect(self._activate_current)
         self.view.clicked.connect(self._activate_row)
+        self.view.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.view.customContextMenuRequested.connect(self._custom_menu)
         self.view.row_requested.connect(self._activate_row)
         header.sectionClicked.connect(self._sort_by)
         self.view.resized.connect(self._schedule_browse)
         self.view.verticalScrollBar().valueChanged.connect(lambda _value: self._schedule_browse())
+
+    def _custom_menu(self, point):
+        index = self.view.indexAt(point)
+        if not index.isValid():
+            return
+        entry = self.model.rows[index.row()]
+        if not entry.source:
+            return
+        menu = QMenu(self)
+        actions = {}
+        if entry.availability == "User defined":
+            actions[menu.addAction("Edit object…")] = "edit"
+        actions[menu.addAction("Duplicate object…")] = "duplicate"
+        if entry.availability == "User defined":
+            menu.addSeparator()
+            actions[menu.addAction("Delete object…")] = "delete"
+        chosen = menu.exec_(self.view.viewport().mapToGlobal(point))
+        if chosen in actions:
+            self.custom_requested.emit(actions[chosen], entry)
+        menu.deleteLater()
+
+    def reload_custom(self, entry=None):
+        self._catalog_poll.stop()
+        if self._catalog_job is not None:
+            self._catalog_job.cancel()
+            self._catalog_job = None
+        self._star_catalog = None
+        if entry:
+            with QSignalBlocker(self.type_combo), QSignalBlocker(self.group_combo):
+                self.type_combo.setCurrentIndex(self.type_combo.findData(entry.object_type))
+                self.group_combo.clear()
+        self._discard_browse(clear_cache=True, preserve_primary=False)
+        self._catalog_changed()
 
     def bind_favorites(self, favorites):
         previous = self.model.favorites
@@ -431,7 +494,8 @@ class TargetTable(QWidget):
         self._all_rows = rows
         self._apply_filter()
         date = datetime.fromtimestamp(updated_at).strftime("%Y-%m-%d %H:%M") if isinstance(updated_at, (int, float)) else ""
-        self.catalog_label.setText(f"{len(rows)} targets" + (f" · Catalog updated {date}" if date else ""))
+        count = "1 target" if len(rows) == 1 else f"{len(rows)} targets"
+        self.catalog_label.setText(count + (f" · Catalog updated {date}" if date else ""))
         self.catalog_label.setToolTip(status.get("source_url") or "")
 
     def _type_changed(self):
@@ -497,12 +561,16 @@ class TargetTable(QWidget):
         if object_type == "Star" and query.startswith("hip"):
             query = "hip " + query[3:].strip()
         rows = self._all_rows if not query else [
-            row for row in self._all_rows if query in row.name.casefold() or query in row.query.casefold()
+            row for row in self._all_rows if query in row.name.casefold() or (
+                query in (row.source or row.query).casefold()
+            )
         ]
         can_resolve_unlisted = object_type in ("Artificial Satellite", "Radio Source") or (
             object_type == "Star" and not self._all_rows
         )
-        if not rows and query and can_resolve_unlisted:
+        if self.user_only.isChecked():
+            rows = [row for row in rows if row.availability == "User defined"]
+        elif not rows and query and can_resolve_unlisted:
             rows = [TargetEntry(object_type, search, search, "Search")]
         rows = self._sorted_rows(rows)
         changed = self.model.rows != rows
@@ -535,6 +603,8 @@ class TargetTable(QWidget):
         return self.model.rows[index.row()] if index.isValid() else None
 
     def entry_for(self, object_type, query):
+        if obj := lookup(self._ephem, query):
+            return custom_entry(obj)
         candidate = TargetEntry(object_type, query, query)
         index = self.model.positions.get(candidate.identity)
         if index is not None:
@@ -574,6 +644,7 @@ class TargetTable(QWidget):
         return self.model.rows[first:last + 1]
 
     def set_motion_active(self, active: bool):
+        self.add_object.setEnabled(not active)
         if self._motion_active == active:
             return
         self._motion_active = active

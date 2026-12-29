@@ -5,9 +5,12 @@ from __future__ import annotations
 from collections.abc import Callable
 from concurrent.futures import CancelledError
 from dataclasses import dataclass
-from math import ceil, isfinite
+from datetime import datetime
+from math import ceil, inf, isfinite, nextafter
 
 import numpy as np
+
+from antrack.tracking.custom_tracking import lookup
 
 
 SECONDS_PER_DAY = 86_400.0
@@ -75,6 +78,26 @@ def horizon_elevations(horizon_profile, azimuth_deg) -> np.ndarray:
     return np.where(valid, np.maximum(elevation, 0.0), np.nan)
 
 
+def _prediction_target(service, target):
+    """Keep one immutable definition across all blocks of a forecast."""
+    obj = lookup(service, target[1])
+    if obj is None:
+        kind = "Missing" if target[1].startswith("user:") else target[0]
+        return kind, target[1], None
+    if obj.source == "norad":
+        return "Artificial Satellite", obj.target_id, obj
+    kind = "Spacecraft" if obj.source == "horizons" else "Custom"
+    return kind, obj.query, obj
+
+
+def _valid_until(service, obj) -> float:
+    if obj is None or not obj.expires_utc:
+        return inf
+    expiry = service.observer.timescale.from_datetime(datetime.fromisoformat(obj.expires_utc))
+    # A validity deadline is exclusive and is not a LOS event.
+    return nextafter(float(expiry.tt), -inf)
+
+
 def forecast_passes(
     service,
     target: tuple[str, str],
@@ -89,18 +112,24 @@ def forecast_passes(
     _check_cancelled(cancelled)
     start = float(now.tt)
     end = start + days
-    object_type, name = target
-    coverage = _Coverage()
+    target = _prediction_target(service, target)
+    object_type, name, obj = target
+    limit = _valid_until(service, obj)
+    if object_type == "Missing" or limit <= start:
+        return PassForecast((), "missing")
+    coverage = _Coverage(complete=end <= limit)
     horizon = getattr(service, "horizon_profile", None)
     tle_extrapolation = object_type == "Artificial Satellite" and days >= 30
     if object_type == "Artificial Satellite":
         satellite = service.cached_satellite(name)
         if satellite is None or service.observer.topocentric is None:
             return PassForecast((), "missing")
-        windows = _satellite_forecast(service, satellite, start, end, coverage, cancelled, horizon)
+        windows = _satellite_forecast(service, satellite, start, min(end, limit), coverage, cancelled, horizon, limit)
     else:
         windows = _sampled_forecast(service, target, start, end, coverage, cancelled, horizon)
     _check_cancelled(cancelled)
+    if obj is not None and lookup(service, obj.query) != obj:
+        return PassForecast((), "missing")
     available = "missing" if coverage.first is None else "complete" if coverage.complete else "partial"
     return PassForecast(
         tuple(window for window in _merge_windows(windows) if window.last_tt >= start and window.first_tt <= end),
@@ -111,22 +140,50 @@ def forecast_passes(
     )
 
 
+def _csv_grid(service, obj, start, end, coverage) -> np.ndarray:
+    """Include actual CSV epochs, even for passes shorter than the two-minute grid."""
+    table = service.custom_targets.csv.get(obj)
+    if table is None:
+        return np.empty(0)
+    ts = service.observer.timescale
+    tt = np.asarray(ts.from_datetimes(table.epochs).tt)
+    coverage.complete &= bool(tt[0] <= start and tt[-1] >= end)
+    # Float Julian dates can round a few microseconds outside a table's endpoints.
+    if ts.tt_jd(tt[0]).utc_datetime() < table.start:
+        tt[0] = nextafter(tt[0], inf)
+    if ts.tt_jd(tt[-1]).utc_datetime() > table.end:
+        tt[-1] = nextafter(tt[-1], -inf)
+    left = max(tt[0], start - FORECAST_MARGIN_DAYS)
+    right = min(tt[-1], end + FORECAST_MARGIN_DAYS, _valid_until(service, obj))
+    if right <= left or right < start or left > end:
+        return np.empty(0)
+    grid = np.linspace(left, right, ceil((right - left) * _SAMPLES_PER_DAY) + 1)
+    knots = np.r_[tt, start, end]
+    return np.union1d(grid, knots[(knots >= left) & (knots <= right)])
+
+
 def _sampled_forecast(service, target, start, end, coverage, cancelled, horizon) -> list[PassWindow]:
-    object_type, name = target
+    object_type, name, obj = target
     first_tt = start - FORECAST_MARGIN_DAYS
     intervals = round((end + FORECAST_MARGIN_DAYS - first_tt) * _SAMPLES_PER_DAY)
+    grid = None
+    if obj is not None and obj.source == "csv":
+        grid = _csv_grid(service, obj, start, end, coverage)
+        intervals = len(grid) - 1
     windows = []
     for first in range(0, intervals, _SAMPLE_BLOCK_INTERVALS):
         _check_cancelled(cancelled)
         last = min(intervals, first + _SAMPLE_BLOCK_INTERVALS)
         # Neighboring blocks share one sample, including when that sample is missing.
-        tt = first_tt + np.arange(first, last + 1) / _SAMPLES_PER_DAY
+        tt = grid[first:last + 1] if grid is not None else first_tt + np.arange(first, last + 1) / _SAMPLES_PER_DAY
         if object_type == "Spacecraft" and (precision_epochs := getattr(service, "spacecraft_precision_epochs", None)) is not None:
             extra = precision_epochs(name, float(tt[0]), float(tt[-1]))
             if len(extra):
                 tt = np.union1d(tt, extra)
         times = service.observer.timescale.tt_jd(tt)
-        if object_type == "Spacecraft":
+        if obj is not None:
+            azimuth, values = service.custom_targets.series(service, obj, times, forecast=True)
+        elif object_type == "Spacecraft":
             azimuth, values = service.cached_spacecraft_az_el(name, times, forecast=True)
         elif horizon is not None:
             azimuth, values = service._az_el_series(object_type, name, times)
@@ -144,7 +201,7 @@ def _sampled_forecast(service, target, start, end, coverage, cancelled, horizon)
     return windows
 
 
-def _satellite_forecast(service, satellite, start, end, coverage, cancelled, horizon) -> list[PassWindow]:
+def _satellite_forecast(service, satellite, start, end, coverage, cancelled, horizon, limit=inf) -> list[PassWindow]:
     ts = service.observer.timescale
     orbit = satellite - service.observer.topocentric
     windows = []
@@ -161,7 +218,7 @@ def _satellite_forecast(service, satellite, start, end, coverage, cancelled, hor
             # Overlap event searches so cuts at block boundaries do not truncate a pass.
             query_left = left - (FORECAST_MARGIN_DAYS if left == start else _SATELLITE_OVERLAP_DAYS)
             query_right = right + (FORECAST_MARGIN_DAYS if right == end else _SATELLITE_OVERLAP_DAYS)
-            spans = [(query_left, query_right)]
+            spans = [(query_left, min(limit, query_right))]
         else:
             edges = np.flatnonzero(np.diff(np.r_[False, valid, False]))
             spans = [(float(tt[first]), float(tt[after - 1])) for first, after in edges.reshape(-1, 2)]
@@ -280,7 +337,10 @@ def _crossing(tt: np.ndarray, altitude: np.ndarray, a: int, b: int) -> float:
 def build_window_track(service, target: tuple[str, str], now, window: PassWindow, step_s: float) -> dict:
     """Build chart samples for one forecast row, with a bounded point count."""
     current_tt = float(now.tt)
-    start, end = window.first_tt, window.last_tt
+    object_type, name, obj = _prediction_target(service, target)
+    if object_type == "Missing":
+        return {}
+    start, end = window.first_tt, min(window.last_tt, _valid_until(service, obj))
     if window.aos_tt is None or window.los_tt is None:
         start = max(start, current_tt - 600.0 / SECONDS_PER_DAY)
         end = min(end, start + 1200.0 / SECONDS_PER_DAY)
@@ -289,8 +349,9 @@ def build_window_track(service, target: tuple[str, str], now, window: PassWindow
     count = min(2401, max(2, round((end - start) * SECONDS_PER_DAY / max(1.0, step_s)) + 1))
     tt = np.linspace(start, end, count)
     times = service.observer.timescale.tt_jd(tt)
-    object_type, name = target
-    if object_type == "Spacecraft":
+    if obj is not None and object_type != "Artificial Satellite":
+        az, el = service.custom_targets.series(service, obj, times, forecast=True)
+    elif object_type == "Spacecraft":
         az, el = service.cached_spacecraft_az_el(name, times, forecast=True)
     elif object_type == "Artificial Satellite":
         satellite = service.cached_satellite(name)
@@ -320,4 +381,6 @@ def build_window_track(service, target: tuple[str, str], now, window: PassWindow
     }
     if object_type == "Spacecraft" and (occultation := getattr(service, "cached_occultations", None)) is not None:
         track["occulted"] = occultation(name, times)
+    if obj is not None and lookup(service, obj.query) != obj:
+        return {}
     return track
