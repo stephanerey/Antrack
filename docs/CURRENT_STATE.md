@@ -1,8 +1,12 @@
 # Antrack · État courant
 
-Mis à jour le 29 décembre 2026. Version Antrack 2.3.0.
+Mis à jour le 31 décembre 2026. Version Antrack 2.3.1.
 
 Le [manuel utilisateur](../src/antrack/USER_MANUAL.md) est accessible depuis Help → User Manual. Le [changelog](../CHANGELOG.md) regroupe les changements de la version. La recette sur Windows vierge et la qualification des périphériques restent ouvertes.
+
+## Sondes spatiales en 2.3.1
+
+Les demandes de trajectoires envoyées à JPL Horizons délimitent les paramètres contenant des espaces ou des virgules. Les groupes **Active** et **Archived** affichent la date du catalogue Horizons dès le premier téléchargement réussi. Le catalogue local reste disponible hors ligne.
 
 ## Cibles personnelles en 2.3.0
 

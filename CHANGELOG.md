@@ -1,5 +1,10 @@
 # Antrack changelog
 
+## [2.3.1] — 2026-12-31
+
+- Restore spacecraft trajectory downloads from JPL Horizons by quoting request values that contain spaces or commas.
+- Show the JPL catalogue update time in both **Active** and **Archived** after the first successful download. The local catalogue remains available offline.
+
 ## [2.3.0] — 2026-12-29
 
 - Add, edit, duplicate and delete personal targets in all five catalogues. Filter with **User defined** and update coordinates without recreating a favorite.
@@ -133,6 +138,8 @@ Hardware validation remains open for AxisDriver retreat, automatic repositioning
 
 - First phase of the Python application refactor, covering paths, logging and threads.
 
+[2.3.1]: https://github.com/stephanerey/Antrack/compare/2.3.0...2.3.1
+[2.3.0]: https://github.com/stephanerey/Antrack/compare/2.2.12...2.3.0
 [2.2.12]: https://github.com/stephanerey/Antrack/compare/2.2.11...2.2.12
 [2.2.11]: https://github.com/stephanerey/Antrack/compare/2.2.10...2.2.11
 [2.2.10]: https://github.com/stephanerey/Antrack/compare/2.2.9...2.2.10

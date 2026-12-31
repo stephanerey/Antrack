@@ -1,8 +1,40 @@
 from datetime import datetime, timezone
+from io import BytesIO
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+from antrack.tracking import horizons
 from antrack.tracking.horizons import HorizonsSpacecraftClient
+
+
+def test_horizons_quotes_compound_parameters_on_the_wire(tmp_path, monkeypatch):
+    queries = []
+
+    def urlopen(request, **_options):
+        queries.append(parse_qs(urlsplit(request.full_url).query))
+        return BytesIO(b'{"result":"ok"}')
+
+    monkeypatch.setattr(horizons, "urlopen", urlopen)
+    monkeypatch.setattr(horizons, "_NEXT_REQUEST", 0.0)
+    monkeypatch.setattr(horizons, "_REQUEST_GAP_S", 0.0)
+    client = HorizonsSpacecraftClient(str(tmp_path))
+    client._request({
+        "COMMAND": "-31", "START_TIME": "2026-12-30 14:43", "STOP_TIME": "2027-01-03 14:48",
+        "STEP_SIZE": "5 m", "QUANTITIES": "1,20", "SITE_COORD": "2.3,48.9,0.1",
+    })
+    epochs = "'2460000.5' '2460001.5'"
+    client._request({"EPHEM_TYPE": "VECTORS", "TLIST": epochs})
+
+    assert queries[0] == {
+        "COMMAND": ["-31"],
+        "START_TIME": ["'2026-12-30 14:43'"],
+        "STOP_TIME": ["'2027-01-03 14:48'"],
+        "STEP_SIZE": ["'5 m'"],
+        "QUANTITIES": ["'1,20'"],
+        "SITE_COORD": ["'2.3,48.9,0.1'"],
+    }
+    assert queries[1]["TLIST"] == [epochs]
 
 
 def test_horizons_catalog_parser_extracts_spacecraft_only():

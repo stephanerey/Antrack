@@ -234,8 +234,11 @@ class SpacecraftRepo:
 
     def data_status(self, name: Optional[str] = None):
         status = self.horizons.status(name)
-        status["count"] = len(self.list_spacecrafts())
-        if self.horizons.target_id(name) is not None and status.get("updated_at") is not None:
+        # The table requests catalogue freshness without selecting a target.
+        use_horizons = self.horizons.target_id(name) is not None if name else status["count"] > 0
+        count = len(self.list_spacecrafts())
+        if use_horizons and status.get("updated_at") is not None:
+            status["count"] = count
             return status
         txt = os.path.join(self.base_dir, "spacecrafts.txt")
         updated_at = os.path.getmtime(txt) if os.path.isfile(txt) else None
@@ -245,7 +248,7 @@ class SpacecraftRepo:
             "updated_at": updated_at,
             "auto_update": False,
             "refresh_label": "aucune trajectoire Horizons associee",
-            "count": len(self.list_spacecrafts()),
+            "count": count,
         }
 
     def resolve(self, name: str) -> Optional[int]:

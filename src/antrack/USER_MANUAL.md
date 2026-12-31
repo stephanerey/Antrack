@@ -1,4 +1,4 @@
-# Antrack 2.3.0 User Manual
+# Antrack 2.3.1 User Manual
 
 Antrack predicts where an astronomical target is, points an antenna through a compatible controller, and records the pointing and RF measurements. You can browse targets, preview passes, inspect saved sessions, and try the SDR displays with the antenna disconnected.
 
@@ -23,7 +23,7 @@ Open **Help → User Manual** in Antrack to read this guide offline. [Antrack us
 
 ## 1. Install and start Antrack
 
-1. Close any running copy of Antrack. Download and run the [Windows x64 installer](https://github.com/stephanerey/Antrack/releases/latest/download/Setup.exe) and accept the per-user installation. It includes Python, Qt, initial astronomy data and a private Soapy runtime. The [2.3.0 release](https://github.com/stephanerey/Antrack/releases/tag/2.3.0) includes the installer and SHA-256 checksum for this manual's version.
+1. Close any running copy of Antrack. Download and run the [Windows x64 installer](https://github.com/stephanerey/Antrack/releases/latest/download/Setup.exe) and accept the per-user installation. It includes Python, Qt, initial astronomy data and a private Soapy runtime. The [2.3.1 release](https://github.com/stephanerey/Antrack/releases/tag/2.3.1) includes the installer and SHA-256 checksum for this manual's version.
 2. Open **Antrack** from the Start menu or the desktop shortcut. Setup selects the desktop shortcut by default. The default program directory is `%LOCALAPPDATA%\Programs\Antrack`.
 3. Open **Tools → Settings → Observer → Observing site** and enter your site's latitude, longitude and altitude. Latitude is positive north, longitude positive east and altitude is in metres. Apply while the antenna and scan are idle.
 4. To try the app without an antenna, select **Moon** or **Sun** in **Target** and open **Pass Preview**. Then select **Simulation** in **SDR → IQ input** and press the top-bar SDR **Start** button to try the spectrum and Noise Monitor.

@@ -1,4 +1,5 @@
 import io
+import os
 import tarfile
 
 import pytest
@@ -22,6 +23,34 @@ def test_spacecraft_repo_reads_csv_catalog_without_header_entry(tmp_path):
     ra_hours, dec_degrees = repo.catalog_radec("ace")
     assert ra_hours == pytest.approx(16 + 57 / 60 + 13.28 / 3600)
     assert dec_degrees == pytest.approx(-(17 + 41 / 60 + 2.4 / 3600))
+
+
+def test_spacecraft_catalog_status_switches_to_horizons_after_first_refresh(tmp_path, monkeypatch):
+    local = tmp_path / "spacecrafts.txt"
+    local.write_text(
+        "Name,RA_hms,Dec_dms,Horizons_ID\n"
+        "Local probe,10:13:56.37,+13:21:24.0,\n",
+        encoding="utf-8",
+    )
+    os.utime(local, (1_600_000_000, 1_600_000_000))
+    repo = SpacecraftRepo(str(tmp_path))
+    assert repo.data_status()["updated_at"] == local.stat().st_mtime
+
+    monkeypatch.setattr(repo.horizons, "_request", lambda _params: "-31 Voyager 1 (spacecraft)\n")
+    assert repo.refresh_remote_if_due() is True
+    catalog = repo.horizons.catalog_path
+    os.utime(catalog, (1_700_000_000, 1_700_000_000))
+
+    status = repo.data_status()
+    assert status["updated_at"] == catalog.stat().st_mtime
+    assert status["source"] == "JPL Horizons"
+    assert status["auto_update"] is True
+    assert status["count"] == 2
+
+    fallback = repo.data_status("Local probe")
+    assert fallback["updated_at"] == local.stat().st_mtime
+    assert "spacecrafts.txt" in fallback["source"]
+    assert fallback["auto_update"] is False
 
 
 def test_spacecraft_repo_merges_curated_and_horizons_lists_without_id_duplicates(tmp_path):

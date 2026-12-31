@@ -63,6 +63,14 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _horizons_parameter(value: str) -> str:
+    # Horizons splits unquoted values at spaces and commas after URL decoding.
+    # TLIST already contains individually quoted epochs.
+    if value.startswith("'") and value.endswith("'"):
+        return value
+    return f"'{value}'" if re.search(r"[\s,]", value) else value
+
+
 def _datetime_to_jd(value: datetime) -> float:
     if value.tzinfo is None:
         value = value.replace(tzinfo=timezone.utc)
@@ -128,8 +136,9 @@ class HorizonsSpacecraftClient:
 
     def _request(self, params: Dict[str, str]) -> str:
         global _NEXT_REQUEST
+        query = urlencode({key: _horizons_parameter(value) for key, value in params.items()})
         request = Request(
-            f"{HORIZONS_API_URL}?{urlencode(params)}",
+            f"{HORIZONS_API_URL}?{query}",
             headers={"User-Agent": HORIZONS_USER_AGENT, "Accept": "application/json"},
         )
         with _REQUEST_LOCK:
